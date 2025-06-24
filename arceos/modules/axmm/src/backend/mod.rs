@@ -3,25 +3,30 @@
 use core::ops::Deref;
 
 use ::alloc::{sync::Arc, vec::Vec};
-use axhal::paging::{MappingFlags, PageTable};
+use axhal::paging::{MappingFlags, PageSize, PageTable};
 use memory_addr::{PhysAddr, VirtAddr};
 use memory_set::MappingBackend;
-use page_table_multiarch::PageSize;
 
 mod alloc;
 mod linear;
 mod shared;
 
+#[allow(unused_imports)]
+pub(crate) use alloc::{alloc_frame, dealloc_frame};
+
 pub struct SharedPages {
     pub phys_pages: Vec<PhysAddr>,
     pub align: PageSize,
 }
+
 impl Deref for SharedPages {
     type Target = [PhysAddr];
+
     fn deref(&self) -> &Self::Target {
         &self.phys_pages
     }
 }
+
 impl Drop for SharedPages {
     fn drop(&mut self) {
         for frame in &self.phys_pages {
@@ -29,8 +34,6 @@ impl Drop for SharedPages {
         }
     }
 }
-
-pub use alloc::{alloc_frame, dealloc_frame};
 
 /// A unified enum type for different memory mapping backends.
 ///
@@ -75,24 +78,26 @@ impl MappingBackend for Backend {
     type Flags = MappingFlags;
     type PageTable = PageTable;
     fn map(&self, start: VirtAddr, size: usize, flags: MappingFlags, pt: &mut PageTable) -> bool {
-        match self {
-            Self::Linear { pa_va_offset, .. } => {
-                Self::map_linear(start, size, flags, pt, *pa_va_offset)
-            }
+        match *self {
+            Self::Linear {
+                pa_va_offset,
+                align: _,
+            } => Self::map_linear(start, size, flags, pt, pa_va_offset),
             Self::Alloc { populate, align } => {
-                Self::map_alloc(start, size, flags, pt, *populate, *align)
+                Self::map_alloc(start, size, flags, pt, populate, align)
             }
-            Self::Shared { pages } => Self::map_shared(start, pages, flags, pt),
+            Self::Shared { ref pages } => Self::map_shared(start, pages, flags, pt),
         }
     }
 
     fn unmap(&self, start: VirtAddr, size: usize, pt: &mut PageTable) -> bool {
-        match self {
-            Self::Linear { pa_va_offset, .. } => Self::unmap_linear(start, size, pt, *pa_va_offset),
-            Self::Alloc { populate, align } => {
-                Self::unmap_alloc(start, size, pt, *populate, *align)
-            }
-            Self::Shared { pages } => Self::unmap_shared(start, pages, pt),
+        match *self {
+            Self::Linear {
+                pa_va_offset,
+                align: _,
+            } => Self::unmap_linear(start, size, pt, pa_va_offset),
+            Self::Alloc { populate, align } => Self::unmap_alloc(start, size, pt, populate, align),
+            Self::Shared { ref pages } => Self::unmap_shared(start, pages, pt),
         }
     }
 

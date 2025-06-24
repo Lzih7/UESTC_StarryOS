@@ -3,14 +3,13 @@ use core::fmt;
 use alloc::sync::Arc;
 use axerrno::{AxError, AxResult, ax_err};
 use axhal::mem::phys_to_virt;
-use axhal::paging::{MappingFlags, PageTable, PagingError};
-use memory_addr::{MemoryAddr, PAGE_SIZE_4K, PhysAddr, VirtAddr, VirtAddrRange, is_aligned};
+use axhal::paging::{MappingFlags, PageSize, PageTable, PagingError};
+use memory_addr::{MemoryAddr, PhysAddr, VirtAddr, VirtAddrRange, is_aligned};
 use memory_set::{MemoryArea, MemorySet};
-use page_table_multiarch::PageSize;
 
 use crate::backend::{Backend, SharedPages};
 use crate::mapping_err_to_ax_err;
-use crate::page_iter_wrapper::PageIterWrapper;
+use crate::page_iter_wrapper::{PAGE_SIZE_4K, PageIterWrapper};
 
 #[cfg(feature = "cow")]
 use crate::backend::{alloc_frame, dealloc_frame};
@@ -276,8 +275,8 @@ impl AddrSpace {
     ///
     /// # Parameters
     ///
-    /// - `start`: The starting virtual address of the region to map.
-    /// - `size`: The size (in bytes) of the region.
+    /// - `start`: The starting virtual address of the region to map, which must be page-aligned.
+    /// - `size`: The size (in bytes) of the region, which must also be page-aligned.
     /// - `access_flags` indicates the access type
     ///
     /// # Returns
@@ -310,7 +309,13 @@ impl AddrSpace {
 
             let backend = area.backend();
             if let Backend::Alloc { populate, align } = *backend {
-                for addr in PageIterWrapper::new(start, area.end().min(end), align).unwrap() {
+                for addr in PageIterWrapper::new(
+                    start.align_down(align),
+                    end.align_up(align).min(area.end()),
+                    align,
+                )
+                .unwrap()
+                {
                     match self.pt.query(addr) {
                         #[allow(unused_variables)]
                         Ok((paddr, flags, page_size)) => {
@@ -323,7 +328,8 @@ impl AddrSpace {
                                     && !Self::handle_cow_fault(
                                         addr,
                                         paddr,
-                                        flags,
+                                        // Add write to flags (area.flags contains write)
+                                        area.flags(),
                                         page_size,
                                         &mut self.pt,
                                     )
@@ -372,10 +378,13 @@ impl AddrSpace {
             .skip_while(move |a| a.end() <= start)
             .take_while(move |a| a.start() < end)
         {
-            let area_align = match area.backend() {
-                Backend::Alloc { align, .. } => *align,
-                Backend::Linear { align, .. } => *align,
-                Backend::Shared { pages } => pages.align,
+            let area_align = match *area.backend() {
+                Backend::Alloc { populate: _, align } => align,
+                Backend::Linear {
+                    pa_va_offset: _,
+                    align,
+                } => align,
+                Backend::Shared { ref pages } => pages.align,
             };
 
             let unmap_start = start.max(area.start());
@@ -547,19 +556,19 @@ impl AddrSpace {
                 // - shared pages (If there is a shared page in the vma)
                 // - cow
                 #[cfg(feature = "cow")]
-                if access_flags.contains(MappingFlags::WRITE) {
-                    if let Ok((paddr, _, page_size)) = self.pt.query(vaddr) {
-                        // 1. page fault caused by write
-                        // 2. pte exists
-                        // 3. Not shared memory
-                        return Self::handle_cow_fault(
-                            vaddr,
-                            paddr,
-                            orig_flags,
-                            page_size,
-                            &mut self.pt,
-                        );
-                    }
+                if access_flags.contains(MappingFlags::WRITE)
+                    && let Ok((paddr, _, page_size)) = self.pt.query(vaddr)
+                {
+                    // 1. page fault caused by write
+                    // 2. pte exists
+                    // 3. Not shared memory
+                    return Self::handle_cow_fault(
+                        vaddr,
+                        paddr,
+                        orig_flags,
+                        page_size,
+                        &mut self.pt,
+                    );
                 }
 
                 return area
@@ -589,8 +598,8 @@ impl AddrSpace {
     /// ### Behavior without `cow` Feature
     /// - Each mapped page in the original address space is copied into the
     ///   corresponding address in the new address space.
-    /// - If the target address in the new space is not mapped, a page fault is
-    ///   handled via [`Backend::handle_page_fault`], and memory is allocated before copying.
+    /// - If the target address in the new space is not mapped, a page fault will be
+    ///   handled, and memory is allocated before copying.
     /// - The actual copying is done using [`core::ptr::copy_nonoverlapping`] at the
     ///   physical address level.
     pub fn try_clone(&mut self) -> AxResult<Self> {
@@ -617,7 +626,7 @@ impl AddrSpace {
             let align = match area.backend() {
                 Backend::Alloc { align, .. } => *align,
                 // Linear-backed regions are usually allocated by the kernel and are shared
-                Backend::Shared { .. } | Backend::Linear { .. } => continue,
+                Backend::Linear { .. } | Backend::Shared { .. } => continue,
             };
 
             #[cfg(feature = "cow")]
@@ -708,6 +717,8 @@ impl AddrSpace {
         align: PageSize,
         pt: &mut PageTable,
     ) -> bool {
+        assert!(flags.contains(MappingFlags::WRITE));
+
         let paddr = paddr.align_down(align);
 
         match frame_table().ref_count(paddr) {
