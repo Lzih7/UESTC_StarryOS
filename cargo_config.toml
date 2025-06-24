@@ -1,0 +1,78 @@
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source."git+https://github.com/Mivik/lwext4_rust?rev=ebd38f6"]
+git = "https://github.com/Mivik/lwext4_rust"
+rev = "ebd38f6"
+replace-with = "vendored-sources"
+
+[source."git+https://github.com/Mivik/rust-fatfs?rev=2685439"]
+git = "https://github.com/Mivik/rust-fatfs"
+rev = "2685439"
+replace-with = "vendored-sources"
+
+[source."git+https://github.com/Starry-Mix-THU/axfs-ng-vfs?rev=f488cdf"]
+git = "https://github.com/Starry-Mix-THU/axfs-ng-vfs"
+rev = "f488cdf"
+replace-with = "vendored-sources"
+
+[source."git+https://github.com/Starry-Mix-THU/kernel_elf_parser.git?rev=3b99715"]
+git = "https://github.com/Starry-Mix-THU/kernel_elf_parser.git"
+rev = "3b99715"
+replace-with = "vendored-sources"
+
+[source."git+https://github.com/Starry-Mix-THU/page_table_multiarch.git?rev=e33b1e5"]
+git = "https://github.com/Starry-Mix-THU/page_table_multiarch.git"
+rev = "e33b1e5"
+replace-with = "vendored-sources"
+
+[source."git+https://github.com/Starry-OS/axprocess.git"]
+git = "https://github.com/Starry-OS/axprocess.git"
+replace-with = "vendored-sources"
+
+[source."git+https://github.com/Starry-OS/axsignal.git?rev=b5b6089"]
+git = "https://github.com/Starry-OS/axsignal.git"
+rev = "b5b6089"
+replace-with = "vendored-sources"
+
+[source."git+https://github.com/Starry-OS/weak-map.git"]
+git = "https://github.com/Starry-OS/weak-map.git"
+replace-with = "vendored-sources"
+
+[source."git+https://github.com/arceos-org/allocator.git?tag=v0.1.1"]
+git = "https://github.com/arceos-org/allocator.git"
+tag = "v0.1.1"
+replace-with = "vendored-sources"
+
+[source."git+https://github.com/arceos-org/axdriver_crates.git?tag=v0.1.2"]
+git = "https://github.com/arceos-org/axdriver_crates.git"
+tag = "v0.1.2"
+replace-with = "vendored-sources"
+
+[source."git+https://github.com/arceos-org/linked_list.git?tag=v0.1.0"]
+git = "https://github.com/arceos-org/linked_list.git"
+tag = "v0.1.0"
+replace-with = "vendored-sources"
+
+[source."git+https://github.com/arceos-org/scheduler.git?tag=v0.1.0"]
+git = "https://github.com/arceos-org/scheduler.git"
+tag = "v0.1.0"
+replace-with = "vendored-sources"
+
+[source."git+https://github.com/arceos-org/slab_allocator.git?tag=v0.3.1"]
+git = "https://github.com/arceos-org/slab_allocator.git"
+tag = "v0.3.1"
+replace-with = "vendored-sources"
+
+[source."git+https://github.com/jasonwhite/syscalls.git?rev=92624de"]
+git = "https://github.com/jasonwhite/syscalls.git"
+rev = "92624de"
+replace-with = "vendored-sources"
+
+[source."git+https://github.com/rcore-os/smoltcp.git?rev=8bf9a9a"]
+git = "https://github.com/rcore-os/smoltcp.git"
+rev = "8bf9a9a"
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "vendor"

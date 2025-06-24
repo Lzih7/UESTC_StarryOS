@@ -1,0 +1,12 @@
+/.idea
+.DS_Store
+*.elf
+*.bin
+**/target/
+**/Cargo.lock
+/.axconfig.*
+*.img
+/kernel-rv
+/kernel-la
+/.cargo
+/.crates*
