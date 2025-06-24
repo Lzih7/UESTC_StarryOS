@@ -10,7 +10,7 @@
 # See Cargo.toml.orig for the original contents.
 
 [package]
-edition = "2021"
+edition = "2024"
 name = "lwext4_rust"
 version = "0.2.0"
 authors = [
@@ -51,4 +51,4 @@ optional = true
 default-features = false
 
 [build-dependencies]
-bindgen = "0.71"
+bindgen = "0.72"

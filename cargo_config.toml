@@ -11,9 +11,9 @@ git = "https://github.com/Starry-Mix-THU/kernel_elf_parser.git"
 rev = "3b99715"
 replace-with = "vendored-sources"
 
-[source."git+https://github.com/Starry-Mix-THU/lwext4_rust?rev=ebd38f6"]
+[source."git+https://github.com/Starry-Mix-THU/lwext4_rust?rev=5c2c386"]
 git = "https://github.com/Starry-Mix-THU/lwext4_rust"
-rev = "ebd38f6"
+rev = "5c2c386"
 replace-with = "vendored-sources"
 
 [source."git+https://github.com/Starry-Mix-THU/page_table_multiarch.git?rev=e33b1e5"]
