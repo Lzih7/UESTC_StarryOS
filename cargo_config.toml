@@ -1,6 +1,11 @@
 [source.crates-io]
 replace-with = "vendored-sources"
 
+[source."git+https://github.com/Starry-Mix-THU/allocator.git?rev=d5feebd"]
+git = "https://github.com/Starry-Mix-THU/allocator.git"
+rev = "d5feebd"
+replace-with = "vendored-sources"
+
 [source."git+https://github.com/Starry-Mix-THU/axfs-ng-vfs?rev=f488cdf"]
 git = "https://github.com/Starry-Mix-THU/axfs-ng-vfs"
 rev = "f488cdf"
@@ -37,11 +42,6 @@ replace-with = "vendored-sources"
 
 [source."git+https://github.com/Starry-OS/weak-map.git"]
 git = "https://github.com/Starry-OS/weak-map.git"
-replace-with = "vendored-sources"
-
-[source."git+https://github.com/arceos-org/allocator.git?tag=v0.1.1"]
-git = "https://github.com/arceos-org/allocator.git"
-tag = "v0.1.1"
 replace-with = "vendored-sources"
 
 [source."git+https://github.com/arceos-org/axdriver_crates.git?tag=v0.1.2"]
