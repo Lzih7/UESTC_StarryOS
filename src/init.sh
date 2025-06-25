@@ -45,23 +45,24 @@ echo
 
 echo @@@@@@@@@@ musl @@@@@@@@@@
 cd /musl
-# ./basic_testcode.sh
-# ./lua_testcode.sh
-# ./libctest_testcode.sh
-# ./busybox_testcode.sh
+./basic_testcode.sh
+./lua_testcode.sh
+./libctest_testcode.sh
+./busybox_testcode.sh
 ./libcbench_testcode.sh
 
 # cp iozone iozone_testcode.sh /tmp
 # cd /tmp
-# ./iozone_testcode.sh
+./iozone_testcode.sh
 
 echo @@@@@@@@@@ glibc @@@@@@@@@@
 cd /glibc
-# ./basic_testcode.sh
-# ./lua_testcode.sh
-# ./busybox_testcode.sh
+./basic_testcode.sh
+./lua_testcode.sh
+./libctest_testcode.sh
+./busybox_testcode.sh
 ./libcbench_testcode.sh
 
 # cp iozone iozone_testcode.sh /tmp
 # cd /tmp
-# ./iozone_testcode.sh
+./iozone_testcode.sh
