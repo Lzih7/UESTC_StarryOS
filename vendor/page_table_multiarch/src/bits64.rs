@@ -27,6 +27,8 @@ const fn p1_index(vaddr: usize) -> usize {
 /// When the [`PageTable64`] itself is dropped.
 pub struct PageTable64<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> {
     root_paddr: PhysAddr,
+    #[cfg(feature = "copy-from")]
+    borrowed_entries: bitmaps::Bitmap<ENTRY_COUNT>,
     _phantom: PhantomData<(M, PTE, H)>,
 }
 
@@ -38,6 +40,8 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
         let root_paddr = Self::alloc_table()?;
         Ok(Self {
             root_paddr,
+            #[cfg(feature = "copy-from")]
+            borrowed_entries: bitmaps::Bitmap::new(),
             _phantom: PhantomData,
         })
     }
@@ -324,7 +328,14 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
         )
     }
 
-    fn top_level_idx_range(&self, start: M::VirtAddr, size: usize) -> (usize, usize) {
+    /// Copy entries from another page table within the given virtual memory range.
+    #[cfg(feature = "copy-from")]
+    pub fn copy_from(&mut self, other: &Self, start: M::VirtAddr, size: usize) {
+        if size == 0 {
+            return;
+        }
+        let src_table = self.table_of(other.root_paddr);
+        let dst_table = self.table_of_mut(self.root_paddr);
         let index_fn = if M::LEVELS == 3 {
             p3_index
         } else if M::LEVELS == 4 {
@@ -336,74 +347,13 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
         let end_idx = index_fn(start.into() + size - 1) + 1;
         assert!(start_idx < ENTRY_COUNT);
         assert!(end_idx <= ENTRY_COUNT);
-        (start_idx, end_idx)
-    }
-
-    /// Copy entries from another page table within the given virtual memory range.
-    pub fn copy_from(&mut self, other: &Self, start: M::VirtAddr, size: usize) {
-        if size == 0 {
-            return;
+        for i in start_idx..end_idx {
+            let entry = &mut dst_table[i];
+            if !self.borrowed_entries.set(i, true) {
+                self.dealloc_tree(entry, 1);
+            }
+            *entry = src_table[i];
         }
-        let src_table = self.table_of(other.root_paddr);
-        let dst_table = self.table_of_mut(self.root_paddr);
-        let (start_idx, end_idx) = self.top_level_idx_range(start, size);
-        dst_table[start_idx..end_idx].copy_from_slice(&src_table[start_idx..end_idx]);
-    }
-
-    /// Undoes the copy of entries from another page table within the given
-    /// virtual memory range.
-    ///
-    /// This is the inverse operation of [`PageTable64::copy_from`]. It might be
-    /// useful when you need to drop a page table, but some of its entries are
-    /// copied from another actively used page table, so you need to unlink the
-    /// shared entries first.
-    pub fn clear_copy_range(&mut self, start: M::VirtAddr, size: usize) {
-        if size == 0 {
-            return;
-        }
-        let table = self.table_of_mut(self.root_paddr);
-        let (start_idx, end_idx) = self.top_level_idx_range(start, size);
-        for pte in &mut table[start_idx..end_idx] {
-            pte.clear();
-        }
-    }
-
-    pub fn is_dirty(&self, vaddr: M::VirtAddr) -> PagingResult<bool> {
-        let (entry, _) = self.get_entry(vaddr)?;
-        if !entry.is_present() {
-            return Err(PagingError::NotMapped);
-        }
-
-        Ok(entry.is_dirty())
-    }
-
-    pub fn set_dirty(&mut self, vaddr: M::VirtAddr, dirty: bool) -> PagingResult<()> {
-        let (entry, _) = self.get_entry_mut(vaddr)?;
-        if !entry.is_present() {
-            return Err(PagingError::NotMapped);
-        }
-
-        entry.set_dirty(dirty);
-        Ok(())
-    }
-
-    pub fn is_accessed(&self, vaddr: M::VirtAddr) -> PagingResult<bool> {
-        let (entry, _) = self.get_entry(vaddr)?;
-        if !entry.is_present() {
-            return Err(PagingError::NotMapped);
-        }
-
-        Ok(entry.is_accessed())
-    }
-
-    pub fn set_accessed(&mut self, vaddr: M::VirtAddr, accessed: bool) -> PagingResult<()> {
-        let (entry, _) = self.get_entry_mut(vaddr)?;
-        if !entry.is_present() {
-            return Err(PagingError::NotMapped);
-        }
-
-        entry.set_accessed(accessed);
-        Ok(())
     }
 }
 
@@ -581,20 +531,31 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
         }
         Ok(())
     }
+
+    fn dealloc_tree(&self, table_entry: &PTE, level: usize) {
+        // don't free the entries in last level, they are not array.
+        if level < M::LEVELS - 1 {
+            if let Ok(table) = self.next_table(table_entry) {
+                for entry in table {
+                    self.dealloc_tree(entry, level + 1);
+                }
+                H::dealloc_frame(table_entry.paddr());
+            }
+        }
+    }
 }
 
 impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> Drop for PageTable64<M, PTE, H> {
     fn drop(&mut self) {
-        // don't free the entries in last level, they are not array.
-        let _ = self.walk(
-            usize::MAX,
-            None,
-            Some(&|level, _index, _vaddr, entry: &PTE| {
-                if level < M::LEVELS - 1 && entry.is_present() && !entry.is_huge() {
-                    H::dealloc_frame(entry.paddr());
-                }
-            }),
-        );
+        let root = self.table_of(self.root_paddr);
+        #[allow(unused_variables)]
+        for (i, entry) in root.iter().enumerate() {
+            #[cfg(feature = "copy-from")]
+            if self.borrowed_entries.get(i) {
+                continue;
+            }
+            self.dealloc_tree(entry, 1);
+        }
         H::dealloc_frame(self.root_paddr());
     }
 }

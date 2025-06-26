@@ -11,6 +11,16 @@ git = "https://github.com/Starry-Mix-THU/axfs-ng-vfs"
 rev = "f488cdf"
 replace-with = "vendored-sources"
 
+[source."git+https://github.com/Starry-Mix-THU/axprocess.git?rev=1666809"]
+git = "https://github.com/Starry-Mix-THU/axprocess.git"
+rev = "1666809"
+replace-with = "vendored-sources"
+
+[source."git+https://github.com/Starry-Mix-THU/axsignal.git?rev=9d82a33"]
+git = "https://github.com/Starry-Mix-THU/axsignal.git"
+rev = "9d82a33"
+replace-with = "vendored-sources"
+
 [source."git+https://github.com/Starry-Mix-THU/flatten_objects.git?rev=e08873e"]
 git = "https://github.com/Starry-Mix-THU/flatten_objects.git"
 rev = "e08873e"
@@ -26,24 +36,9 @@ git = "https://github.com/Starry-Mix-THU/lwext4_rust"
 rev = "5c2c386"
 replace-with = "vendored-sources"
 
-[source."git+https://github.com/Starry-Mix-THU/page_table_multiarch.git?rev=e33b1e5"]
-git = "https://github.com/Starry-Mix-THU/page_table_multiarch.git"
-rev = "e33b1e5"
-replace-with = "vendored-sources"
-
 [source."git+https://github.com/Starry-Mix-THU/rust-fatfs?rev=2685439"]
 git = "https://github.com/Starry-Mix-THU/rust-fatfs"
 rev = "2685439"
-replace-with = "vendored-sources"
-
-[source."git+https://github.com/Starry-OS/axprocess.git?rev=d483f7b"]
-git = "https://github.com/Starry-OS/axprocess.git"
-rev = "d483f7b"
-replace-with = "vendored-sources"
-
-[source."git+https://github.com/Starry-OS/axsignal.git?rev=9d82a33"]
-git = "https://github.com/Starry-OS/axsignal.git"
-rev = "9d82a33"
 replace-with = "vendored-sources"
 
 [source."git+https://github.com/arceos-org/axdriver_crates.git?tag=v0.1.2"]
@@ -54,6 +49,11 @@ replace-with = "vendored-sources"
 [source."git+https://github.com/arceos-org/linked_list.git?tag=v0.1.0"]
 git = "https://github.com/arceos-org/linked_list.git"
 tag = "v0.1.0"
+replace-with = "vendored-sources"
+
+[source."git+https://github.com/arceos-org/page_table_multiarch.git?rev=9d76d22"]
+git = "https://github.com/arceos-org/page_table_multiarch.git"
+rev = "9d76d22"
 replace-with = "vendored-sources"
 
 [source."git+https://github.com/arceos-org/scheduler.git?tag=v0.1.0"]

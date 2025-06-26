@@ -46,16 +46,27 @@ rustc-args = [
     "doc",
 ]
 
+[features]
+copy-from = ["dep:bitmaps"]
+default = []
+
 [lib]
 name = "page_table_multiarch"
 path = "src/lib.rs"
 
 [dependencies]
 log = "0.4"
-memory_addr = "0.4"
+
+[dependencies.bitmaps]
+version = "3.2"
+optional = true
+default-features = false
+
+[dependencies.memory_addr]
+version = "0.4"
 
 [dependencies.page_table_entry]
-version = "0.5.3"
+version = "0.5.2"
 path = "../page_table_entry"
 
 [target.'cfg(any(target_arch = "riscv32", target_arch = "riscv64", doc))'.dependencies.riscv]
