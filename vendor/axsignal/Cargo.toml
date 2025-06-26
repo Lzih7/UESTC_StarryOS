@@ -13,6 +13,10 @@
 edition = "2024"
 name = "axsignal"
 version = "0.1.0"
+authors = [
+    "Mivik <mivikq@gmail.com>",
+    "Asakura Mizu <asakuramizu111@gmail.com>",
+]
 build = "build.rs"
 autolib = false
 autobins = false
@@ -20,6 +24,7 @@ autoexamples = false
 autotests = false
 autobenches = false
 readme = false
+repository = "https://github.com/Starry-OS/axsignal"
 
 [lib]
 name = "axsignal"
@@ -33,16 +38,9 @@ lock_api = "0.4.12"
 log = "0.4"
 strum_macros = "0.27.1"
 
-[dependencies.axconfig]
-git = "https://github.com/oscomp/arceos.git"
-
 [dependencies.axhal]
 git = "https://github.com/oscomp/arceos.git"
 features = ["uspace"]
-
-[dependencies.axtask]
-git = "https://github.com/oscomp/arceos.git"
-features = ["multitask"]
 
 [dependencies.derive_more]
 version = "2.0.1"

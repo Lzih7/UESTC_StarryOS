@@ -31,13 +31,14 @@ git = "https://github.com/Starry-Mix-THU/rust-fatfs"
 rev = "2685439"
 replace-with = "vendored-sources"
 
-[source."git+https://github.com/Starry-OS/axprocess.git"]
+[source."git+https://github.com/Starry-OS/axprocess.git?rev=57d4480"]
 git = "https://github.com/Starry-OS/axprocess.git"
+rev = "57d4480"
 replace-with = "vendored-sources"
 
-[source."git+https://github.com/Starry-OS/axsignal.git?rev=b5b6089"]
+[source."git+https://github.com/Starry-OS/axsignal.git?rev=9d82a33"]
 git = "https://github.com/Starry-OS/axsignal.git"
-rev = "b5b6089"
+rev = "9d82a33"
 replace-with = "vendored-sources"
 
 [source."git+https://github.com/Starry-OS/weak-map.git"]
