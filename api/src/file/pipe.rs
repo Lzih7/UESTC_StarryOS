@@ -158,7 +158,7 @@ impl FileLike for Pipe {
                 }
                 drop(ring_buffer);
                 // Buffer is full, wait for read end to consume
-                yield_check_signals()?;
+                axtask::yield_now(); // TODO: use synconize primitive
                 continue;
             }
             for _ in 0..loop_write {

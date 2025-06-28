@@ -13,15 +13,21 @@ struct StdinRaw;
 impl Read for StdinRaw {
     // Non-blocking read, returns number of bytes read.
     fn read(&mut self, buf: &mut [u8]) -> AxResult<usize> {
-        let mut bytes = buf.to_vec();
-        let len = axhal::console::read_bytes(&mut bytes);
-        for c in &mut buf[..len] {
-            if *c == b'\r' {
-                *c = b'\n';
+        let mut read_len = 0;
+        while read_len < buf.len() {
+            let len = axhal::console::read_bytes(&mut buf[read_len..]);
+            if len == 0 {
+                break;
+            }
+            read_len += len;
+
+            for c in &mut buf[..len] {
+                if *c == b'\r' {
+                    *c = b'\n';
+                }
             }
         }
-        buf[..len].copy_from_slice(&bytes[..len]);
-        Ok(len)
+        Ok(read_len)
     }
 }
 
@@ -29,9 +35,8 @@ struct StdoutRaw;
 
 impl Write for StdoutRaw {
     fn write(&mut self, buf: &[u8]) -> AxResult<usize> {
-        let bytes = buf.to_vec();
-        axhal::console::write_bytes(&bytes);
-        Ok(bytes.len())
+        axhal::console::write_bytes(buf);
+        Ok(buf.len())
     }
 
     fn flush(&mut self) -> AxResult {

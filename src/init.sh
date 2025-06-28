@@ -22,6 +22,8 @@ ln -v -s /lib /lib64
 mkdir -v /usr
 ln -v -s /lib /usr/lib64
 
+mkdir -v -p /var/tmp
+
 echo @@@@@@@@@@ files @@@@@@@@@@
 ls -lhAR /lib
 echo @@@@@@@@@@ env @@@@@@@@@@
