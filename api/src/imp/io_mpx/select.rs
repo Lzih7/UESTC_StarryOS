@@ -12,6 +12,7 @@ use linux_raw_sys::{
 use crate::{
     file::get_file_like,
     ptr::{UserConstPtr, UserPtr, nullable},
+    signal::yield_check_signals,
     time::TimeValueLike,
 };
 
@@ -165,11 +166,11 @@ fn do_select(
             return Ok(res as _);
         }
 
+        yield_check_signals()?;
+
         if deadline.is_some_and(|d| wall_time() >= d) {
             return Ok(0);
         }
-
-        axtask::yield_now();
     }
 }
 

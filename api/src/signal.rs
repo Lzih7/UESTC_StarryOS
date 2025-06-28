@@ -43,7 +43,7 @@ pub fn check_signals(tf: &mut TrapFrame, restore_blocked: Option<SignalSet>) -> 
 }
 
 // FIXME: deal with syscall restart properly
-pub fn yield_with_interrupt() -> LinuxResult {
+pub fn yield_check_signals() -> LinuxResult {
     let tf = unsafe {
         current()
             .kernel_stack_top()
@@ -57,6 +57,8 @@ pub fn yield_with_interrupt() -> LinuxResult {
     if check_signals(tf, None) {
         return Err(LinuxError::EINTR);
     }
+
+    axtask::yield_now();
 
     Ok(())
 }
