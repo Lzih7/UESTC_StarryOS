@@ -1,3 +1,4 @@
+use alloc::string::ToString;
 use axerrno::{LinuxError, LinuxResult};
 use axhal::{
     arch::TrapFrame,
@@ -102,7 +103,7 @@ fn handle_syscall_impl(tf: &mut TrapFrame, sysno: Sysno) -> LinuxResult<isize> {
         Sysno::dup => sys_dup(tf.arg0() as _),
         #[cfg(target_arch = "x86_64")]
         Sysno::dup2 => sys_dup2(tf.arg0() as _, tf.arg1() as _),
-        Sysno::dup3 => sys_dup2(tf.arg0() as _, tf.arg1() as _),
+        Sysno::dup3 => sys_dup3(tf.arg0() as _, tf.arg1() as _, tf.arg2() as _),
         Sysno::fcntl => sys_fcntl(tf.arg0() as _, tf.arg1() as _, tf.arg2() as _),
 
         // io
@@ -157,6 +158,14 @@ fn handle_syscall_impl(tf: &mut TrapFrame, sysno: Sysno) -> LinuxResult<isize> {
             tf.arg1() as _,
             tf.arg2().into(),
             tf.arg3() as _,
+        ),
+        Sysno::splice => sys_splice(
+            tf.arg0() as _,
+            tf.arg1().into(),
+            tf.arg2() as _,
+            tf.arg3().into(),
+            tf.arg4() as _,
+            tf.arg5() as _,
         ),
 
         // io mpx
@@ -262,7 +271,12 @@ fn handle_syscall_impl(tf: &mut TrapFrame, sysno: Sysno) -> LinuxResult<isize> {
         // task sched
         Sysno::sched_yield => sys_sched_yield(),
         Sysno::nanosleep => sys_nanosleep(tf.arg0().into(), tf.arg1().into()),
-        Sysno::clock_nanosleep => sys_nanosleep(tf.arg2().into(), tf.arg3().into()),
+        Sysno::clock_nanosleep => sys_clock_nanosleep(
+            tf.arg0() as _,
+            tf.arg1() as _,
+            tf.arg2().into(),
+            tf.arg3().into(),
+        ),
         Sysno::sched_getaffinity => {
             sys_sched_getaffinity(tf.arg0() as _, tf.arg1() as _, tf.arg2().into())
         }
@@ -368,6 +382,7 @@ fn handle_syscall_impl(tf: &mut TrapFrame, sysno: Sysno) -> LinuxResult<isize> {
         Sysno::gettimeofday => sys_gettimeofday(tf.arg0().into()),
         Sysno::times => sys_times(tf.arg0().into()),
         Sysno::clock_gettime => sys_clock_gettime(tf.arg0() as _, tf.arg1().into()),
+        Sysno::clock_getres => sys_clock_getres(tf.arg0() as _, tf.arg1().into()),
         Sysno::getitimer => sys_getitimer(tf.arg0() as _, tf.arg1().into()),
         Sysno::setitimer => sys_setitimer(tf.arg0() as _, tf.arg1().into(), tf.arg2().into()),
 
@@ -433,7 +448,11 @@ fn handle_syscall(tf: &mut TrapFrame, syscall_num: usize) -> isize {
     let result = sysno
         .ok_or(LinuxError::ENOSYS)
         .and_then(|sysno| handle_syscall_impl(tf, sysno));
-    debug!("Syscall {:?} return {:?}", sysno, result);
+    debug!(
+        "Syscall {} return {:?}",
+        sysno.map_or("(invalid)".to_string(), |s| s.to_string()),
+        result
+    );
 
     time_stat_from_kernel_to_user();
     result.unwrap_or_else(|err| -err.code() as _)
