@@ -6,9 +6,9 @@ git = "https://github.com/Starry-Mix-THU/allocator.git"
 rev = "d5feebd"
 replace-with = "vendored-sources"
 
-[source."git+https://github.com/Starry-Mix-THU/axfs-ng-vfs?rev=5a5f647"]
+[source."git+https://github.com/Starry-Mix-THU/axfs-ng-vfs?rev=1ccf20a"]
 git = "https://github.com/Starry-Mix-THU/axfs-ng-vfs"
-rev = "5a5f647"
+rev = "1ccf20a"
 replace-with = "vendored-sources"
 
 [source."git+https://github.com/Starry-Mix-THU/axprocess.git?rev=1666809"]
