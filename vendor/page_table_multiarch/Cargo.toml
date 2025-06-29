@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.85"
 name = "page_table_multiarch"
-version = "0.5.3"
+version = "0.5.4"
 authors = ["Yuekai Jia <equation618@gmail.com>"]
 build = false
 autolib = false
@@ -39,6 +39,7 @@ categories = [
 ]
 license = "GPL-3.0-or-later OR Apache-2.0 OR MulanPSL-2.0"
 repository = "https://github.com/arceos-org/page_table_multiarch"
+resolver = "2"
 
 [package.metadata.docs.rs]
 rustc-args = [
@@ -54,24 +55,23 @@ default = []
 name = "page_table_multiarch"
 path = "src/lib.rs"
 
-[dependencies]
-log = "0.4"
-
 [dependencies.bitmaps]
 version = "3.2"
 optional = true
 default-features = false
 
+[dependencies.log]
+version = "0.4"
+
 [dependencies.memory_addr]
 version = "0.4"
 
 [dependencies.page_table_entry]
-version = "0.5.2"
-path = "../page_table_entry"
+version = "0.5"
 
 [target.'cfg(any(target_arch = "riscv32", target_arch = "riscv64", doc))'.dependencies.riscv]
-version = "0.12"
+version = "0.14"
 default-features = false
 
-[target.'cfg(any(target_arch = "x86_64", doc))'.dependencies]
-x86 = "0.52"
+[target.'cfg(any(target_arch = "x86_64", doc))'.dependencies.x86]
+version = "0.52"

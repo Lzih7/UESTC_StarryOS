@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased]
 
+## [v0.14.0] - 2025-06-10
+
+### Added
+
+- CSR helper macro `write_composite_csr` for writing 64-bit CSRs on 32-bit targets.
+- Write utilities for `mcycle`, `minstret`
+- Add `senvcfg` CSR
+- Add `scontext` CSR
+- Add `mconfigptr` CSR
+- Bump MSRV to 1.67.0 for `log` to `ilog` name change
+- Add `mtval2` CSR
+
+### Changed
+
+- Simplify `riscv::interrupt::machine::nested`
+
 ## [v0.13.0] - 2025-02-18
 
 ### Added

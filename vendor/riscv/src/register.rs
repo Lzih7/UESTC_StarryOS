@@ -57,6 +57,8 @@ pub mod stvec;
 
 // Supervisor Trap Handling
 pub mod scause;
+pub mod scontext;
+pub mod senvcfg;
 pub mod sepc;
 pub mod sip;
 pub mod sscratch;
@@ -86,7 +88,9 @@ pub mod mcause;
 pub mod mepc;
 pub mod mip;
 pub mod mscratch;
+pub mod mtinst;
 pub mod mtval;
+pub mod mtval2;
 
 // Machine Protection and Translation
 mod pmpcfgx;
@@ -106,6 +110,9 @@ pub mod minstreth;
 // Machine Counter Setup
 mod mhpmeventx;
 pub use self::mhpmeventx::*;
+
+// Machine configuration
+pub mod mconfigptr;
 
 #[cfg(test)]
 mod tests;

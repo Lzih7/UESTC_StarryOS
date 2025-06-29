@@ -51,11 +51,6 @@ git = "https://github.com/arceos-org/linked_list.git"
 tag = "v0.1.0"
 replace-with = "vendored-sources"
 
-[source."git+https://github.com/arceos-org/page_table_multiarch.git?rev=9d76d22"]
-git = "https://github.com/arceos-org/page_table_multiarch.git"
-rev = "9d76d22"
-replace-with = "vendored-sources"
-
 [source."git+https://github.com/arceos-org/scheduler.git?tag=v0.1.0"]
 git = "https://github.com/arceos-org/scheduler.git"
 tag = "v0.1.0"

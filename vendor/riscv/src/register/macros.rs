@@ -449,6 +449,30 @@ macro_rules! read_composite_csr {
     };
 }
 
+/// Convenience macro to write a composite value to a CSR register.
+///
+/// - `RV32`: writes 32-bits into `hi` and 32-bits into `lo` to create a 64-bit value
+/// - `RV64`: writes a 64-bit value into `lo`
+#[macro_export]
+macro_rules! write_composite_csr {
+    ($hi:expr, $lo:expr) => {
+        /// Writes the CSR as a 64-bit value
+        #[inline]
+        pub unsafe fn write64(bits: u64) {
+            match () {
+                #[cfg(target_arch = "riscv32")]
+                () => {
+                    $hi((bits >> 32) as usize);
+                    $lo(bits as usize);
+                }
+
+                #[cfg(not(target_arch = "riscv32"))]
+                () => $lo(bits as usize),
+            }
+        }
+    };
+}
+
 macro_rules! set_pmp {
     () => {
         /// Set the pmp configuration corresponding to the index.
@@ -983,13 +1007,13 @@ macro_rules! test_csr_field {
     // test a single bit field
     ($reg:ident, $field:ident) => {{
         $crate::paste! {
-            assert!(!$reg.$field());
+            let val = $reg.$field();
 
-            $reg.[<set_ $field>](true);
-            assert!($reg.$field());
+            $reg.[<set_ $field>](!val);
+            assert_eq!($reg.$field(), !val);
 
-            $reg.[<set_ $field>](false);
-            assert!(!$reg.$field());
+            $reg.[<set_ $field>](val);
+            assert_eq!($reg.$field(), val);
         }
     }};
 
@@ -1023,6 +1047,26 @@ macro_rules! test_csr_field {
             $reg.[<set_ $field>]($var);
             assert_eq!($reg.$field(), $var);
             assert_eq!($reg.[<try_ $field>](), Ok($var));
+        }
+    }};
+
+    // test a multi-bit bitfield
+    ($reg:ident, $field:ident: [$start:expr, $end:expr], $reset:expr) => {{
+        let bits = $reg.bits();
+
+        let shift = $end - $start + 1;
+        let mask = (1usize << shift) - 1;
+
+        let exp_val = (bits >> $start) & mask;
+
+        $crate::paste! {
+            assert_eq!($reg.$field(), exp_val);
+
+            $reg.[<set_ $field>]($reset);
+            assert_eq!($reg.$field(), $reset);
+
+            $reg.[<set_ $field>](exp_val);
+            assert_eq!($reg.$field(), exp_val);
         }
     }};
 }

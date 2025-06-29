@@ -11,9 +11,9 @@
 
 [package]
 edition = "2021"
-rust-version = "1.61"
+rust-version = "1.67"
 name = "riscv"
-version = "0.13.0"
+version = "0.14.0"
 authors = ["The RISC-V Team <risc-v@teams.rust-embedded.org>"]
 build = "build.rs"
 autolib = false
@@ -48,6 +48,11 @@ targets = [
     "riscv64gc-unknown-none-elf",
 ]
 
+[features]
+critical-section-single-hart = ["critical-section/restore-state-bool"]
+default = ["riscv-macros"]
+s-mode = []
+
 [lib]
 name = "riscv"
 path = "src/lib.rs"
@@ -67,8 +72,3 @@ optional = true
 
 [dependencies.riscv-pac]
 version = "0.2.0"
-
-[features]
-critical-section-single-hart = ["critical-section/restore-state-bool"]
-default = ["riscv-macros"]
-s-mode = []
