@@ -185,12 +185,8 @@ pub fn load_user_app(
         };
         let ptr = FS_CONTEXT.lock().resolve(ldso)?.entry().as_ptr();
         match CACHED_ELF.read().get(&ptr) {
-            Some((elf, _)) => {
-                warn!("Using cached ELF for {}", ldso);
-                loader(&elf)?
-            },
+            Some((elf, _)) => loader(&elf)?,
             None => {
-                warn!("UNCACHED HAHA {}", FS_CONTEXT.lock().resolve(ldso)?.absolute_path()?);
                 let file_data = FS_CONTEXT.lock().read(ldso)?;
                 let ldso_elf = ElfFile::new(&file_data).map_err(|_| LinuxError::ENOEXEC)?;
                 loader(&ldso_elf)?
