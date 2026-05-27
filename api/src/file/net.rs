@@ -138,6 +138,15 @@ impl FileLike for Socket {
         get_file_like(fd)?
             .into_any()
             .downcast::<Self>()
-            .map_err(|_| LinuxError::ENOTSOCK)
+            .map_err(|any| {
+                // O_PATH fd 在 Linux 上不能参与 accept/socket 等操作，
+                // 这类“路径句柄”应优先返回 EBADF，而不是 ENOTSOCK。
+                if let Ok(file) = any.downcast::<super::File>() {
+                    if file.is_path_only() {
+                        return LinuxError::EBADF;
+                    }
+                }
+                LinuxError::ENOTSOCK
+            })
     }
 }

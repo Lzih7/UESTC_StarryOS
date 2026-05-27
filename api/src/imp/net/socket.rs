@@ -1,4 +1,7 @@
-use core::net::SocketAddr;
+use core::{
+    mem::size_of,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+};
 
 use axerrno::{LinuxError, LinuxResult};
 use axnet::{TcpSocket, UdpSocket};
@@ -6,15 +9,43 @@ use axsync::Mutex;
 use linux_raw_sys::{
     general::O_NONBLOCK,
     net::{
-        AF_INET, AF_UNIX, IPPROTO_TCP, IPPROTO_UDP, SOCK_DGRAM, SOCK_STREAM, sockaddr, socklen_t,
+        __kernel_sa_family_t, AF_INET, AF_INET6, AF_UNIX, IPPROTO_TCP, IPPROTO_UDP, SOCK_DGRAM,
+        SOCK_RAW, SOCK_STREAM, sockaddr, socklen_t,
     },
 };
 
 use crate::{
-    file::{FileLike, Socket},
+    file::{FileLike, Socket, UnixSocket},
     ptr::{UserConstPtr, UserPtr, nullable},
-    socket::SocketAddrExt,
+    socket::{SocketAddrExt, UnixAddr},
 };
+
+fn current_ipv4_addr() -> Option<Ipv4Addr> {
+    option_env!("AX_IP").and_then(|ip| ip.parse().ok())
+}
+
+fn is_local_bind_addr(addr: &SocketAddr) -> bool {
+    match addr.ip() {
+        IpAddr::V4(ip) => {
+            ip.is_unspecified() || ip.is_loopback() || current_ipv4_addr().is_some_and(|it| it == ip)
+        }
+        IpAddr::V6(ip) => ip.is_unspecified() || ip.is_loopback(),
+    }
+}
+
+fn sockaddr_family(addr: UserConstPtr<sockaddr>, addrlen: socklen_t) -> LinuxResult<u32> {
+    if size_of::<__kernel_sa_family_t>() > addrlen as usize {
+        return Err(LinuxError::EINVAL);
+    }
+    let src_addr = addr.get_as_ref()?;
+    Ok(unsafe {
+        src_addr
+            .__storage
+            .__bindgen_anon_1
+            .__bindgen_anon_1
+            .ss_family as u32
+    })
+}
 
 pub fn sys_socket(domain: u32, raw_ty: u32, proto: u32) -> LinuxResult<isize> {
     debug!(
@@ -23,55 +54,151 @@ pub fn sys_socket(domain: u32, raw_ty: u32, proto: u32) -> LinuxResult<isize> {
     );
     let ty = raw_ty & 0xFF;
 
-    // FIXME: unix domain socket
-    if domain != AF_INET && domain != AF_UNIX {
+    match domain {
+        AF_INET | AF_INET6 => {
+            let socket = match ty {
+                SOCK_STREAM => {
+                    if proto != 0 && proto != IPPROTO_TCP as _ {
+                        return Err(LinuxError::EPROTONOSUPPORT);
+                    }
+                    Socket::Tcp(Mutex::new(TcpSocket::new()))
+                }
+                SOCK_DGRAM => {
+                    if proto != 0 && proto != IPPROTO_UDP as _ {
+                        return Err(LinuxError::EPROTONOSUPPORT);
+                    }
+                    Socket::Udp(Mutex::new(UdpSocket::new()))
+                }
+                SOCK_RAW => return Err(LinuxError::EPROTONOSUPPORT),
+                _ => return Err(LinuxError::EINVAL),
+            };
+            if raw_ty & O_NONBLOCK != 0 {
+                socket.set_nonblocking(true)?;
+            }
+            socket.add_to_fd_table().map(|fd| fd as isize)
+        }
+        AF_UNIX => {
+            // Unix domain socket
+            let socket = match ty {
+                SOCK_STREAM | SOCK_DGRAM => UnixSocket::new(ty),
+                SOCK_RAW => return Err(LinuxError::EPROTONOSUPPORT),
+                _ => return Err(LinuxError::EINVAL),
+            };
+            if raw_ty & O_NONBLOCK != 0 {
+                // TODO: set nonblocking for UnixSocket
+            }
+            socket.add_to_fd_table().map(|fd| fd as isize)
+        }
+        _ => Err(LinuxError::EAFNOSUPPORT),
+    }
+}
+
+pub fn sys_socketpair(
+    domain: u32,
+    raw_ty: u32,
+    proto: u32,
+    sv: UserPtr<[i32; 2]>,
+) -> LinuxResult<isize> {
+    debug!(
+        "sys_socketpair <= domain: {}, ty: {}, proto: {}",
+        domain, raw_ty, proto
+    );
+    let ty = raw_ty & 0xFF;
+
+    if domain != AF_UNIX {
         return Err(LinuxError::EAFNOSUPPORT);
     }
-
-    let socket = match ty {
-        SOCK_STREAM => {
-            if proto != 0 && proto != IPPROTO_TCP as _ {
-                return Err(LinuxError::EPROTONOSUPPORT);
-            }
-            Socket::Tcp(Mutex::new(TcpSocket::new()))
-        }
-        SOCK_DGRAM => {
-            if proto != 0 && proto != IPPROTO_UDP as _ {
-                return Err(LinuxError::EPROTONOSUPPORT);
-            }
-            Socket::Udp(Mutex::new(UdpSocket::new()))
-        }
-        _ => return Err(LinuxError::ESOCKTNOSUPPORT),
-    };
-    if raw_ty & O_NONBLOCK != 0 {
-        socket.set_nonblocking(true)?;
+    if proto != 0 {
+        return Err(LinuxError::EPROTONOSUPPORT);
+    }
+    if ty != SOCK_STREAM {
+        return Err(LinuxError::EOPNOTSUPP);
     }
 
-    socket.add_to_fd_table().map(|fd| fd as isize)
+    let (left, right) = UnixSocket::new_pair(ty);
+    let left = alloc::sync::Arc::new(left);
+    let right = alloc::sync::Arc::new(right);
+    *left.peer_socket.lock() = Some(right.clone());
+    *right.peer_socket.lock() = Some(left.clone());
+    *left.peer_addr.lock() = Some(UnixAddr::Abstract(alloc::vec![]));
+    *right.peer_addr.lock() = Some(UnixAddr::Abstract(alloc::vec![]));
+
+    let fd0 = crate::file::add_file_like(left)?;
+    let fd1 = crate::file::add_file_like(right)?;
+    let sv = sv.get_as_mut()?;
+    sv[0] = fd0;
+    sv[1] = fd1;
+    Ok(0)
 }
 
 pub fn sys_bind(fd: i32, addr: UserConstPtr<sockaddr>, addrlen: u32) -> LinuxResult<isize> {
-    let addr = SocketAddr::read_from_user(addr, addrlen)?;
-    debug!("sys_bind <= fd: {}, addr: {:?}", fd, addr);
+    let family = sockaddr_family(addr, addrlen)?;
+    
+    match family {
+        AF_UNIX => {
+            let unix_addr = UnixAddr::read_from_user(addr, addrlen)?;
+            debug!("sys_bind <= fd: {}, unix_addr: {:?}", fd, unix_addr);
+            
+            // Try to get UnixSocket first, fall back to error handling for other socket types
+            let socket = UnixSocket::from_fd(fd);
+            if let Ok(unix_sock) = socket {
+                unix_sock.bind(unix_addr)?;
+                return Ok(0);
+            }
+            
+            // If not UnixSocket, check if it's a regular socket and return appropriate error
+            let sock = Socket::from_fd(fd);
+            if let Ok(_) = sock {
+                // Regular socket trying to bind to Unix address - wrong address family
+                return Err(LinuxError::EAFNOSUPPORT);
+            }
+            
+            // File descriptor exists but not a socket
+            Err(LinuxError::ENOTSOCK)
+        }
+        AF_INET | AF_INET6 => {
+            let addr = SocketAddr::read_from_user(addr, addrlen)?;
+            debug!("sys_bind <= fd: {}, addr: {:?}", fd, addr);
 
-    Socket::from_fd(fd)?.bind(addr)?;
+            if !is_local_bind_addr(&addr) {
+                return Err(LinuxError::EADDRNOTAVAIL);
+            }
 
-    Ok(0)
+            Socket::from_fd(fd)?.bind(addr)?;
+
+            Ok(0)
+        }
+        _ => Err(LinuxError::EAFNOSUPPORT),
+    }
 }
 
 pub fn sys_connect(fd: i32, addr: UserConstPtr<sockaddr>, addrlen: u32) -> LinuxResult<isize> {
-    let addr = SocketAddr::read_from_user(addr, addrlen)?;
-    debug!("sys_connect <= fd: {}, addr: {:?}", fd, addr);
-
-    Socket::from_fd(fd)?.connect(addr).map_err(|e| {
-        if e == LinuxError::EAGAIN {
-            LinuxError::EINPROGRESS
-        } else {
-            e
+    let family = sockaddr_family(addr, addrlen)?;
+    
+    match family {
+        AF_UNIX => {
+            let unix_addr = UnixAddr::read_from_user(addr, addrlen)?;
+            debug!("sys_connect <= fd: {}, unix_addr: {:?}", fd, unix_addr);
+            
+            UnixSocket::from_fd(fd)?.connect(unix_addr)?;
+            Ok(0)
         }
-    })?;
+        AF_INET | AF_INET6 => {
+            let addr = SocketAddr::read_from_user(addr, addrlen)?;
+            debug!("sys_connect <= fd: {}, addr: {:?}", fd, addr);
 
-    Ok(0)
+            Socket::from_fd(fd)?.connect(addr).map_err(|e| {
+                if e == LinuxError::EAGAIN {
+                    LinuxError::EINPROGRESS
+                } else {
+                    e
+                }
+            })?;
+
+            Ok(0)
+        }
+        _ => Err(LinuxError::EAFNOSUPPORT),
+    }
 }
 
 pub fn sys_listen(fd: i32, backlog: i32) -> LinuxResult<isize> {

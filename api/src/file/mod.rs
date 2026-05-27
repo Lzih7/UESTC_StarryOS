@@ -2,10 +2,14 @@ mod fs;
 mod net;
 mod pipe;
 mod stdio;
+mod unix;
 
 use core::{any::Any, ffi::c_int, time::Duration};
 
-use alloc::sync::Arc;
+use alloc::{
+    collections::BTreeSet,
+    sync::Arc,
+};
 use axerrno::{LinuxError, LinuxResult};
 use axfs_ng_vfs::{DeviceId, FileNodeOps};
 use axio::PollState;
@@ -21,6 +25,7 @@ pub use self::{
     net::Socket,
     pipe::Pipe,
     stdio::{Stdin, Stdout},
+    unix::UnixSocket,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -136,6 +141,11 @@ pub trait FileLike: Send + Sync {
         Ok(())
     }
 
+    fn close(self: Arc<Self>) -> LinuxResult {
+        // Default implementation: no cleanup needed
+        Ok(())
+    }
+
     fn from_fd(fd: c_int) -> LinuxResult<Arc<Self>>
     where
         Self: Sized + 'static,
@@ -170,6 +180,10 @@ scope_local::scope_local! {
                 .unwrap_or_else(|_| panic!()); // stderr
             fd_table
         }));
+    
+    /// FD_CLOEXEC flags for each fd.
+    pub static FD_CLOEXEC_TABLE: Arc<RwLock<BTreeSet<c_int>>> =
+        Arc::new(RwLock::new(BTreeSet::new()));
 }
 
 /// Get a file-like object by `fd`.
@@ -192,6 +206,28 @@ pub fn add_file_like(f: Arc<dyn FileLike>) -> LinuxResult<c_int> {
     Ok(table.add(f).map_err(|_| LinuxError::EMFILE)? as c_int)
 }
 
+/// Add a file to the file descriptor table with minimum fd constraint.
+///
+/// Returns the smallest available fd >= min_fd.
+pub fn add_file_like_from(f: Arc<dyn FileLike>, min_fd: c_int) -> LinuxResult<c_int> {
+    let max_nofile =
+        StarryTaskExt::of(&current()).process_data().rlim.read()[RLIMIT_NOFILE].current;
+    let mut table = FD_TABLE.write();
+    if table.count() as u64 >= max_nofile {
+        return Err(LinuxError::EMFILE);
+    }
+    
+    // Find the smallest available fd >= min_fd
+    for fd in min_fd as usize..max_nofile as usize {
+        if !table.is_assigned(fd) {
+            table.add_at(fd, f).map_err(|_| LinuxError::EMFILE)?;
+            return Ok(fd as c_int);
+        }
+    }
+    
+    Err(LinuxError::EMFILE)
+}
+
 /// Close a file by `fd`.
 pub fn close_file_like(fd: c_int) -> LinuxResult {
     let f = FD_TABLE
@@ -199,7 +235,38 @@ pub fn close_file_like(fd: c_int) -> LinuxResult {
         .remove(fd as usize)
         .ok_or(LinuxError::EBADF)?;
     debug!("close_file_like <= count: {}", Arc::strong_count(&f));
+    
+    // Remove FD_CLOEXEC flag if present
+    FD_CLOEXEC_TABLE.write().remove(&fd);
+    
+    // Call close to cleanup resources (e.g., Unix socket namespace)
+    f.close()?;
+    
     Ok(())
+}
+
+/// Set FD_CLOEXEC flag for a fd.
+pub fn set_fd_cloexec(fd: c_int, cloexec: bool) -> LinuxResult {
+    if !FD_TABLE.read().is_assigned(fd as usize) {
+        return Err(LinuxError::EBADF);
+    }
+    
+    let mut table = FD_CLOEXEC_TABLE.write();
+    if cloexec {
+        table.insert(fd);
+    } else {
+        table.remove(&fd);
+    }
+    Ok(())
+}
+
+/// Get FD_CLOEXEC flag for a fd.
+pub fn get_fd_cloexec(fd: c_int) -> LinuxResult<bool> {
+    if !FD_TABLE.read().is_assigned(fd as usize) {
+        return Err(LinuxError::EBADF);
+    }
+    
+    Ok(FD_CLOEXEC_TABLE.read().contains(&fd))
 }
 
 pub fn cast_file_like_to_file<T>(file_like: Arc<dyn FileLike>) -> Option<Arc<T>>
