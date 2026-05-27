@@ -102,5 +102,16 @@ syscalls = { git = "https://github.com/jasonwhite/syscalls.git", rev = "92624de"
 [patch.'https://github.com/oscomp/arceos.git']
 axhal = { path = "arceos/modules/axhal" }
 
+[patch.'https://github.com/Starry-Mix-THU/lwext4_rust']
+lwext4_rust = { path = "vendor/lwext4_rust" }
+
+[patch.crates-io]
+# 使用本地 vendor 副本，避免修改后的 vendored crate 继续触发 checksum 校验。
+sbi-spec = { path = "vendor/sbi-spec" }
+clang-sys = { path = "vendor/clang-sys" }
+loongArch64 = { path = "vendor/loongArch64" }
+proc-macro-error2 = { path = "vendor/proc-macro-error2" }
+zerocopy = { path = "vendor/zerocopy" }
+
 [package.metadata.vendor-filter]
 platforms = ["riscv64gc-unknown-none-elf", "loongarch64-unknown-none"]

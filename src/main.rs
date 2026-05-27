@@ -8,18 +8,18 @@
 // ============================================================================
 
 #![no_std]
-//! 禁用标准库链接。
-//! 内核运行在裸机环境，没有操作系统支持，因此无法使用 std（文件系统、线程等）。
-//! 只能使用 core 库（基本类型、运算等无 OS 依赖的功能）。
+// 禁用标准库链接。
+// 内核运行在裸机环境，没有操作系统支持，因此无法使用 std（文件系统、线程等）。
+// 只能使用 core 库（基本类型、运算等无 OS 依赖的功能）。
 
 #![no_main]
-//! 禁用标准 main() 入口。
-//! 内核由 ArceOS runtime (axruntime) 提供启动流程，从汇编入口直接跳转到 Rust。
-//! 标准的 std::rt::lang_start 包装器不存在。
+// 禁用标准 main() 入口。
+// 内核由 ArceOS runtime (axruntime) 提供启动流程，从汇编入口直接跳转到 Rust。
+// 标准的 std::rt::lang_start 包装器不存在。
 
 #![doc = include_str!("../README.md")]
-//! 将 README.md 内容作为 crate 文档首页。
-//! 运行 `cargo doc` 时，生成的文档首页会显示 README 内容。
+// 将 README.md 内容作为 crate 文档首页。
+// 运行 `cargo doc` 时，生成的文档首页会显示 README 内容。
 
 // ============================================================================
 // 外部 crate 声明
@@ -27,45 +27,45 @@
 
 #[macro_use]
 extern crate axlog;
-//! 引入 axlog 日志库，并导入其宏（如 info!, warn!, error! 等）。
-//! #[macro_use] 使得这些宏在当前模块及其子模块中可直接使用。
+// 引入 axlog 日志库，并导入其宏（如 info!, warn!, error! 等）。
+// #[macro_use] 使得这些宏在当前模块及其子模块中可直接使用。
 
 extern crate alloc;
-//! 引入 alloc 库，提供动态内存分配功能。
-//! 包含 String、Vec、Box、Arc 等堆分配类型。
-//! 注意：alloc 需要#[global_allocator] 提供，在 axalloc 模块中配置。
+// 引入 alloc 库，提供动态内存分配功能。
+// 包含 String、Vec、Box、Arc 等堆分配类型。
+// 注意：alloc 需要#[global_allocator] 提供，在 axalloc 模块中配置。
 
 extern crate axruntime;
-//! 引入 ArceOS 运行时库。
-//! 提供内核启动流程：从汇编入口 → axruntime::init → 调用本文件的 main()。
+// 引入 ArceOS 运行时库。
+// 提供内核启动流程：从汇编入口 → axruntime::init → 调用本文件的 main()。
 
 // ============================================================================
 // 导入依赖
 // ============================================================================
 
-use alloc::{format, string::ToString};
-//! 从 alloc 库导入字符串相关工具。
-//! format! 用于格式化字符串，ToString trait 用于类型转字符串。
+use alloc::{format, string::ToString, vec::Vec};
+// 从 alloc 库导入字符串相关工具。
+// format! 用于格式化字符串，ToString trait 用于类型转字符串。
 
 use starry_core::mm::insert_elf_cache;
-//! 导入 ELF 缓存插入函数。
-//! 用于预加载常用 ELF 文件到内存缓存，加速后续加载。
+// 导入 ELF 缓存插入函数。
+// 用于预加载常用 ELF 文件到内存缓存，加速后续加载。
 
 // ============================================================================
 // 内部模块声明
 // ============================================================================
 
 mod entry;
-//! 用户态应用程序启动模块。
-//! 提供 run_user_app() 函数，负责加载 ELF、创建进程/线程、启动执行。
+// 用户态应用程序启动模块。
+// 提供 run_user_app() 函数，负责加载 ELF、创建进程/线程、启动执行。
 
 mod mm;
-//! 内存管理辅助模块。
-//! 处理内核态与用户态内存映射相关操作。
+// 内存管理辅助模块。
+// 处理内核态与用户态内存映射相关操作。
 
 mod syscall;
-//! 系统调用处理模块。
-//! 用户态程序通过 syscall 请求内核服务（如 read、write、fork 等）。
+// 系统调用处理模块。
+// 用户态程序通过 syscall 请求内核服务（如 read、write、fork 等）。
 
 // ============================================================================
 // ELF 预缓存配置
@@ -133,9 +133,15 @@ fn main() {
     // -------------------------------------------------------------------------
     // 步骤 3：设置环境变量
     // -------------------------------------------------------------------------
-    // 设置 ARCH 环境变量，告诉用户态程序当前架构。
-    // init.sh 脚本会根据 ARCH 创建正确的符号链接（如动态链接器路径）。
-    let envs = [format!("ARCH={}", option_env!("ARCH").unwrap_or("unknown"))];
+    // 设置传给 init.sh 的环境变量。
+    // ARCH 用于区分架构；LTP_CASES 用于在 make 层选择只跑哪些测试项。
+    let mut envs = Vec::with_capacity(2);
+    envs.push(format!("ARCH={}", option_env!("ARCH").unwrap_or("unknown")));
+    if let Some(cases) = option_env!("LTP_CASES") {
+        if !cases.is_empty() {
+            envs.push(format!("LTP_CASES={cases}"));
+        }
+    }
 
     // -------------------------------------------------------------------------
     // 步骤 4：读取 init 脚本

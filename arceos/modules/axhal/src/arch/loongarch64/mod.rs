@@ -200,6 +200,15 @@ pub unsafe fn write_thread_pointer(tp: usize) {
     unsafe { asm!("move $tp, {}", in(reg) tp) }
 }
 
+/// Flushes the entire instruction cache.
+///
+/// LoongArch maintains ICache/DCache coherency by hardware,
+/// we just need "ibar 0" to avoid instruction hazard here.
+#[inline]
+pub fn flush_icache_all() {
+    unsafe { core::arch::asm!("ibar 0") };
+}
+
 /// Initializes CPU states on the current CPU.
 pub fn cpu_init() {
     #[cfg(feature = "fp_simd")]

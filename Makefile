@@ -6,6 +6,7 @@ LA_IMG_URL = https://github.com/oscomp/testsuits-for-oskernel/releases/download/
 ARCH ?= riscv64
 MODE ?= release
 LOG ?= warn
+CASES ?=
 RUSTUP_TOOLCHAIN ?= nightly-2025-05-20
 TEST_DISK_RV ?= ./sdcard-rv.img
 TEST_DISK_LA ?= ./sdcard-la.img
@@ -16,7 +17,7 @@ export AX_LIB = axfeat
 export BLK = y
 export NET = y
 
-DIR := $(shell basename $(PWD))
+DIR := $(notdir $(CURDIR))
 
 ifeq ($(ARCH), riscv64)
 	TEST_DISK := $(TEST_DISK_RV)
@@ -45,21 +46,21 @@ prepare:
 	fi
 
 rv:
-	# 使用 riscv64 测试盘直接进入 QEMU
-	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) $(MAKE) ARCH=riscv64 MODE=$(MODE) LOG=off qemu
+	# 使用 riscv64 测试盘直接进入 QEMU；CASES=other 时只跑 non-LTP 测试组
+	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) LTP_CASES="$(CASES)" $(MAKE) ARCH=riscv64 MODE=$(MODE) LOG=$(LOG) qemu
 
 la:
-	# 使用 loongarch64 测试盘直接进入 QEMU
-	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) $(MAKE) ARCH=loongarch64 MODE=$(MODE) LOG=off qemu
+	# 使用 loongarch64 测试盘直接进入 QEMU；CASES=other 时只跑 non-LTP 测试组
+	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) LTP_CASES="$(CASES)" $(MAKE) ARCH=loongarch64 MODE=$(MODE) LOG=$(LOG) qemu
 
 rv_build:
 	# 构建 riscv64 内核，并导出内核镜像
-	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) $(MAKE) ARCH=riscv64 MODE=$(MODE) LOG=off BUS=mmio build
+	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) LTP_CASES="$(CASES)" $(MAKE) ARCH=riscv64 MODE=$(MODE) LOG=$(LOG) BUS=mmio build
 	@cp $(DIR)_riscv64-qemu-virt.bin ./kernel-rv
 
 la_build:
 	# 构建 loongarch64 内核，并导出内核镜像
-	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) $(MAKE) ARCH=loongarch64 MODE=$(MODE) LOG=off build
+	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) LTP_CASES="$(CASES)" $(MAKE) ARCH=loongarch64 MODE=$(MODE) LOG=$(LOG) build
 	@cp $(DIR)_loongarch64-qemu-virt.elf ./kernel-la
 
 kernel:
@@ -77,11 +78,11 @@ prepare_disk:
 
 run: prepare_disk defconfig
 	# 按当前 ARCH / MODE 调用原有 ArceOS 运行流程
-	@PATH="$(PWD)/bin:$$PATH" RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) $(MAKE) -C arceos ARCH=$(ARCH) MODE=$(MODE) LOG=$(LOG) $(QEMU_ARGS) run
+	@PATH="$(PWD)/bin:$$PATH" RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) LTP_CASES="$(CASES)" $(MAKE) -C arceos ARCH=$(ARCH) MODE=$(MODE) LOG=$(LOG) $(QEMU_ARGS) run
 
 qemu: prepare_disk defconfig
 	# 准备测试盘后，按当前 ARCH 启动 QEMU
-	@PATH="$(PWD)/bin:$$PATH" RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) $(MAKE) -C arceos ARCH=$(ARCH) MODE=$(MODE) LOG=off $(QEMU_ARGS) run
+	@PATH="$(PWD)/bin:$$PATH" RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) LTP_CASES="$(CASES)" $(MAKE) -C arceos ARCH=$(ARCH) MODE=$(MODE) LOG=$(LOG) $(QEMU_ARGS) run
 
 build justrun debug disasm: prepare defconfig
 	@PATH="$(PWD)/bin:$$PATH" $(MAKE) -C arceos $@

@@ -18,15 +18,17 @@ phys-memory-size = 0x4000_0000        # uint
 kernel-base-paddr = 0x8000_0000       # uint
 
 # Base virtual address of the kernel image.
-kernel-base-vaddr = "0xffff_0000_8000_0000"     # uint
+# LoongArch 早期启动已显式打开 0x9000_.... 的 DMW 缓存直映窗口，
+# 因此这里也要与之保持一致，避免开启分页后继续从无效高地址取指。
+kernel-base-vaddr = "0x9000_0000_8000_0000"     # uint
 # Linear mapping offset, for quick conversions between physical and virtual
 # addresses.
-phys-virt-offset = "0xffff_0000_0000_0000"      # uint
+phys-virt-offset = "0x9000_0000_0000_0000"      # uint
 # Offset of bus address and phys address. some boards, the bus address is
 # different from the physical address.
 phys-bus-offset = 0                             # uint
 # Kernel address space base.
-kernel-aspace-base = "0xffff_0000_0000_0000"    # uint
+kernel-aspace-base = "0x9000_0000_0000_0000"    # uint
 # Kernel address space size.
 kernel-aspace-size = "0x0000_ffff_ffff_f000"    # uint
 
