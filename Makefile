@@ -1,5 +1,14 @@
-export ARCH := riscv64
-export LOG := warn
+DOCKER ?= zhouzhouyi/os-contest:20260104
+RV_IMG_URL = https://github.com/oscomp/testsuits-for-oskernel/releases/download/pre-20250615/sdcard-rv.img.xz
+LA_IMG_URL = https://github.com/oscomp/testsuits-for-oskernel/releases/download/pre-20250615/sdcard-la.img.xz
+
+
+ARCH ?= riscv64
+MODE ?= release
+LOG ?= warn
+RUSTUP_TOOLCHAIN ?= nightly-2025-05-20
+TEST_DISK_RV ?= ./sdcard-rv.img
+TEST_DISK_LA ?= ./sdcard-la.img
 
 export A = $(PWD)
 export NO_AXSTD = y
@@ -9,47 +18,95 @@ export NET = y
 
 DIR := $(shell basename $(PWD))
 
-all:
-	@if [ -f cargo_config.toml ]; then \
-		mkdir .cargo; \
-		cp cargo_config.toml .cargo/config.toml; \
-	fi
-	@if [ -d bin ]; then \
-		cp bin/* ~/.cargo/bin; \
-	fi
-	RUSTUP_TOOLCHAIN=nightly-2025-05-20 $(MAKE) ARCH=riscv64 BUS=mmio LOG=off build
-	cp $(DIR)_riscv64-qemu-virt.bin kernel-rv
-	RUSTUP_TOOLCHAIN=nightly-2025-05-20 $(MAKE) ARCH=loongarch64 LOG=off build
-	cp $(DIR)_loongarch64-qemu-virt.elf kernel-la
-
-IMG_URL = https://github.com/oscomp/testsuits-for-oskernel/releases/download/pre-20250615/
-
 ifeq ($(ARCH), riscv64)
-	IMG := sdcard-rv.img
+	TEST_DISK := $(TEST_DISK_RV)
+	QEMU_ARGS := BUS=mmio
 else ifeq ($(ARCH), loongarch64)
-	IMG := sdcard-la.img
+	TEST_DISK := $(TEST_DISK_LA)
+	QEMU_ARGS :=
 else
-	$(error Unsupported architecture: $(ARCH))
+	$(error Unsupported ARCH=$(ARCH), expected riscv64 or loongarch64)
 endif
 
-oscomp_run:
-	@if [ ! -f $(PWD)/$(IMG) ]; then \
-		wget $(IMG_URL)/$(IMG).xz; \
-		xz -d $(IMG).xz; \
+all: kernel
+	# make all 产出两种架构对应的内核文件：kernel-rv 和 kernel-la
+
+prepare:
+	@if [ -f cargo_config.toml ]; then \
+		mkdir -p .cargo; \
+		cp cargo_config.toml .cargo/config.toml; \
 	fi
-	cp $(IMG) arceos/disk.img
-	$(MAKE) run
+	@if [ -f bin/axconfig-gen ]; then \
+		chmod +x bin/axconfig-gen; \
+	fi
+	@if [ -d bin ]; then \
+		mkdir -p ~/.cargo/bin; \
+		cp bin/* ~/.cargo/bin; \
+	fi
 
 rv:
-	$(MAKE) ARCH=riscv64 oscomp_run
+	# 使用 riscv64 测试盘直接进入 QEMU
+	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) $(MAKE) ARCH=riscv64 MODE=$(MODE) LOG=off qemu
 
 la:
-	$(MAKE) ARCH=loongarch64 oscomp_run
+	# 使用 loongarch64 测试盘直接进入 QEMU
+	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) $(MAKE) ARCH=loongarch64 MODE=$(MODE) LOG=off qemu
 
-build run justrun debug disasm: defconfig
-	@make -C arceos $@
+rv_build:
+	# 构建 riscv64 内核，并导出内核镜像
+	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) $(MAKE) ARCH=riscv64 MODE=$(MODE) LOG=off BUS=mmio build
+	@cp $(DIR)_riscv64-qemu-virt.bin ./kernel-rv
 
-defconfig:
-	@make -C arceos $@
+la_build:
+	# 构建 loongarch64 内核，并导出内核镜像
+	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) $(MAKE) ARCH=loongarch64 MODE=$(MODE) LOG=off build
+	@cp $(DIR)_loongarch64-qemu-virt.elf ./kernel-la
 
-.PHONY: all build run justrun debug disasm clean
+kernel:
+	# 同时生成两种架构的内核文件
+	@$(MAKE) rv_build MODE=$(MODE)
+	@$(MAKE) la_build MODE=$(MODE)
+
+prepare_disk:
+	@if [ -f "$(TEST_DISK)" ]; then \
+		cp "$(TEST_DISK)" arceos/disk.img; \
+	else \
+		echo "Missing test disk: $(TEST_DISK)"; \
+		exit 1; \
+	fi
+
+run: prepare_disk defconfig
+	# 按当前 ARCH / MODE 调用原有 ArceOS 运行流程
+	@PATH="$(PWD)/bin:$$PATH" RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) $(MAKE) -C arceos ARCH=$(ARCH) MODE=$(MODE) LOG=$(LOG) $(QEMU_ARGS) run
+
+qemu: prepare_disk defconfig
+	# 准备测试盘后，按当前 ARCH 启动 QEMU
+	@PATH="$(PWD)/bin:$$PATH" RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) $(MAKE) -C arceos ARCH=$(ARCH) MODE=$(MODE) LOG=off $(QEMU_ARGS) run
+
+build justrun debug disasm: prepare defconfig
+	@PATH="$(PWD)/bin:$$PATH" $(MAKE) -C arceos $@
+
+defconfig: prepare
+	@PATH="$(PWD)/bin:$$PATH" $(MAKE) -C arceos $@
+
+clean:
+	# 清理顶层生成产物，并调用原有清理流程
+	@rm -f ./kernel-rv ./kernel-la
+	@PATH="$(PWD)/bin:$$PATH" $(MAKE) -C arceos clean
+
+docker:
+	docker run --rm -it --platform linux/amd64 -v .:/code --entrypoint bash -w /code --privileged $(DOCKER)
+
+get_img:
+	@if [ ! -f sdcard-rv.img ]; then \
+		echo "Downloading sdcard-rv.img.xz"; \
+		curl -L "$(RV_IMG_URL)" -o sdcard-rv.img.xz; \
+		xz -dk sdcard-rv.img.xz; \
+	fi
+	@if [ ! -f sdcard-la.img ]; then \
+		echo "Downloading sdcard-la.img.xz"; \
+		curl -L "$(LA_IMG_URL)" -o sdcard-la.img.xz; \
+		xz -dk sdcard-la.img.xz; \
+	fi
+	
+.PHONY: all prepare rv la rv_build la_build kernel prepare_disk build run justrun debug disasm defconfig qemu clean docker
