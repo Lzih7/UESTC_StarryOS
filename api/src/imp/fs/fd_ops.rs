@@ -5,15 +5,18 @@ use axfs_ng::{OpenOptions, OpenResult};
 use axfs_ng_vfs::{MetadataUpdate, NodePermission, NodeType, path::Path};
 use axsync::RawMutex;
 use linux_raw_sys::general::{
-    __kernel_mode_t, flock, AT_FDCWD, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_GETLK, F_SETFD, F_SETFL, F_SETLEASE,
-    F_UNLCK, FD_CLOEXEC, O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOATIME, O_NOFOLLOW, O_NONBLOCK, O_PATH,
-    O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
+    __kernel_mode_t, flock, AT_FDCWD, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_GETLK,
+    F_GETPIPE_SZ, F_SETFD, F_SETFL, F_SETLEASE, F_SETPIPE_SZ, F_UNLCK, FD_CLOEXEC, O_APPEND,
+    O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOATIME, O_NOFOLLOW, O_NONBLOCK,
+    O_PATH, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
 };
 use starry_core::task::{StarryTaskExt, current, current_umask};
 
 use crate::{
     file::{
-        Directory, FD_CLOEXEC_TABLE, FD_TABLE, File, FileLike, add_file_like, add_file_like_from, close_file_like, get_file_like, get_fd_cloexec, set_fd_cloexec, with_fs,
+        Directory, FD_CLOEXEC_TABLE, FD_TABLE, File, FileLike, Pipe, add_file_like,
+        add_file_like_from, close_file_like, get_file_like, get_fd_cloexec,
+        set_fd_cloexec, with_fs,
     },
     ptr::{UserConstPtr, UserPtr},
     sys_getegid, sys_geteuid,
@@ -299,6 +302,18 @@ pub fn sys_fcntl(fd: c_int, cmd: c_int, arg: usize) -> LinuxResult<isize> {
         F_SETFL => {
             get_file_like(fd)?.set_nonblocking(arg & (O_NONBLOCK as usize) > 0)?;
             Ok(0)
+        }
+        F_SETPIPE_SZ => {
+            let pipe = Pipe::from_fd(fd)?;
+            // 中文注释：当前 pipe 用固定 64KiB 环形缓冲区承载数据，
+            // 但对外仍要支持 Linux 风格的逻辑容量调节，至少覆盖 page-size 收缩场景。
+            Ok(pipe.set_capacity(arg)? as isize)
+        }
+        F_GETPIPE_SZ => {
+            let pipe = Pipe::from_fd(fd)?;
+            // 中文注释：当前 pipe 容量是固定环形缓冲区大小，
+            // 这里返回当前逻辑容量，避免 LTP 把 `F_SETPIPE_SZ` 后的 pipe 仍看成旧大小。
+            Ok(pipe.capacity() as isize)
         }
         F_GETFL => {
             let f = get_file_like(fd)?;

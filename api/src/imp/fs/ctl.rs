@@ -15,6 +15,7 @@ use linux_raw_sys::{
     general::{
         AT_EMPTY_PATH, AT_FDCWD, AT_REMOVEDIR, UTIME_NOW, UTIME_OMIT, linux_dirent64, timespec,
     },
+    ioctl::{FIONREAD, TIOCINQ},
     ioctl::{BLKGETSIZE, BLKGETSIZE64, BLKRAGET, BLKRASET, BLKROGET, BLKROSET},
     loop_device::{LOOP_CLR_FD, LOOP_GET_STATUS, LOOP_SET_FD, LOOP_SET_STATUS},
 };
@@ -58,6 +59,19 @@ struct rtc_time {
 /// * `argp` - The argument to the request. It is a pointer to a memory location
 pub fn sys_ioctl(fd: i32, op: usize, argp: UserPtr<c_void>) -> LinuxResult<isize> {
     let f = get_file_like(fd)?;
+
+    if let Ok(pipe) = f.clone().into_any().downcast::<crate::file::Pipe>() {
+        let op = op as u32;
+        match op {
+            _ if op == FIONREAD || op == TIOCINQ => {
+                // 中文注释：pipe 的 `FIONREAD` 返回当前缓冲区里可被读取的字节数，
+                // LTP `pipe12` 会用它校验大写入后的实际落盘字节数。
+                *argp.cast::<i32>().get_as_mut()? = pipe.available_read_len() as i32;
+                return Ok(0);
+            }
+            _ => return Err(LinuxError::ENOTTY),
+        }
+    }
 
     if f.clone().into_any().is::<Stdin>() || f.clone().into_any().is::<Stdout>() {
         return Ok(0);

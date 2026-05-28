@@ -74,8 +74,10 @@ impl DeviceOps for Zero {
         buf.fill(0);
         Ok(buf.len())
     }
-    fn write_at(&self, _buf: &[u8], _offset: u64) -> VfsResult<usize> {
-        Ok(0)
+    fn write_at(&self, buf: &[u8], _offset: u64) -> VfsResult<usize> {
+        // 中文注释：`/dev/zero` 的写语义和 `/dev/null` 一样，都会直接丢弃数据，
+        // 但返回值必须是“已经消费了全部输入”，否则 splice09 会被误判成部分写入。
+        Ok(buf.len())
     }
     fn as_any(&self) -> &dyn Any {
         self
