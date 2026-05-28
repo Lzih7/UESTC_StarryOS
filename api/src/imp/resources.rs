@@ -26,6 +26,7 @@ pub fn sys_prlimit64(
         get_process(pid)?
     };
     let proc_data: &ProcessData = proc.data().unwrap();
+
     if let Some(old_limit) = nullable!(old_limit.get_as_mut())? {
         let limit = &proc_data.rlim.read()[resource];
         old_limit.rlim_cur = limit.current;
@@ -38,14 +39,17 @@ pub fn sys_prlimit64(
         }
 
         let limit = &mut proc_data.rlim.write()[resource];
-        if new_limit.rlim_max <= limit.max {
-            limit.max = new_limit.rlim_max;
-        } else {
-            // TODO: patch resources
-            // return Err(LinuxError::EPERM);
-            return Ok(0);
+        let euid = proc_data
+            .euid
+            .load(core::sync::atomic::Ordering::Relaxed);
+        // 中文注释：root 允许提升 hard limit；非特权进程只能把新 hard limit
+        // 设到不超过当前 hard limit 的范围内，否则像 madvise08 里的
+        // `setrlimit(RLIMIT_CORE, RLIM_INFINITY)` 会被错误地拦成 EPERM。
+        if new_limit.rlim_max > limit.max && euid != 0 {
+            return Err(LinuxError::EPERM);
         }
 
+        limit.max = new_limit.rlim_max;
         limit.current = new_limit.rlim_cur;
     }
 

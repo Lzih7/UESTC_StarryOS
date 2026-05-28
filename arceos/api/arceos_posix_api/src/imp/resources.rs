@@ -1,6 +1,8 @@
 use crate::ctypes;
 use axerrno::LinuxError;
 use core::ffi::c_int;
+use linux_raw_sys::general::RLIMIT_FSIZE;
+use starry_core::task::{current, StarryTaskExt};
 
 /// Get resource limitations
 ///
@@ -12,6 +14,7 @@ pub unsafe fn sys_getrlimit(resource: c_int, rlimits: *mut ctypes::rlimit) -> c_
             ctypes::RLIMIT_DATA => {}
             ctypes::RLIMIT_STACK => {}
             ctypes::RLIMIT_NOFILE => {}
+            RLIMIT_FSIZE => {}
             _ => return Err(LinuxError::EINVAL),
         }
         if rlimits.is_null() {
@@ -26,6 +29,14 @@ pub unsafe fn sys_getrlimit(resource: c_int, rlimits: *mut ctypes::rlimit) -> c_
             ctypes::RLIMIT_NOFILE => unsafe {
                 (*rlimits).rlim_cur = super::fd_ops::AX_FILE_LIMIT as _;
                 (*rlimits).rlim_max = super::fd_ops::AX_FILE_LIMIT as _;
+            },
+            RLIMIT_FSIZE => unsafe {
+                let curr = current();
+                let proc = StarryTaskExt::of(&curr).process_data();
+                let rlim = proc.rlim.read();
+                let fsize_limit = &rlim[RLIMIT_FSIZE];
+                (*rlimits).rlim_cur = fsize_limit.current;
+                (*rlimits).rlim_max = fsize_limit.max;
             },
             _ => {}
         }
@@ -43,9 +54,29 @@ pub unsafe fn sys_setrlimit(resource: c_int, rlimits: *mut crate::ctypes::rlimit
             crate::ctypes::RLIMIT_DATA => {}
             crate::ctypes::RLIMIT_STACK => {}
             crate::ctypes::RLIMIT_NOFILE => {}
+            RLIMIT_FSIZE => {}
             _ => return Err(LinuxError::EINVAL),
         }
-        // Currently do not support set resources
+        if rlimits.is_null() {
+            return Ok(0);
+        }
+        match resource as u32 {
+            RLIMIT_FSIZE => unsafe {
+                let curr = current();
+                let proc = StarryTaskExt::of(&curr).process_data();
+                let mut rlim = proc.rlim.write();
+                let cur = (*rlimits).rlim_cur;
+                let max = (*rlimits).rlim_max;
+                if cur > max {
+                    return Err(LinuxError::EINVAL);
+                }
+                if max > rlim[RLIMIT_FSIZE].max {
+                    return Err(LinuxError::EPERM);
+                }
+                rlim[RLIMIT_FSIZE] = starry_core::resources::Rlimit::new(cur, max);
+            },
+            _ => {}
+        }
         Ok(0)
     })
 }

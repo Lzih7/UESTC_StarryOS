@@ -86,7 +86,9 @@ fn map_elf<'a>(uspace: &mut AddrSpace, base: usize, elf: &'a ElfFile) -> AxResul
             .get(segement.offset..segement.offset + segement.filesz as usize)
             .ok_or(AxError::InvalidData)?;
         uspace.write(segement.vaddr, PageSize::Size4K, seg_data)?;
-        // TDOO: flush the I-cache
+        // Flush the I-cache on loongarch64 after writing code segments
+        #[cfg(target_arch = "loongarch64")]
+        axhal::arch::flush_icache_all();
     }
 
     Ok(elf_parser)
