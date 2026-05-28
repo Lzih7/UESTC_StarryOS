@@ -76,7 +76,10 @@ echo
 run_ltp() {
     echo "#### OS COMP TEST GROUP START ltp-$1 ####"
 
-    export LTP_TIMEOUT_MUL=0.5
+    # 中文注释：musl 侧当前只要显式读取 `LTP_TIMEOUT_MUL`，就会把结果异常放大成
+    # `UINT_MAX`，从而让 LTP 的 per-run timeout 直接失效。
+    # 这里不再传这个环境变量，让 LTP 使用默认乘数 `1`，先保证全量测试不会卡死。
+    unset LTP_TIMEOUT_MUL
     export LTP_DEV_FS_TYPE=tmpfs
     export LTP_SINGLE_FS_TYPE=tmpfs
 

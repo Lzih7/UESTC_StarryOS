@@ -40,6 +40,26 @@ fn resize_file(file: &axfs_ng_vfs::FileNode<axsync::RawMutex>, len: u64) -> Linu
     Ok(())
 }
 
+fn write_file_with_offset(file: &File, offset: u64, buf: &[u8], update_pos: bool) -> LinuxResult<usize> {
+    let end = offset
+        .checked_add(buf.len() as u64)
+        .ok_or(LinuxError::EINVAL)?;
+    let mut inner = file.inner();
+
+    // 中文注释：先把文件长度补到目标末尾，再做覆盖写入。
+    // 这样 `splice(pipe -> file)` 就不会在真实写数据时顺手触发 ext4 的扩容路径，
+    // 尽量避开 loongarch64 上目前容易把 extent 元数据写坏的分支。
+    if end > inner.access(FileFlags::WRITE)?.len()? {
+        inner.access(FileFlags::WRITE)?.set_len(end)?;
+    }
+
+    let written = inner.write_at(buf, offset)?;
+    if update_pos {
+        inner.seek(SeekFrom::Start(offset + written as u64))?;
+    }
+    Ok(written)
+}
+
 /// Read data from the file indicated by `fd`.
 ///
 /// Return the read size if success.
@@ -740,7 +760,7 @@ pub fn sys_splice(
         let mut buf = vec![0u8; buf_size];
         let read = src.read(&mut buf)?;
         let file = File::from_fd(fd_out)?;
-        let written = file.inner().write_at(&buf[..read], **out_off)?;
+        let written = write_file_with_offset(&file, **out_off, &buf[..read], false)?;
         **out_off += written as u64;
         return Ok(written as isize);
     }
@@ -760,6 +780,35 @@ pub fn sys_splice(
         }
         let written = dst.write_available(&buf[..read]);
         return Ok(written as isize);
+    }
+
+    // Case 4: Pipe -> File (use file current position)
+    if src_is_pipe && !has_out_off {
+        let src = Pipe::from_fd(fd_in).unwrap();
+        if !src.readable() {
+            return Err(LinuxError::EBADF);
+        }
+        if let Ok(file) = File::from_fd(fd_out) {
+            let buf_size = 0x4000.min(len);
+            let mut buf = vec![0u8; buf_size];
+            let read = src.read(&mut buf)?;
+            if read == 0 {
+                return Ok(0);
+            }
+            #[cfg(target_arch = "riscv64")]
+            {
+                // 中文注释：`riscv64` 上顺序 `write()` 路径性能明显更好，
+                // 先恢复原来的当前位置写入方式，避免 `splice02` 长时间卡在 pipe 写阶段。
+                let written = file.write(&buf[..read])?;
+                return Ok(written as isize);
+            }
+            #[cfg(not(target_arch = "riscv64"))]
+            {
+            let offset = file.inner().position();
+            let written = write_file_with_offset(&file, offset, &buf[..read], true)?;
+            return Ok(written as isize);
+            }
+        }
     }
 
     // Fallback: use do_send for other cases

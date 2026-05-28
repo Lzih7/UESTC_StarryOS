@@ -5,7 +5,9 @@ use axerrno::{LinuxError, LinuxResult};
 use axfs_ng_vfs::{Location, NodePermission};
 use axsync::RawMutex;
 use linux_raw_sys::general::{
-    __kernel_fsid_t, AT_EMPTY_PATH, R_OK, W_OK, X_OK, stat, statfs, statx,
+    __kernel_fsid_t, AT_EMPTY_PATH, AT_NO_AUTOMOUNT, AT_STATX_SYNC_TYPE, AT_SYMLINK_NOFOLLOW,
+    R_OK, STATX_BASIC_STATS, STATX_BTIME, STATX_DIOALIGN, STATX_MNT_ID, STATX_MNT_ID_UNIQUE,
+    STATX_SUBVOL, STATX_WRITE_ATOMIC, STATX__RESERVED, W_OK, X_OK, stat, statfs, statx,
 };
 
 use crate::{
@@ -124,7 +126,7 @@ pub fn sys_statx(
     dirfd: c_int,
     path: UserConstPtr<c_char>,
     flags: u32,
-    _mask: u32,
+    mask: u32,
     statxbuf: UserPtr<statx>,
 ) -> LinuxResult<isize> {
     // `statx()` uses pathname, dirfd, and flags to identify the target
@@ -156,6 +158,20 @@ pub fn sys_statx(
 
     if path.is_null() && flags & AT_EMPTY_PATH == 0 {
         return Err(LinuxError::EFAULT);
+    }
+    let supported_flags = AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_STATX_SYNC_TYPE;
+    if flags & !supported_flags != 0 {
+        return Err(LinuxError::EINVAL);
+    }
+    let supported_mask = STATX_BASIC_STATS
+        | STATX_BTIME
+        | STATX_MNT_ID
+        | STATX_DIOALIGN
+        | STATX_MNT_ID_UNIQUE
+        | STATX_SUBVOL
+        | STATX_WRITE_ATOMIC;
+    if mask & STATX__RESERVED != 0 || mask & !supported_mask != 0 {
+        return Err(LinuxError::EINVAL);
     }
     let path = nullable!(path.get_as_str())?;
     debug!(

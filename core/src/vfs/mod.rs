@@ -13,6 +13,10 @@ use axfs_ng_vfs::{Filesystem, NodePermission};
 use axsync::RawMutex;
 
 pub use simple::{Device, DeviceOps};
+pub use proc::{
+    append_proc_sysvipc_shm_snapshot_line, proc_shmctl_shmall, proc_shmctl_shmmax,
+    proc_shmctl_shmmni, remove_proc_sysvipc_shm_snapshot_shmid, update_proc_sysvipc_shm_snapshot,
+};
 pub use tmp::MemoryFs;
 
 fn mount_at(path: &str, mount_fs: Filesystem<RawMutex>) -> LinuxResult<()> {

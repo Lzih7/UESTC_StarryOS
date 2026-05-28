@@ -15,7 +15,12 @@ use starry_core::{
     task::{ProcessData, StarryTaskExt, ThreadData, add_thread_to_table, new_user_task},
 };
 
-use crate::{apply_wipe_on_fork_ranges, file::FD_TABLE, ptr::UserPtr};
+use crate::{
+    apply_wipe_on_fork_ranges,
+    file::FD_TABLE,
+    imp::ipc::inherit_proc_shm,
+    ptr::UserPtr,
+};
 
 bitflags! {
     /// Options for use with [`sys_clone`].
@@ -233,6 +238,11 @@ pub fn sys_clone(
     };
 
     let thread_data = ThreadData::new(process.data().unwrap());
+    if !flags.contains(CloneFlags::THREAD) {
+        // 中文注释：`fork()` 后子进程会继承父进程已经 attach 的 SysV shm，
+        // 因此这里要把共享内存管理器里的 attach 计数和 pid 映射一并补齐。
+        inherit_proc_shm(ext.thread.process().pid(), process.pid());
+    }
     if flags.contains(CloneFlags::CHILD_CLEARTID) {
         thread_data.set_clear_child_tid(child_tid);
     }

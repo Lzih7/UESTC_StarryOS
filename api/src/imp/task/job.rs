@@ -32,7 +32,9 @@ pub fn sys_getpgid(pid: i32) -> LinuxResult<isize> {
         StarryTaskExt::of(&current()).thread.process().group()
     } else {
         if pid < 0 {
-            return Err(LinuxError::EINVAL);
+            // 中文注释：Linux 对 `getpgid(<0)` 返回 `ESRCH`，
+            // LTP `getpgid02` 也明确按“找不到对应进程”来校验这里的错误码。
+            return Err(LinuxError::ESRCH);
         }
         get_process(pid as Pid)?.group()
     }

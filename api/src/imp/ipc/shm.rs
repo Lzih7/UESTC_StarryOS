@@ -1,4 +1,6 @@
 use alloc::collections::btree_map::BTreeMap;
+use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use alloc::sync::Arc;
@@ -16,6 +18,10 @@ use memory_addr::{PAGE_SIZE_4K, VirtAddr, VirtAddrRange};
 use page_table_entry::MappingFlags;
 use page_table_multiarch::PageSize;
 use starry_core::task::StarryTaskExt;
+use starry_core::vfs::{
+    append_proc_sysvipc_shm_snapshot_line, proc_shmctl_shmall, proc_shmctl_shmmax,
+    proc_shmctl_shmmni, remove_proc_sysvipc_shm_snapshot_shmid, update_proc_sysvipc_shm_snapshot,
+};
 
 use crate::imp::ipc::{BiBTreeMap, IPCID_ALLOCATOR};
 use crate::ptr::{UserPtr, nullable};
@@ -63,8 +69,13 @@ pub const IPC_RMID: u32 = 0;
 pub const IPC_SET: u32 = 1;
 pub const IPC_STAT: u32 = 2;
 pub const IPC_INFO: u32 = 3;
+const IPC_CREAT_FLAG: usize = 0o1000;
+const IPC_EXCL_FLAG: usize = 0o2000;
 pub const SHM_LOCK: u32 = 11;
 pub const SHM_UNLOCK: u32 = 12;
+pub const SHM_STAT: u32 = 13;
+pub const SHM_INFO: u32 = 14;
+pub const SHM_STAT_ANY: u32 = 15;
 
 const SHM_PERM_MASK: __kernel_mode_t = 0o777;
 const SHM_LOCKED: __kernel_mode_t = 0o2000;
@@ -86,6 +97,17 @@ struct ShmInfo {
     unused2: __kernel_ulong_t,
     unused3: __kernel_ulong_t,
     unused4: __kernel_ulong_t,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ShmStatusInfo {
+    used_ids: i32,
+    shm_tot: __kernel_ulong_t,
+    shm_rss: __kernel_ulong_t,
+    shm_swp: __kernel_ulong_t,
+    swap_attempts: __kernel_ulong_t,
+    swap_successes: __kernel_ulong_t,
 }
 
 /// Data structure used to pass permission information to IPC operations.
@@ -219,7 +241,10 @@ impl ShmInner {
         pid: Pid,
     ) -> LinuxResult<isize> {
         let curr_mode = self.shmid_ds.shm_perm.mode & SHM_PERM_MASK;
-        if size as __kernel_size_t != self.shmid_ds.shm_segsz || requested_mode != curr_mode {
+        if size > self.shmid_ds.shm_segsz as usize {
+            return Err(LinuxError::EINVAL);
+        }
+        if requested_mode & curr_mode != requested_mode {
             return Err(LinuxError::EINVAL);
         }
         self.shmid_ds.shm_lpid = pid as i32;
@@ -279,6 +304,10 @@ impl ShmManager {
     // used by sys_shmget
     fn get_shmid_by_key(&self, key: i32) -> Option<i32> {
         self.key_shmid.get_by_key(&key).cloned()
+    }
+
+    fn get_shmid_by_index(&self, idx: usize) -> Option<i32> {
+        self.shmid_inner.keys().nth(idx).copied()
     }
 
     // the only way to find shm_inner -- the data structure to maintain shm
@@ -375,10 +404,119 @@ impl ShmManager {
         // assert!(map.get_by_key(&shmid).is_none());
         // }
     }
+
+    fn max_index(&self) -> isize {
+        self.shmid_inner
+            .len()
+            .checked_sub(1)
+            .map(|idx| idx as isize)
+            .unwrap_or(0)
+    }
+
+    fn build_shm_status_info(&self) -> ShmStatusInfo {
+        let mut info = ShmStatusInfo {
+            used_ids: self.shmid_inner.len() as i32,
+            shm_tot: 0,
+            shm_rss: 0,
+            shm_swp: 0,
+            swap_attempts: 0,
+            swap_successes: 0,
+        };
+
+        for shm_inner in self.shmid_inner.values() {
+            let shm_inner = shm_inner.lock();
+            info.shm_tot += shm_inner.page_num as __kernel_ulong_t;
+            if shm_inner.phys_pages.is_some() {
+                info.shm_rss += shm_inner.page_num as __kernel_ulong_t;
+            }
+        }
+
+        info
+    }
+
+    fn segment_count(&self) -> usize {
+        self.shmid_inner.len()
+    }
+
+    fn total_pages(&self) -> usize {
+        self.shmid_inner
+            .values()
+            .map(|shm_inner| shm_inner.lock().page_num)
+            .sum()
+    }
+
+    fn build_proc_sysvipc_shm_snapshot(&self) -> Vec<u8> {
+        let mut text = String::from(
+            "       key      shmid perms      size  cpid  lpid nattch   uid   gid  cuid  cgid      atime      dtime      ctime       rss      swap\n",
+        );
+
+        for (&shmid, shm_inner) in &self.shmid_inner {
+            let shm_inner = shm_inner.lock();
+            let rss = if shm_inner.phys_pages.is_some() {
+                shm_inner.page_num * PAGE_SIZE_4K
+            } else {
+                0
+            };
+            text.push_str(&format!(
+                "{:10} {:10} {:5o} {:9} {:5} {:5} {:6} {:5} {:5} {:5} {:5} {:10} {:10} {:10} {:9} {:9}\n",
+                shm_inner.shmid_ds.shm_perm.key,
+                shmid,
+                shm_inner.shmid_ds.shm_perm.mode & SHM_PERM_MASK,
+                shm_inner.shmid_ds.shm_segsz,
+                shm_inner.shmid_ds.shm_cpid,
+                shm_inner.shmid_ds.shm_lpid,
+                shm_inner.shmid_ds.shm_nattch,
+                shm_inner.shmid_ds.shm_perm.uid,
+                shm_inner.shmid_ds.shm_perm.gid,
+                shm_inner.shmid_ds.shm_perm.cuid,
+                shm_inner.shmid_ds.shm_perm.cgid,
+                shm_inner.shmid_ds.shm_atime,
+                shm_inner.shmid_ds.shm_dtime,
+                shm_inner.shmid_ds.shm_ctime,
+                rss,
+                0,
+            ));
+        }
+
+        text.into_bytes()
+    }
+}
+
+fn build_proc_sysvipc_shm_line(shm_inner: &ShmInner) -> Vec<u8> {
+    let rss = if shm_inner.phys_pages.is_some() {
+        shm_inner.page_num * PAGE_SIZE_4K
+    } else {
+        0
+    };
+    format!(
+        "{:10} {:10} {:5o} {:9} {:5} {:5} {:6} {:5} {:5} {:5} {:5} {:10} {:10} {:10} {:9} {:9}\n",
+        shm_inner.shmid_ds.shm_perm.key,
+        shm_inner.shmid,
+        shm_inner.shmid_ds.shm_perm.mode & SHM_PERM_MASK,
+        shm_inner.shmid_ds.shm_segsz,
+        shm_inner.shmid_ds.shm_cpid,
+        shm_inner.shmid_ds.shm_lpid,
+        shm_inner.shmid_ds.shm_nattch,
+        shm_inner.shmid_ds.shm_perm.uid,
+        shm_inner.shmid_ds.shm_perm.gid,
+        shm_inner.shmid_ds.shm_perm.cuid,
+        shm_inner.shmid_ds.shm_perm.cgid,
+        shm_inner.shmid_ds.shm_atime,
+        shm_inner.shmid_ds.shm_dtime,
+        shm_inner.shmid_ds.shm_ctime,
+        rss,
+        0,
+    )
+    .into_bytes()
 }
 
 lazy_static! {
     static ref SHM_MANAGER: Mutex<ShmManager> = Mutex::new(ShmManager::new());
+}
+
+fn refresh_proc_sysvipc_shm_snapshot() {
+    let snapshot = SHM_MANAGER.lock().build_proc_sysvipc_shm_snapshot();
+    update_proc_sysvipc_shm_snapshot(snapshot);
 }
 
 // called when a process exit, detach all the shmem related
@@ -396,9 +534,37 @@ pub fn clear_proc_shm(pid: Pid) {
         }
     }
     shm_manager.remove_pid(pid);
+    drop(shm_manager);
+    refresh_proc_sysvipc_shm_snapshot();
+}
+
+pub fn inherit_proc_shm(parent_pid: Pid, child_pid: Pid) {
+    let mut shm_manager = SHM_MANAGER.lock();
+    let Some(parent_map) = shm_manager.pid_shmid_vaddr.get(&parent_pid).cloned() else {
+        return;
+    };
+
+    for (shmid, shmaddr) in parent_map.forward {
+        let Some(shm_inner) = shm_manager.get_inner_by_shmid(shmid) else {
+            continue;
+        };
+        let mut shm_inner = shm_inner.lock();
+        let Some(va_range) = shm_inner.get_addr_range(parent_pid) else {
+            continue;
+        };
+        shm_manager.insert_shmid_vaddr(child_pid, shmid, shmaddr);
+        shm_inner.attach_process(child_pid, va_range);
+    }
+
+    drop(shm_manager);
+    refresh_proc_sysvipc_shm_snapshot();
 }
 
 pub fn sys_shmget(key: i32, size: usize, shmflg: usize) -> LinuxResult<isize> {
+    if size < SHM_CTL_SHMMIN as usize || size > proc_shmctl_shmmax() {
+        return Err(LinuxError::EINVAL);
+    }
+
     let page_num = memory_addr::align_up_4k(size) / PAGE_SIZE_4K;
     if page_num == 0 {
         return Err(LinuxError::EINVAL);
@@ -413,12 +579,27 @@ pub fn sys_shmget(key: i32, size: usize, shmflg: usize) -> LinuxResult<isize> {
     if key != IPC_PRIVATE {
         // This process has already created a shared memory segment with the same key
         if let Some(shmid) = shm_manager.get_shmid_by_key(key) {
+            if shmflg & IPC_CREAT_FLAG != 0 && shmflg & IPC_EXCL_FLAG != 0 {
+                return Err(LinuxError::EEXIST);
+            }
             let shm_inner = shm_manager
                 .get_inner_by_shmid(shmid)
                 .ok_or(LinuxError::EINVAL)?;
             let mut shm_inner = shm_inner.lock();
             return shm_inner.try_update(size, mode, cur_pid);
         }
+    }
+
+    // 中文注释：新建共享内存段时要同时检查段数量上限和总页数上限，
+    // 否则 `shmget03` 这类 ENOSPC 用例会误创建成功，后续 cleanup 会非常慢。
+    if shm_manager.segment_count() >= proc_shmctl_shmmni()
+        || shm_manager
+            .total_pages()
+            .checked_add(page_num)
+            .ok_or(LinuxError::ENOSPC)?
+            > proc_shmctl_shmall()
+    {
+        return Err(LinuxError::ENOSPC);
     }
 
     // Create a new shm_inner
@@ -432,8 +613,13 @@ pub fn sys_shmget(key: i32, size: usize, shmflg: usize) -> LinuxResult<isize> {
         mode,
         cur_pid,
     )));
+    let snapshot_line = build_proc_sysvipc_shm_line(&shm_inner.lock());
     shm_manager.insert_key_shmid(key, shmid);
     shm_manager.insert_shmid_inner(shmid, shm_inner);
+    drop(shm_manager);
+    // 中文注释：`shmget03` 会连续创建上千个段，创建时只追加一行快照，
+    // 避免每次都全量重建 `/proc/sysvipc/shm` 导致 setup 阶段近似 O(n^2)。
+    append_proc_sysvipc_shm_snapshot_line(&snapshot_line);
 
     Ok(shmid as isize)
 }
@@ -548,6 +734,9 @@ pub fn sys_shmat(shmid: i32, addr: usize, shmflg: u32) -> LinuxResult<isize> {
     }
 
     shm_inner.attach_process(pid, va_range);
+    drop(shm_manager);
+    drop(shm_inner);
+    refresh_proc_sysvipc_shm_snapshot();
     Ok(start_addr.as_usize() as isize)
 }
 
@@ -568,17 +757,44 @@ pub fn sys_shmctl(shmid: i32, cmd: u32, buf: UserPtr<ShmidDs>) -> LinuxResult<is
         return Ok(0);
     }
 
+    if cmd == SHM_INFO {
+        let shm_manager = SHM_MANAGER.lock();
+        *buf.cast::<ShmStatusInfo>().get_as_mut()? = shm_manager.build_shm_status_info();
+        return Ok(shm_manager.max_index());
+    }
+
+    if cmd == SHM_STAT || cmd == SHM_STAT_ANY {
+        if shmid < 0 {
+            return Err(LinuxError::EINVAL);
+        }
+        let shm_manager = SHM_MANAGER.lock();
+        let real_shmid = shm_manager
+            .get_shmid_by_index(shmid as usize)
+            .ok_or(LinuxError::EINVAL)?;
+        let shm_inner = shm_manager
+            .get_inner_by_shmid(real_shmid)
+            .ok_or(LinuxError::EINVAL)?;
+        drop(shm_manager);
+
+        if let Some(shmid_ds) = nullable!(buf.get_as_mut())? {
+            *shmid_ds = shm_inner.lock().shmid_ds;
+        }
+        return Ok(real_shmid as isize);
+    }
+
     let shm_inner = {
         let shm_manager = SHM_MANAGER.lock();
         shm_manager
             .get_inner_by_shmid(shmid)
             .ok_or(LinuxError::EINVAL)?
     };
-    let mut shm_inner = shm_inner.lock();
+    let mut shm_inner = Some(shm_inner.lock());
+    let mut changed = false;
 
     match cmd {
         IPC_SET => {
             let new_ds = *buf.get_as_mut()?;
+            let shm_inner = shm_inner.as_mut().unwrap();
             shm_inner.shmid_ds.shm_perm.uid = new_ds.shm_perm.uid;
             shm_inner.shmid_ds.shm_perm.gid = new_ds.shm_perm.gid;
             // 中文注释：`IPC_SET` 只能改低 9 位权限，像 `SHM_LOCKED` 这样的状态位要保留。
@@ -586,31 +802,54 @@ pub fn sys_shmctl(shmid: i32, cmd: u32, buf: UserPtr<ShmidDs>) -> LinuxResult<is
                 (shm_inner.shmid_ds.shm_perm.mode & !SHM_PERM_MASK)
                     | (new_ds.shm_perm.mode & SHM_PERM_MASK);
             shm_inner.shmid_ds.shm_ctime = current_time_seconds();
+            changed = true;
             Ok(0)
         }
         IPC_STAT => {
             if let Some(shmid_ds) = nullable!(buf.get_as_mut())? {
-                *shmid_ds = shm_inner.shmid_ds;
+                *shmid_ds = shm_inner.as_ref().unwrap().shmid_ds;
             }
             Ok(0)
         }
         IPC_RMID => {
-            shm_inner.rmid = true;
-            shm_inner.shmid_ds.shm_ctime = current_time_seconds();
+            let remove_now = shm_inner.as_ref().unwrap().attach_count() == 0;
+            shm_inner.as_mut().unwrap().shmid_ds.shm_ctime = current_time_seconds();
+            if remove_now {
+                drop(shm_inner.take());
+                let mut shm_manager = SHM_MANAGER.lock();
+                shm_manager.remove_shmid(shmid);
+                remove_proc_sysvipc_shm_snapshot_shmid(shmid);
+                changed = false;
+            } else {
+                shm_inner.as_mut().unwrap().rmid = true;
+                changed = true;
+            }
             Ok(0)
         }
         SHM_LOCK => {
+            let shm_inner = shm_inner.as_mut().unwrap();
             shm_inner.shmid_ds.shm_perm.mode |= SHM_LOCKED;
             shm_inner.shmid_ds.shm_ctime = current_time_seconds();
+            changed = true;
             Ok(0)
         }
         SHM_UNLOCK => {
+            let shm_inner = shm_inner.as_mut().unwrap();
             shm_inner.shmid_ds.shm_perm.mode &= !SHM_LOCKED;
             shm_inner.shmid_ds.shm_ctime = current_time_seconds();
+            changed = true;
             Ok(0)
         }
         _ => Err(LinuxError::EINVAL),
+    }?;
+
+    if let Some(shm_inner) = shm_inner {
+        drop(shm_inner);
     }
+    if changed {
+        refresh_proc_sysvipc_shm_snapshot();
+    }
+    Ok(0)
 }
 
 pub fn sys_shmdt(shmaddr: usize) -> LinuxResult<isize> {
@@ -647,6 +886,9 @@ pub fn sys_shmdt(shmaddr: usize) -> LinuxResult<isize> {
     if shm_inner.rmid && shm_inner.attach_count() == 0 {
         shm_manager.remove_shmid(shmid);
     }
+    drop(shm_inner);
+    drop(shm_manager);
+    refresh_proc_sysvipc_shm_snapshot();
 
     Ok(0)
 }

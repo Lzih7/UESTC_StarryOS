@@ -1,4 +1,4 @@
-use core::{iter, sync::atomic::Ordering};
+use core::{iter, str, sync::atomic::Ordering};
 
 use alloc::{
     borrow::Cow,
@@ -6,11 +6,13 @@ use alloc::{
     format,
     string::ToString,
     sync::{Arc, Weak},
+    vec::Vec,
 };
 use axfs_ng_vfs::{Filesystem, VfsError, VfsResult};
 use axprocess::{Process, Thread};
 use axsync::RawMutex;
 use axtask::current;
+use spin::RwLock;
 
 use crate::{
     task::{StarryTaskExt, TaskStat, ThreadData, core_pattern, get_thread, processes, set_core_pattern},
@@ -79,9 +81,111 @@ DirectMap2M:    31492096 kB
 DirectMap1G:     1048576 kB
 ";
 
-const SHM_SYSCTL_SHMMAX: &str = "1073741824\n";
-const SHM_SYSCTL_SHMMNI: &str = "4096\n";
-const SHM_SYSCTL_SHMALL: &str = "1048576\n";
+const SHM_SYSCTL_SHMMAX_DEFAULT: usize = 1 << 30;
+const SHM_SYSCTL_SHMMNI_DEFAULT: usize = 4096;
+const SHM_SYSCTL_SHMALL_DEFAULT: usize = 1 << 20;
+const SYSVIPC_SHM_HEADER: &str =
+    "       key      shmid perms      size  cpid  lpid nattch   uid   gid  cuid  cgid      atime      dtime      ctime       rss      swap\n";
+
+static SYSVIPC_SHM_SNAPSHOT: RwLock<Vec<u8>> = RwLock::new(Vec::new());
+static SHM_SYSCTL_SHMMAX: RwLock<usize> = RwLock::new(SHM_SYSCTL_SHMMAX_DEFAULT);
+static SHM_SYSCTL_SHMMNI: RwLock<usize> = RwLock::new(SHM_SYSCTL_SHMMNI_DEFAULT);
+static SHM_SYSCTL_SHMALL: RwLock<usize> = RwLock::new(SHM_SYSCTL_SHMALL_DEFAULT);
+
+fn proc_sysvipc_shm_snapshot() -> Vec<u8> {
+    let snapshot = SYSVIPC_SHM_SNAPSHOT.read();
+    if snapshot.is_empty() {
+        SYSVIPC_SHM_HEADER.as_bytes().to_vec()
+    } else {
+        snapshot.clone()
+    }
+}
+
+/// Update `/proc/sysvipc/shm` snapshot content.
+pub fn update_proc_sysvipc_shm_snapshot(content: Vec<u8>) {
+    *SYSVIPC_SHM_SNAPSHOT.write() = if content.is_empty() {
+        SYSVIPC_SHM_HEADER.as_bytes().to_vec()
+    } else {
+        content
+    };
+}
+
+/// Append one `/proc/sysvipc/shm` record line to the cached snapshot.
+pub fn append_proc_sysvipc_shm_snapshot_line(line: &[u8]) {
+    let mut snapshot = SYSVIPC_SHM_SNAPSHOT.write();
+    if snapshot.is_empty() {
+        snapshot.extend_from_slice(SYSVIPC_SHM_HEADER.as_bytes());
+    }
+    snapshot.extend_from_slice(line);
+}
+
+/// Remove one `/proc/sysvipc/shm` record from the cached snapshot by shmid.
+pub fn remove_proc_sysvipc_shm_snapshot_shmid(shmid: i32) {
+    let mut snapshot = SYSVIPC_SHM_SNAPSHOT.write();
+    if snapshot.is_empty() {
+        snapshot.extend_from_slice(SYSVIPC_SHM_HEADER.as_bytes());
+        return;
+    }
+
+    let mut next = Vec::with_capacity(snapshot.len());
+    let Ok(text) = str::from_utf8(&snapshot) else {
+        next.extend_from_slice(SYSVIPC_SHM_HEADER.as_bytes());
+        *snapshot = next;
+        return;
+    };
+
+    for (idx, line) in text.lines().enumerate() {
+        if idx == 0 {
+            next.extend_from_slice(line.as_bytes());
+            next.push(b'\n');
+            continue;
+        }
+
+        let remove = line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|value| value.parse::<i32>().ok())
+            == Some(shmid);
+        if !remove {
+            next.extend_from_slice(line.as_bytes());
+            next.push(b'\n');
+        }
+    }
+    *snapshot = next;
+}
+
+fn read_shm_sysctl(value: &RwLock<usize>) -> Vec<u8> {
+    format!("{}\n", *value.read()).into_bytes()
+}
+
+fn write_shm_sysctl(value: &RwLock<usize>, data: &[u8]) -> VfsResult<()> {
+    let text = str::from_utf8(data)
+        .map_err(|_| VfsError::EINVAL)?
+        .trim_end();
+    if text.is_empty() {
+        // 中文注释：很多用户态工具会用 `O_TRUNC`/`fopen("w")` 先把 proc 节点清空再回写，
+        // 对 sysctl 伪文件这里应忽略这次空写，不能把“打开写入”直接变成 `EINVAL`。
+        return Ok(());
+    }
+    let parsed = text.parse::<usize>().map_err(|_| VfsError::EINVAL)?;
+    *value.write() = parsed;
+    Ok(())
+}
+
+/// Return current `/proc/sys/kernel/shmmax` value.
+pub fn proc_shmctl_shmmax() -> usize {
+    *SHM_SYSCTL_SHMMAX.read()
+}
+
+/// Return current `/proc/sys/kernel/shmmni` value.
+pub fn proc_shmctl_shmmni() -> usize {
+    *SHM_SYSCTL_SHMMNI.read()
+}
+
+/// Return current `/proc/sys/kernel/shmall` value.
+pub fn proc_shmctl_shmall() -> usize {
+    *SHM_SYSCTL_SHMALL.read()
+}
 
 pub fn new_procfs() -> Filesystem<RawMutex> {
     SimpleFs::new_with("proc".into(), 0x9fa0, builder)
@@ -306,6 +410,14 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
             Ok(format!("{:?}\n", allocator.usage_stats()))
         }),
     );
+    root.add("sysvipc", {
+        let mut sysvipc = DirMapping::new();
+        sysvipc.add(
+            "shm",
+            SimpleFile::new(fs.clone(), || Ok(proc_sysvipc_shm_snapshot())),
+        );
+        SimpleDir::new_maker(fs.clone(), Arc::new(sysvipc))
+    });
 
     root.add("sys", {
         let mut sys = DirMapping::new();
@@ -314,11 +426,47 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
             let mut kernel = DirMapping::new();
 
             kernel.add("pid_max", SimpleFile::new(fs.clone(), || Ok("32768\n")));
-            // 中文注释：`shmctl(IPC_INFO)` 相关用例会把返回结果和 `/proc/sys/kernel/shm*`
-            // 对齐校验，这里提供与 SysV shm 实现一致的最小 sysctl 视图。
-            kernel.add("shmmax", SimpleFile::new(fs.clone(), || Ok(SHM_SYSCTL_SHMMAX)));
-            kernel.add("shmmni", SimpleFile::new(fs.clone(), || Ok(SHM_SYSCTL_SHMMNI)));
-            kernel.add("shmall", SimpleFile::new(fs.clone(), || Ok(SHM_SYSCTL_SHMALL)));
+            // 中文注释：LTP 会读写 `/proc/sys/kernel/shm*` 来动态调整 SysV shm 限额，
+            // 这里需要提供可写的 sysctl 视图，不能只返回只读常量字符串。
+            kernel.add(
+                "shmmax",
+                SimpleFile::new(
+                    fs.clone(),
+                    RwFile::new(|req| match req {
+                        SimpleFileOperation::Read => Ok(Some(read_shm_sysctl(&SHM_SYSCTL_SHMMAX))),
+                        SimpleFileOperation::Write(data) => {
+                            write_shm_sysctl(&SHM_SYSCTL_SHMMAX, data)?;
+                            Ok(None)
+                        }
+                    }),
+                ),
+            );
+            kernel.add(
+                "shmmni",
+                SimpleFile::new(
+                    fs.clone(),
+                    RwFile::new(|req| match req {
+                        SimpleFileOperation::Read => Ok(Some(read_shm_sysctl(&SHM_SYSCTL_SHMMNI))),
+                        SimpleFileOperation::Write(data) => {
+                            write_shm_sysctl(&SHM_SYSCTL_SHMMNI, data)?;
+                            Ok(None)
+                        }
+                    }),
+                ),
+            );
+            kernel.add(
+                "shmall",
+                SimpleFile::new(
+                    fs.clone(),
+                    RwFile::new(|req| match req {
+                        SimpleFileOperation::Read => Ok(Some(read_shm_sysctl(&SHM_SYSCTL_SHMALL))),
+                        SimpleFileOperation::Write(data) => {
+                            write_shm_sysctl(&SHM_SYSCTL_SHMALL, data)?;
+                            Ok(None)
+                        }
+                    }),
+                ),
+            );
             kernel.add(
                 "core_pattern",
                 SimpleFile::new(

@@ -21,7 +21,10 @@ use spin::RwLock;
 use starry_core::{resources::AX_FILE_LIMIT, task::StarryTaskExt, vfs::Device};
 
 pub use self::{
-    fs::{Directory, File, ResolveAtResult, metadata_to_kstat, resolve_at, with_fs},
+    fs::{
+        Directory, File, ResolveAtResult, metadata_to_kstat, register_special_file_rdev, resolve_at,
+        with_fs,
+    },
     net::Socket,
     pipe::Pipe,
     stdio::{Stdin, Stdout},

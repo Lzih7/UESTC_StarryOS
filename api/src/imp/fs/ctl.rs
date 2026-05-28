@@ -8,7 +8,7 @@ use core::{
 use alloc::{ffi::CString, sync::Arc};
 use axerrno::{LinuxError, LinuxResult};
 use axfs_ng::FS_CONTEXT;
-use axfs_ng_vfs::{Metadata, MetadataUpdate, NodePermission, NodeType, path::Path};
+use axfs_ng_vfs::{DeviceId, Metadata, MetadataUpdate, NodePermission, NodeType, path::Path};
 use axhal::time::wall_time;
 use chrono::{Datelike, Timelike};
 use linux_raw_sys::{
@@ -27,7 +27,7 @@ use starry_core::{
 use crate::{
     file::{
         Directory, FileLike, Stdin, Stdout, UnixSocket, cast_file_like_to_device,
-        get_file_like, resolve_at, with_fs,
+        get_file_like, register_special_file_rdev, resolve_at, with_fs,
     },
     imp::fs::mount::is_mount_readonly,
     ptr::{UserConstPtr, UserPtr, nullable},
@@ -262,7 +262,7 @@ pub fn sys_mknodat(
     dirfd: i32,
     path: UserConstPtr<c_char>,
     mode: u32,
-    _dev: u32,
+    dev: u32,
 ) -> LinuxResult<isize> {
     use linux_raw_sys::general::{S_IFIFO, S_IFCHR, S_IFBLK, S_IFREG, S_IFDIR};
     
@@ -290,6 +290,11 @@ pub fn sys_mknodat(
             owner: Some((sys_geteuid()? as u32, sys_getegid()? as u32)),
             ..Default::default()
         })?;
+        if matches!(node_type, NodeType::CharacterDevice | NodeType::BlockDevice) {
+            // 中文注释：当前通用 VFS 的 `create + update_metadata` 还不能直接写入 rdev，
+            // 这里先把 mknod 传入的设备号按 inode 记录下来，供 stat/statx 回填。
+            register_special_file_rdev(&entry.metadata()?, DeviceId(dev as u64));
+        }
         Ok(0)
     })
 }

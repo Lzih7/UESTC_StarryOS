@@ -1,14 +1,30 @@
-use alloc::sync::Arc;
+use alloc::{collections::BTreeMap, sync::Arc};
 use core::{any::Any, ffi::c_int, sync::atomic::AtomicBool};
 
 use axerrno::{LinuxError, LinuxResult};
 use axfs_ng::{FS_CONTEXT, FsContext};
-use axfs_ng_vfs::{Location, Metadata};
+use axfs_ng_vfs::{DeviceId, Location, Metadata, NodeType};
 use axio::{PollState, Read};
 use axsync::{Mutex, MutexGuard, RawMutex};
 use linux_raw_sys::general::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW};
+use spin::RwLock;
 
 use super::{FileLike, Kstat, get_file_like};
+
+static SPECIAL_RDEV_TABLE: RwLock<BTreeMap<(u64, u64), DeviceId>> = RwLock::new(BTreeMap::new());
+
+pub fn register_special_file_rdev(metadata: &Metadata, rdev: DeviceId) {
+    SPECIAL_RDEV_TABLE
+        .write()
+        .insert((metadata.device, metadata.inode), rdev);
+}
+
+fn lookup_special_file_rdev(metadata: &Metadata) -> Option<DeviceId> {
+    SPECIAL_RDEV_TABLE
+        .read()
+        .get(&(metadata.device, metadata.inode))
+        .copied()
+}
 
 pub fn with_fs<R>(
     dirfd: c_int,
@@ -92,6 +108,16 @@ pub fn metadata_to_kstat(metadata: &Metadata) -> Kstat {
     let ty = metadata.node_type as u8;
     let perm = metadata.mode.bits() as u32;
     let mode = ((ty as u32) << 12) | perm;
+    let rdev = if metadata.rdev == DeviceId::default()
+        && matches!(
+            metadata.node_type,
+            NodeType::CharacterDevice | NodeType::BlockDevice
+        )
+    {
+        lookup_special_file_rdev(metadata).unwrap_or_default()
+    } else {
+        metadata.rdev
+    };
     Kstat {
         dev: metadata.device,
         ino: metadata.inode,
@@ -102,7 +128,7 @@ pub fn metadata_to_kstat(metadata: &Metadata) -> Kstat {
         size: metadata.size,
         blksize: metadata.block_size as _,
         blocks: metadata.blocks,
-        rdev: metadata.rdev,
+        rdev,
         atime: metadata.atime,
         mtime: metadata.mtime,
         ctime: metadata.ctime,
