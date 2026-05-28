@@ -1,3 +1,4 @@
+use alloc::vec;
 use core::{
     mem::{self, offset_of},
     slice,
@@ -39,16 +40,15 @@ impl<Hal: SystemHal> InodeRef<Hal> {
             Ok(fblock)
         }
     }
-    fn append_inode_fblock(&mut self) -> Ext4Result<(u64, u32)> {
+    fn append_inode_fblock(&mut self) -> Ext4Result<u64> {
         unsafe {
             let mut fblock = 0u64;
-            let mut block = 0u32;
-            ext4_fs_append_inode_dblk(self.inner.as_mut(), &mut fblock, &mut block)
-                .context("ext4_fs_append_inode_dblk_idx")?;
-            Ok((fblock, block))
+            let mut iblock = 0u32;
+            ext4_fs_append_inode_dblk(self.inner.as_mut(), &mut fblock, &mut iblock)
+                .context("ext4_fs_append_inode_dblk")?;
+            Ok(fblock)
         }
     }
-
     fn read_bytes(&mut self, offset: u64, buf: &mut [u8]) -> Ext4Result<()> {
         unsafe {
             let bdev = (*self.inner.fs).bdev;
@@ -119,17 +119,22 @@ impl<Hal: SystemHal> InodeRef<Hal> {
             };
             for block in block_start..block_end {
                 let fblock = self.get_inode_fblock(block)?;
-                if fblock != fblock_start + fblock_count as u64 {
+                if fblock == 0 {
+                    flush_fblock_segment(&mut buf, fblock_start, fblock_count)?;
+                    fblock_start = 0;
+                    fblock_count = 0;
+                    take_mut(&mut buf, block_size as usize).fill(0);
+                    continue;
+                }
+
+                if fblock_count == 0 {
+                    fblock_start = fblock;
+                } else if fblock != fblock_start + fblock_count as u64 {
                     flush_fblock_segment(&mut buf, fblock_start, fblock_count)?;
                     fblock_start = fblock;
                     fblock_count = 0;
                 }
-
-                if fblock == 0 {
-                    take_mut(&mut buf, block_size as usize).fill(0);
-                } else {
-                    fblock_count += 1;
-                }
+                fblock_count += 1;
             }
             flush_fblock_segment(&mut buf, fblock_start, fblock_count)?;
 
@@ -151,28 +156,30 @@ impl<Hal: SystemHal> InodeRef<Hal> {
 
     pub fn write_at(&mut self, mut buf: &[u8], pos: u64) -> Ext4Result<usize> {
         unsafe {
-            let file_size = self.size();
+            let mut file_size = self.size();
             let block_size = get_block_size(self.superblock());
-            let block_count = file_size.div_ceil(block_size as u64) as u32;
             let bdev = (*self.inner.fs).bdev;
 
             if pos > file_size {
                 self.set_len(pos)?;
+                file_size = self.size();
             }
             if buf.is_empty() {
                 return Ok(0);
             }
             let to_be_written = buf.len();
+            let ifile_blocks = file_size.div_ceil(block_size as u64) as u32;
 
             // TODO: symlink?
 
             let get_fblock = |this: &mut Self, block: u32| -> Ext4Result<u64> {
-                if block < block_count {
+                let fblock = this.get_inode_fblock(block)?;
+                if fblock != 0 {
+                    Ok(fblock)
+                } else if block < ifile_blocks {
                     this.init_inode_fblock(block)
                 } else {
-                    let (fblock, new_block) = this.append_inode_fblock()?;
-                    assert_eq!(block, new_block);
-                    Ok(fblock)
+                    this.append_inode_fblock()
                 }
             };
 
@@ -273,7 +280,30 @@ impl<Hal: SystemHal> InodeRef<Hal> {
         if len < cur_len {
             self.truncate(len)?;
         } else if len > cur_len {
-            todo!()
+            unsafe {
+                let block_size = get_block_size(self.superblock()) as u64;
+
+                // Grow files sparsely so large fallocate()/truncate() requests
+                // do not turn into full zero-write loops on QEMU disk images.
+                // Only the newly exposed tail inside the last already allocated
+                // block needs explicit zeroing; later holes read back as zero.
+                if cur_len % block_size != 0 {
+                    let block = (cur_len / block_size) as u32;
+                    let fblock = self.get_inode_fblock(block)?;
+                    if fblock != 0 {
+                        let start = cur_len % block_size;
+                        let block_end = (block as u64 + 1) * block_size;
+                        let end = len.min(block_end);
+                        if start < end {
+                            let zeroes = vec![0; (end - start) as usize];
+                            self.write_bytes(fblock * block_size + start, &zeroes)?;
+                        }
+                    }
+                }
+
+                ext4_inode_set_size(self.inner.inode, len);
+                self.mark_dirty();
+            }
         }
         Ok(())
     }

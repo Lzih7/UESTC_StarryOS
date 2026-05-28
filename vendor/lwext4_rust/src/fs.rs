@@ -137,7 +137,6 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
         if ty == InodeType::Directory {
             child.add_entry(".", &mut self.clone_ref(&child))?;
             child.add_entry("..", &mut parent)?;
-            parent.inc_nlink();
             child.set_nlink(2);
         }
         child.set_mode((child.mode() & !0o777) | (mode & 0o777));
@@ -187,7 +186,6 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
             return Err(Ext4Error::new(EISDIR as _, "cannot link to directory"));
         }
         self.inode_ref(dir)?.add_entry(name, &mut child_ref)?;
-        child_ref.inc_nlink();
         Ok(())
     }
 
