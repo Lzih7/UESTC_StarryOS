@@ -495,18 +495,18 @@ run_other_tests() {
     cd /glibc
     timeout 60 ./libcbench_testcode.sh
 
-    # cd /tmp
-    # ln -v -s /musl/busybox busybox
-    # ln -v -s /musl/iozone iozone
-    # timeout 300 /musl/iozone_testcode.sh
-    # ln -v -s /glibc/iozone iozone
-    # timeout 300 /glibc/iozone_testcode.sh
+    cd /tmp
+    ln -v -s /musl/busybox busybox
+    ln -v -s /musl/iozone iozone
+    timeout 300 /musl/iozone_testcode.sh
+    ln -v -s /glibc/iozone iozone
+    timeout 300 /glibc/iozone_testcode.sh
 
     # 中文注释：lmbench 测试太慢（enough机制导致迭代次数过多），暂时跳过
-    # cd /musl
-    # timeout 300 ./lmbench_testcode.sh
-    # cd /glibc
-    # timeout 300 ./lmbench_testcode.sh
+    cd /musl
+    timeout 300 ./lmbench_testcode.sh
+    cd /glibc
+    timeout 300 ./lmbench_testcode.sh
 }
 
 # 如果 CASES=other，就只跑这组非 LTP 的通用测试。
