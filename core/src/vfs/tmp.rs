@@ -331,7 +331,9 @@ impl Inode {
             uid: 0,
             gid: 0,
             size: 0,
-            block_size: 0,
+            // 中文注释：很多用户态程序会用 st_blksize 估算文件系统的最小分配粒度，
+            // 这里不能填 0，否则像 lseek11 这类测例会直接判成“不支持”。
+            block_size: 4096,
             blocks: 0,
             rdev: DeviceId::default(),
             atime: Duration::default(),

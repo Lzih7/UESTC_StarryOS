@@ -57,6 +57,17 @@ impl<M: RawMutex + Send + Sync + 'static> Device<M> {
         })
     }
 
+    pub(crate) fn new_with_arc(
+        fs: Arc<SimpleFs<M>>,
+        node_type: NodeType,
+        device_id: DeviceId,
+        ops: Arc<dyn DeviceOps>,
+    ) -> Arc<Self> {
+        let node = SimpleFsNode::new(fs, node_type, NodePermission::default());
+        node.metadata.lock().rdev = device_id;
+        Arc::new(Self { node, ops })
+    }
+
     /// Returns the inner device operations.
     pub fn inner(&self) -> &Arc<dyn DeviceOps> {
         &self.ops

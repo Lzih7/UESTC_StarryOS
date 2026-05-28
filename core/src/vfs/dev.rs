@@ -3,15 +3,43 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
-use alloc::{format, sync::Arc};
+use alloc::{format, sync::Arc, vec::Vec};
 use axerrno::{LinuxError, LinuxResult};
 use axfs_ng::{File, FsContext};
 use axfs_ng_vfs::{DeviceId, Filesystem, NodeType, VfsResult};
 use axsync::{Mutex, RawMutex};
 use linux_raw_sys::loop_device::loop_info;
 use rand::{RngCore, SeedableRng, rngs::SmallRng};
+use spin::RwLock;
 
 use crate::vfs::simple::{Device, DeviceOps, DirMaker, DirMapping, SimpleDir, SimpleFs};
+
+/// Registry for LoopDevice Arcs, indexed by device number.
+static LOOP_DEVICES: RwLock<Vec<Arc<LoopDevice>>> = RwLock::new(Vec::new());
+static KMSG_BUFFER: RwLock<Vec<u8>> = RwLock::new(Vec::new());
+
+/// Register a LoopDevice for later lookup by number.
+pub fn register_loopdevice(dev: Arc<LoopDevice>) {
+    LOOP_DEVICES.write().push(dev);
+}
+
+/// Append one line to the in-memory `/dev/kmsg` buffer.
+pub fn append_kmsg_line(line: &str) {
+    let mut buffer = KMSG_BUFFER.write();
+    buffer.extend_from_slice(line.as_bytes());
+    if !line.ends_with('\n') {
+        buffer.push(b'\n');
+    }
+}
+
+/// Check if a loop device is read-only by its number.
+pub fn is_loopdev_ro(number: u32) -> bool {
+    LOOP_DEVICES
+        .read()
+        .iter()
+        .find(|dev| dev.number == number)
+        .map_or(false, |dev| dev.ro.load(Ordering::Relaxed))
+}
 
 /// The device ID for /dev/rtc0
 const RTC0_DEVICE_ID: DeviceId = DeviceId::new(250, 0);
@@ -100,6 +128,31 @@ impl DeviceOps for Full {
     fn write_at(&self, _buf: &[u8], _offset: u64) -> VfsResult<usize> {
         Err(LinuxError::ENOSPC)
     }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+struct Kmsg;
+impl DeviceOps for Kmsg {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+        let buffer = KMSG_BUFFER.read();
+        let start = offset as usize;
+        if start >= buffer.len() {
+            return Ok(0);
+        }
+        let data = &buffer[start..];
+        let read = data.len().min(buf.len());
+        buf[..read].copy_from_slice(&data[..read]);
+        Ok(read)
+    }
+
+    fn write_at(&self, buf: &[u8], _offset: u64) -> VfsResult<usize> {
+        let mut buffer = KMSG_BUFFER.write();
+        buffer.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -216,6 +269,15 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
         "rtc0",
         Device::new(fs.clone(), NodeType::CharacterDevice, RTC0_DEVICE_ID, Rtc),
     );
+    root.add(
+        "kmsg",
+        Device::new(
+            fs.clone(),
+            NodeType::CharacterDevice,
+            DeviceId::new(1, 11),
+            Kmsg,
+        ),
+    );
 
     // This is mounted to a tmpfs in `new_procfs`
     root.add(
@@ -225,13 +287,15 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
 
     for i in 0..16 {
         let dev_id = DeviceId::new(7, 0);
+        let loop_dev = Arc::new(LoopDevice::new(i, dev_id));
+        register_loopdevice(loop_dev.clone());
         root.add(
             format!("loop{i}"),
-            Device::new(
+            Device::new_with_arc(
                 fs.clone(),
                 NodeType::BlockDevice,
                 dev_id,
-                LoopDevice::new(i, dev_id),
+                loop_dev,
             ),
         );
     }

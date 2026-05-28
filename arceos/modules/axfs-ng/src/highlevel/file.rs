@@ -227,7 +227,7 @@ impl OpenOptions {
         match (self.write, self.append) {
             (true, false) => {}
             (false, false) => {
-                if self.truncate || self.create || self.create_new {
+                if self.truncate {
                     return false;
                 }
             }
@@ -314,6 +314,19 @@ impl<M: RawMutex> File<M> {
 
     pub fn inner(&self) -> &Location<M> {
         &self.inner
+    }
+
+    pub fn readable(&self) -> bool {
+        self.flags.contains(FileFlags::READ)
+    }
+
+    pub fn writable(&self) -> bool {
+        self.flags.contains(FileFlags::WRITE)
+    }
+
+    /// 返回当前文件偏移，不做 seek，因此不会把超过 EOF 的合法偏移裁回文件大小。
+    pub fn position(&self) -> u64 {
+        self.position
     }
 
     /// Attempts to sync OS-internal file content and metadata to disk.
@@ -416,14 +429,13 @@ impl<M: RawMutex> axio::Seek for File<M> {
                     let size = self.access(FileFlags::empty())?.len()?;
                     size.checked_add_signed(off)
                         .ok_or(VfsError::EINVAL)?
-                        .clamp(0, size)
+                        .max(0)
                 }
                 SeekFrom::Current(off) => {
-                    let size = self.access(FileFlags::empty())?.len()?;
                     self.position
                         .checked_add_signed(off)
                         .ok_or(VfsError::EINVAL)?
-                        .clamp(0, size)
+                        .max(0)
                 }
             })
         })()

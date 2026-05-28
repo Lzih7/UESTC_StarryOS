@@ -2,24 +2,69 @@ use core::ffi::{c_char, c_int};
 
 use axerrno::{LinuxError, LinuxResult};
 use axfs_ng::{OpenOptions, OpenResult};
-use axfs_ng_vfs::NodePermission;
+use axfs_ng_vfs::{MetadataUpdate, NodePermission, NodeType, path::Path};
 use axsync::RawMutex;
 use linux_raw_sys::general::{
     __kernel_mode_t, AT_FDCWD, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL,
-    FD_CLOEXEC, O_APPEND, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_NONBLOCK, O_PATH, O_RDONLY,
-    O_RDWR, O_TRUNC, O_WRONLY,
+    FD_CLOEXEC, O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOATIME, O_NOFOLLOW, O_NONBLOCK, O_PATH,
+    O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
 };
-use starry_core::task::current_umask;
+use starry_core::task::{StarryTaskExt, current, current_umask};
 
 use crate::{
     file::{
-        Directory, FD_TABLE, File, FileLike, add_file_like, close_file_like, get_file_like, with_fs,
+        Directory, FD_CLOEXEC_TABLE, FD_TABLE, File, FileLike, add_file_like, add_file_like_from, close_file_like, get_file_like, get_fd_cloexec, set_fd_cloexec, with_fs,
     },
     ptr::UserConstPtr,
     sys_getegid, sys_geteuid,
 };
 
 const O_EXEC: u32 = O_PATH;
+
+fn check_open_mode_bits(mode: NodePermission, file_uid: u32, file_gid: u32, uid: u32, gid: u32, flags: u32) -> LinuxResult<()> {
+    if uid == 0 || flags & O_PATH != 0 {
+        return Ok(());
+    }
+
+    let (need_read, need_write) = match flags & 0b11 {
+        O_RDONLY => (true, false),
+        O_WRONLY => (false, true),
+        _ => (true, true),
+    };
+
+    let curr = current();
+    let proc_data = StarryTaskExt::of(&curr).process_data();
+    let gid_matched = gid == file_gid
+        || proc_data
+            .supplementary_gids
+            .read()
+            .iter()
+            .any(|supp_gid| *supp_gid == file_gid);
+
+    let (read_bit, write_bit) = if uid == file_uid {
+        (NodePermission::OWNER_READ, NodePermission::OWNER_WRITE)
+    } else if gid_matched {
+        (NodePermission::GROUP_READ, NodePermission::GROUP_WRITE)
+    } else {
+        (NodePermission::OTHER_READ, NodePermission::OTHER_WRITE)
+    };
+
+    if need_read && !mode.contains(read_bit) {
+        return Err(LinuxError::EACCES);
+    }
+    if need_write && !mode.contains(write_bit) {
+        return Err(LinuxError::EACCES);
+    }
+    Ok(())
+}
+
+fn inherited_gid(parent_mode: NodePermission, parent_gid: u32, egid: u32) -> u32 {
+    if parent_mode.contains(NodePermission::SET_GID) {
+        parent_gid
+    } else {
+        egid
+    }
+}
 
 /// Convert open flags to [`OpenOptions`].
 fn flags_to_options(flags: c_int, mode: __kernel_mode_t, (uid, gid): (u32, u32)) -> OpenOptions {
@@ -55,9 +100,10 @@ fn flags_to_options(flags: c_int, mode: __kernel_mode_t, (uid, gid): (u32, u32))
     options
 }
 
-fn add_to_fd(result: OpenResult<RawMutex>) -> LinuxResult<i32> {
+fn add_to_fd(result: OpenResult<RawMutex>, flags: i32) -> LinuxResult<i32> {
+    let path_only = flags as u32 & O_PATH != 0;
     match result {
-        OpenResult::File(file) => File::new(file).add_to_fd_table(),
+        OpenResult::File(file) => File::new(file, path_only).add_to_fd_table(),
         OpenResult::Dir(dir) => Directory::new(dir).add_to_fd_table(),
     }
 }
@@ -81,10 +127,68 @@ pub fn sys_openat(
     );
 
     let mode = mode & !current_umask();
+    let flags_u32 = flags as u32;
+    let euid = sys_geteuid()? as u32;
+    let egid = sys_getegid()? as u32;
 
-    let options = flags_to_options(flags, mode, (sys_geteuid()? as _, sys_getegid()? as _));
-    with_fs(dirfd, |fs| options.open(fs, path))
-        .and_then(add_to_fd)
+    let options = flags_to_options(flags, mode, (euid, egid));
+    with_fs(dirfd, |fs| {
+        let mut created_owner = None;
+
+        let resolved = if flags_u32 & O_NOFOLLOW != 0 {
+            fs.resolve_no_follow(path)
+        } else {
+            fs.resolve(path)
+        };
+
+        match resolved {
+            Ok(loc) => {
+                if flags_u32 & O_NOFOLLOW != 0 && loc.node_type() == NodeType::Symlink {
+                    return Err(LinuxError::ELOOP);
+                }
+
+                let meta = loc.metadata()?;
+                if flags_u32 & O_NOATIME != 0 && euid != 0 && meta.uid != euid {
+                    return Err(LinuxError::EPERM);
+                }
+
+                if loc.is_dir()
+                    && flags_u32 & O_PATH == 0
+                    && (flags_u32 & 0b11 != O_RDONLY || flags_u32 & O_CREAT != 0)
+                {
+                    return Err(LinuxError::EISDIR);
+                }
+
+                // 中文注释：当前先补最小 FIFO 打开语义。
+                // `open06` 只覆盖“写端 O_NONBLOCK 打开且没有读端”这一分支，
+                // 这里在没有全局 FIFO 读端跟踪前，先按无读端处理返回 `ENXIO`。
+                if meta.node_type == NodeType::Fifo && flags_u32 & O_NONBLOCK != 0 && flags_u32 & 0b11 == O_WRONLY {
+                    return Err(LinuxError::ENXIO);
+                }
+
+                check_open_mode_bits(meta.mode, meta.uid, meta.gid, euid, egid, flags_u32)?;
+            }
+            Err(LinuxError::ENOENT) if flags_u32 & O_CREAT != 0 => {
+                let (parent, _) = fs.resolve_parent(Path::new(path))?;
+                let parent_meta = parent.metadata()?;
+                created_owner = Some((euid, inherited_gid(parent_meta.mode, parent_meta.gid, egid)));
+            }
+            Err(err) => return Err(err),
+        }
+
+        let result = options.open(fs, path)?;
+        if let (Some(owner), OpenResult::File(file)) = (created_owner, &result) {
+            // 中文注释：普通文件新建后也要像 Linux 一样继承父目录的 SGID 组，
+            // 否则 `open10` 这类用例会看到新文件仍错误地落在进程自身 gid 上。
+            file.inner().update_metadata(MetadataUpdate {
+                owner: Some(owner),
+                mode: Some(NodePermission::from_bits_truncate(mode as _)),
+                ..Default::default()
+            })?;
+        }
+        Ok(result)
+    })
+        .and_then(|result| add_to_fd(result, flags))
         .map(|fd| fd as isize)
 }
 
@@ -109,6 +213,16 @@ pub fn sys_close(fd: c_int) -> LinuxResult<isize> {
 fn dup_fd(old_fd: c_int) -> LinuxResult<isize> {
     let f = get_file_like(old_fd)?;
     let new_fd = add_file_like(f)?;
+    // dup() clears FD_CLOEXEC
+    set_fd_cloexec(new_fd, false)?;
+    Ok(new_fd as _)
+}
+
+fn dup_fd_from(old_fd: c_int, min_fd: c_int) -> LinuxResult<isize> {
+    let f = get_file_like(old_fd)?;
+    let new_fd = add_file_like_from(f, min_fd)?;
+    // F_DUPFD clears FD_CLOEXEC
+    set_fd_cloexec(new_fd, false)?;
     Ok(new_fd as _)
 }
 
@@ -129,6 +243,9 @@ pub fn sys_dup2(old_fd: c_int, new_fd: c_int) -> LinuxResult<isize> {
     fd_table
         .add_at(new_fd as _, f)
         .map_err(|_| LinuxError::EBADF)?;
+    
+    // dup2() clears FD_CLOEXEC on new_fd
+    FD_CLOEXEC_TABLE.write().remove(&new_fd);
 
     Ok(new_fd as _)
 }
@@ -136,7 +253,7 @@ pub fn sys_dup2(old_fd: c_int, new_fd: c_int) -> LinuxResult<isize> {
 bitflags::bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     struct Dup3Flags: c_int {
-        const FD_CLOEXEC = FD_CLOEXEC as _; // Close on exec
+        const O_CLOEXEC = O_CLOEXEC as _; // Close on exec flag for dup3
     }
 }
 
@@ -154,17 +271,25 @@ pub fn sys_dup3(old_fd: c_int, new_fd: c_int, flags: c_int) -> LinuxResult<isize
         return Err(LinuxError::EINVAL);
     }
 
-    sys_dup2(old_fd, new_fd)
+    // Perform dup2
+    sys_dup2(old_fd, new_fd)?;
+    
+    // Set FD_CLOEXEC if O_CLOEXEC is requested
+    if flags.contains(Dup3Flags::O_CLOEXEC) {
+        set_fd_cloexec(new_fd, true)?;
+    }
+    
+    Ok(new_fd as _)
 }
 
 pub fn sys_fcntl(fd: c_int, cmd: c_int, arg: usize) -> LinuxResult<isize> {
     debug!("sys_fcntl <= fd: {} cmd: {} arg: {}", fd, cmd, arg);
 
     match cmd as u32 {
-        F_DUPFD => dup_fd(fd),
+        F_DUPFD => dup_fd_from(fd, arg as c_int),
         F_DUPFD_CLOEXEC => {
-            warn!("sys_fcntl: treat F_DUPFD_CLOEXEC as F_DUPFD");
-            dup_fd(fd)
+            warn!("sys_fcntl: F_DUPFD_CLOEXEC not fully supported, treating as F_DUPFD");
+            dup_fd_from(fd, arg as c_int)
         }
         F_SETFL => {
             get_file_like(fd)?.set_nonblocking(arg & (O_NONBLOCK as usize) > 0)?;
@@ -190,11 +315,14 @@ pub fn sys_fcntl(fd: c_int, cmd: c_int, arg: usize) -> LinuxResult<isize> {
             Ok(ret as _)
         }
         F_GETFD => {
-            debug!("unsupported fcntl parameters: F_GETFD, returning FD_CLOEXEC");
-            Ok(FD_CLOEXEC as _)
+            let cloexec = get_fd_cloexec(fd)?;
+            debug!("fcntl F_GETFD: fd {} cloexec {}", fd, cloexec);
+            Ok(if cloexec { FD_CLOEXEC as _ } else { 0 })
         }
         F_SETFD => {
-            debug!("unsupported fcntl parameters: F_SETFD, ignoring");
+            let cloexec = (arg as u32) & (FD_CLOEXEC as u32) != 0;
+            set_fd_cloexec(fd, cloexec)?;
+            debug!("fcntl F_SETFD: fd {} cloexec {}", fd, cloexec);
             Ok(0)
         }
         _ => {

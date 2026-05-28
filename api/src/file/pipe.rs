@@ -106,6 +106,17 @@ impl Pipe {
     pub fn closed(&self) -> bool {
         Arc::strong_count(&self.buffer) == 1
     }
+
+    /// Write as much as possible to the pipe buffer without blocking.
+    /// Returns the number of bytes written.
+    pub fn write_available(&self, buf: &[u8]) -> usize {
+        let mut ring_buffer = self.buffer.lock();
+        let avail = ring_buffer.available_write().min(buf.len());
+        for i in 0..avail {
+            ring_buffer.write_byte(buf[i]);
+        }
+        avail
+    }
 }
 
 impl FileLike for Pipe {
@@ -173,6 +184,12 @@ impl FileLike for Pipe {
                 }
                 ring_buffer.write_byte(buf[write_size]);
                 write_size += 1;
+            }
+
+            // 中文注释：如果这轮刚好把用户缓冲区写完，即使 pipe 也刚好写满，
+            // 也应该立刻返回，不能再进入下一轮等待可写空间。
+            if write_size == total_len {
+                return Ok(write_size);
             }
         }
     }

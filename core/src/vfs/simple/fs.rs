@@ -97,7 +97,9 @@ impl<M: RawMutex + Send + Sync + 'static> SimpleFsNode<M> {
             uid: 0,
             gid: 0,
             size: 0,
-            block_size: 0,
+            // 中文注释：simple fs 也要给出非 0 的 st_blksize，
+            // 否则依赖块大小探测的用户态程序会误判文件系统能力。
+            block_size: 4096,
             blocks: 0,
             rdev: DeviceId::default(),
             atime: Duration::default(),

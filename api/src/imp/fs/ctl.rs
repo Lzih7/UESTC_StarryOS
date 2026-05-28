@@ -5,7 +5,7 @@ use core::{
     time::Duration,
 };
 
-use alloc::ffi::CString;
+use alloc::{ffi::CString, sync::Arc};
 use axerrno::{LinuxError, LinuxResult};
 use axfs_ng::FS_CONTEXT;
 use axfs_ng_vfs::{MetadataUpdate, NodePermission, NodeType, path::Path};
@@ -22,10 +22,12 @@ use starry_core::{task::current_umask, vfs::dev};
 
 use crate::{
     file::{
-        Directory, FileLike, Stdin, Stdout, cast_file_like_to_device, get_file_like, resolve_at,
-        with_fs,
+        Directory, FileLike, Stdin, Stdout, UnixSocket, cast_file_like_to_device,
+        get_file_like, resolve_at, with_fs,
     },
+    imp::fs::mount::is_mount_readonly,
     ptr::{UserConstPtr, UserPtr, nullable},
+    sys_geteuid, sys_getegid,
     time::TimeValueLike,
 };
 
@@ -125,7 +127,7 @@ pub fn sys_ioctl(fd: i32, op: usize, argp: UserPtr<c_void>) -> LinuxResult<isize
                 device.ro.store(ro != 0, Ordering::Relaxed);
             }
             BLKRAGET => {
-                *argp.cast::<u32>().get_as_mut()? = device.ra.load(Ordering::Relaxed);
+                *argp.cast::<u64>().get_as_mut()? = device.ra.load(Ordering::Relaxed) as u64;
             }
             BLKRASET => {
                 device
@@ -148,6 +150,14 @@ pub fn sys_chdir(path: UserConstPtr<c_char>) -> LinuxResult<isize> {
 
     let mut fs = FS_CONTEXT.lock();
     let entry = fs.resolve(path)?;
+
+    let metadata = entry.metadata()?;
+    check_chdir_perm(
+        metadata.node_type,
+        metadata.uid,
+        metadata.gid,
+        metadata.mode.bits(),
+    )?;
     fs.set_current_dir(entry)?;
     Ok(0)
 }
@@ -155,9 +165,44 @@ pub fn sys_chdir(path: UserConstPtr<c_char>) -> LinuxResult<isize> {
 pub fn sys_fchdir(dirfd: i32) -> LinuxResult<isize> {
     debug!("sys_fchdir <= dirfd: {}", dirfd);
 
+    let dir = Directory::from_fd(dirfd)?;
+    let stat = dir.stat()?;
+    check_chdir_perm(
+        NodeType::Directory,
+        stat.uid,
+        stat.gid,
+        stat.mode as u16,
+    )?;
+
     let entry = with_fs(dirfd, |fs| Ok(fs.current_dir().clone()))?;
     FS_CONTEXT.lock().set_current_dir(entry)?;
     Ok(0)
+}
+
+fn check_chdir_perm(node_type: NodeType, uid: u32, gid: u32, mode_bits: u16) -> LinuxResult<()> {
+    if node_type != NodeType::Directory {
+        return Err(LinuxError::ENOTDIR);
+    }
+
+    let euid = sys_geteuid()? as u32;
+    if euid == 0 {
+        return Ok(());
+    }
+
+    let egid = sys_getegid()? as u32;
+    let check_bits = if euid == uid {
+        NodePermission::OWNER_EXEC.bits()
+    } else if egid == gid {
+        NodePermission::GROUP_EXEC.bits()
+    } else {
+        NodePermission::OTHER_EXEC.bits()
+    };
+
+    // 中文注释：进入目录需要搜索权限，也就是对应身份下的执行位。
+    if (mode_bits & check_bits) == 0 {
+        return Err(LinuxError::EACCES);
+    }
+    Ok(())
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -166,13 +211,65 @@ pub fn sys_mkdir(path: UserConstPtr<c_char>, mode: u32) -> LinuxResult<isize> {
 }
 
 pub fn sys_mkdirat(dirfd: i32, path: UserConstPtr<c_char>, mode: u32) -> LinuxResult<isize> {
+    const ST_RDONLY: u32 = 1;
+
     let mode = mode & !current_umask();
 
     let path = path.get_as_str()?;
     let mode = NodePermission::from_bits(mode as u16).ok_or(LinuxError::EINVAL)?;
+    let owner = (sys_geteuid()? as u32, sys_getegid()? as u32);
 
     with_fs(dirfd, |fs| {
-        fs.create_dir(path, mode)?;
+        let (parent, name) = fs.resolve_nonexistent(Path::new(path))?;
+        let fs_stat = parent.filesystem().stat()?;
+        let device = parent.mountpoint().device();
+        if (fs_stat.mount_flags & ST_RDONLY != 0) || is_mount_readonly(device) {
+            return Err(LinuxError::EROFS);
+        }
+
+        let dir = parent.create(name, NodeType::Directory, mode)?;
+        // 中文注释：新建目录的 owner 需要记成当前进程的 euid/egid，
+        // 否则非 root 降权后创建的目录会错误地仍属 root，后续 chmod/chown 会被 EPERM 卡住。
+        dir.update_metadata(MetadataUpdate {
+            owner: Some(owner),
+            ..Default::default()
+        })?;
+        Ok(0)
+    })
+}
+
+pub fn sys_mknodat(
+    dirfd: i32,
+    path: UserConstPtr<c_char>,
+    mode: u32,
+    _dev: u32,
+) -> LinuxResult<isize> {
+    use linux_raw_sys::general::{S_IFIFO, S_IFCHR, S_IFBLK, S_IFREG, S_IFDIR};
+    
+    let path_str = path.get_as_str()?;
+    let file_type = mode & 0o170000;
+    let perm = (mode & !current_umask() & 0o7777) as u16;
+    
+    let node_type = match file_type {
+        S_IFIFO => NodeType::Fifo,
+        S_IFREG | 0 => NodeType::RegularFile,
+        S_IFCHR => NodeType::CharacterDevice,
+        S_IFBLK => NodeType::BlockDevice,
+        S_IFDIR => return Err(LinuxError::EINVAL),
+        _ => return Err(LinuxError::EINVAL),
+    };
+    
+    let permission = NodePermission::from_bits(perm).ok_or(LinuxError::EINVAL)?;
+    
+    with_fs(dirfd, |fs| {
+        // 中文注释：mknodat 需要和 openat/mkdirat 一样遵循 dirfd + 路径解析语义，
+        // 不能直接把 path 当作 current_dir 下的单层名字。
+        let (dir, name) = fs.resolve_nonexistent(Path::new(path_str))?;
+        let entry = dir.create(name, node_type, permission)?;
+        entry.update_metadata(MetadataUpdate {
+            owner: Some((sys_geteuid()? as u32, sys_getegid()? as u32)),
+            ..Default::default()
+        })?;
         Ok(0)
     })
 }
@@ -234,7 +331,23 @@ pub fn sys_getdents64(fd: i32, buf: UserPtr<u8>, len: usize) -> LinuxResult<isiz
     let mut buffer = DirBuffer::new(buf);
 
     let dir = Directory::from_fd(fd)?;
+
+    if dir.removed.load(Ordering::Acquire) {
+        return Err(LinuxError::ENOENT);
+    }
+
     let mut dir_offset = dir.offset.lock();
+
+    if *dir_offset == 0 {
+        let entry = dir.inner().entry();
+        if let Some(parent_dir) = entry.parent() {
+            let parent_node = parent_dir.as_dir().map_err(|_| LinuxError::ENOTDIR)?;
+            if parent_node.lookup(entry.name()).is_err() {
+                dir.removed.store(true, Ordering::Release);
+                return Err(LinuxError::ENOENT);
+            }
+        }
+    }
 
     let mut has_remaining = false;
 
@@ -267,12 +380,18 @@ pub fn sys_linkat(
     new_path: UserConstPtr<c_char>,
     flags: u32,
 ) -> LinuxResult<isize> {
+    const ST_RDONLY: u32 = 1;
+    
     let old_path = nullable!(old_path.get_as_str())?;
     let new_path = new_path.get_as_str()?;
     debug!(
         "sys_linkat <= old_dirfd: {}, old_path: {:?}, new_dirfd: {}, new_path: {}, flags: {}",
         old_dirfd, old_path, new_dirfd, new_path, flags
     );
+
+    if new_path.is_empty() {
+        return Err(LinuxError::ENOENT);
+    }
 
     if flags != 0 {
         warn!("Unsupported flags: {flags}");
@@ -284,7 +403,40 @@ pub fn sys_linkat(
     if old.is_dir() {
         return Err(LinuxError::EPERM);
     }
+    
     let (new_dir, new_name) = with_fs(new_dirfd, |fs| fs.resolve_nonexistent(new_path.into()))?;
+
+    if !Arc::ptr_eq(&old.mountpoint(), &new_dir.mountpoint()) {
+        return Err(LinuxError::EXDEV);
+    }
+    
+    let new_fs_stat = new_dir.filesystem().stat()?;
+    if new_fs_stat.mount_flags & ST_RDONLY != 0 {
+        return Err(LinuxError::EROFS);
+    }
+    
+    if crate::imp::fs::mount::is_mount_readonly(new_dir.mountpoint().device()) {
+        return Err(LinuxError::EROFS);
+    }
+
+    let euid = crate::sys_geteuid()? as u32;
+    let new_dir_meta = new_dir.metadata()?;
+    if euid != 0 {
+        let mode = new_dir_meta.mode;
+        let uid = new_dir_meta.uid;
+        let gid = new_dir_meta.gid;
+        let egid = crate::sys_getegid()? as u32;
+        use axfs_ng_vfs::NodePermission;
+        let write_ok = (uid == euid && mode.contains(NodePermission::OWNER_WRITE))
+            || (gid == egid && mode.contains(NodePermission::GROUP_WRITE))
+            || mode.contains(NodePermission::OTHER_WRITE);
+        let exec_ok = (uid == euid && mode.contains(NodePermission::OWNER_EXEC))
+            || (gid == egid && mode.contains(NodePermission::GROUP_EXEC))
+            || mode.contains(NodePermission::OTHER_EXEC);
+        if !write_ok || !exec_ok {
+            return Err(LinuxError::EACCES);
+        }
+    }
 
     new_dir.link(new_name, &old)?;
     Ok(0)
@@ -310,6 +462,10 @@ pub fn sys_unlinkat(dirfd: i32, path: UserConstPtr<c_char>, flags: usize) -> Lin
         dirfd, path, flags
     );
 
+    if flags == 0 && UnixSocket::unlink_path(path) {
+        return Ok(0);
+    }
+
     with_fs(dirfd, |fs| {
         if flags == AT_REMOVEDIR as _ {
             fs.remove_dir(path)?;
@@ -331,11 +487,14 @@ pub fn sys_unlink(path: UserConstPtr<c_char>) -> LinuxResult<isize> {
 
 pub fn sys_getcwd(buf: UserPtr<u8>, size: isize) -> LinuxResult<isize> {
     let size: usize = size.try_into().map_err(|_| LinuxError::EFAULT)?;
-    let buf = nullable!(buf.get_as_mut_slice(size))?;
-
-    let Some(buf) = buf else {
-        return Ok(0);
-    };
+    if size == 0 {
+        return Err(LinuxError::ERANGE);
+    }
+    if buf.is_null() {
+        return Err(LinuxError::ERANGE);
+    }
+    
+    let buf = buf.get_as_mut_slice(size)?;
 
     let cwd = FS_CONTEXT.lock().current_dir().absolute_path()?;
     debug!("sys_getcwd => cwd: {}", cwd);
@@ -345,7 +504,9 @@ pub fn sys_getcwd(buf: UserPtr<u8>, size: isize) -> LinuxResult<isize> {
 
     if cwd.len() <= buf.len() {
         buf[..cwd.len()].copy_from_slice(cwd);
-        Ok(buf.as_ptr() as _)
+        // 中文注释：`getcwd(2)` 的系统调用返回值是写入用户缓冲区的字节数，
+        // 不是用户缓冲区地址。glibc 会据此再做自己的封装转换。
+        Ok(cwd.len() as _)
     } else {
         Err(LinuxError::ERANGE)
     }
@@ -421,14 +582,78 @@ pub fn sys_fchownat(
     gid: u32,
     flags: u32,
 ) -> LinuxResult<isize> {
+    const ST_RDONLY: u32 = 1;
+    
     let path = nullable!(path.get_as_str())?;
-    resolve_at(dirfd, path, flags)?
-        .into_file()
-        .ok_or(LinuxError::EBADF)?
-        .update_metadata(MetadataUpdate {
-            owner: Some((uid, gid)),
-            ..Default::default()
-        })?;
+    let euid = sys_geteuid()? as u32;
+    let egid = sys_getegid()? as u32;
+    let no_change_uid = u32::MAX;
+    let no_change_gid = u32::MAX;
+    
+    let file = resolve_at(dirfd, path, flags)?;
+    let file_stat = file.stat()?;
+    
+    debug!("sys_fchownat <= euid={}, egid={}, uid={}, gid={}, file_uid={}, file_gid={}",
+        euid, egid, uid, gid, file_stat.uid, file_stat.gid);
+    
+    let loc = file.into_file().ok_or(LinuxError::EBADF)?;
+    
+    if uid != no_change_uid || gid != no_change_gid {
+        let fs_stat = loc.filesystem().stat()?;
+        let mount_flags = fs_stat.mount_flags;
+        let device = loc.mountpoint().device();
+        if (mount_flags & ST_RDONLY != 0) || is_mount_readonly(device) {
+            return Err(LinuxError::EROFS);
+        }
+    }
+    
+    if euid != 0 {
+        if euid != file_stat.uid {
+            return Err(LinuxError::EPERM);
+        }
+        let uid_ok = uid == no_change_uid || uid == euid;
+        let gid_ok = gid == no_change_gid || gid == egid;
+        if !uid_ok || !gid_ok {
+            return Err(LinuxError::EPERM);
+        }
+    }
+
+    // 中文注释：chown/fchown 里传入 -1 表示该字段保持不变，
+    // 不能把 0xffff_ffff 直接写进元数据。
+    let new_uid = if uid == no_change_uid {
+        file_stat.uid
+    } else {
+        uid
+    };
+    let new_gid = if gid == no_change_gid {
+        file_stat.gid
+    } else {
+        gid
+    };
+
+    let ownership_changed = new_uid != file_stat.uid || new_gid != file_stat.gid;
+    let ownership_requested = uid != no_change_uid || gid != no_change_gid;
+    let mut metadata = MetadataUpdate {
+        owner: Some((new_uid, new_gid)),
+        ..Default::default()
+    };
+
+    // 中文注释：Linux 对 chown/fchown 的清位语义看的是“本次是否显式请求
+    // 修改 uid/gid”，而不要求修改后的值真的和原值不同。
+    // 例如 root 对同一文件执行 fchown(fd, 0, 0) 时，若文件可执行且带
+    // SUID/SGID，仍然要按规则清位；fchown02 会检查这一点。
+    if ownership_requested {
+        let mut perm = NodePermission::from_bits_truncate(file_stat.mode as u16);
+        perm.remove(NodePermission::SET_UID);
+        if perm.contains(NodePermission::GROUP_EXEC) {
+            perm.remove(NodePermission::SET_GID);
+        }
+        metadata.mode = Some(perm);
+    } else if ownership_changed {
+        metadata.mode = None;
+    }
+    
+    loc.update_metadata(metadata)?;
     Ok(0)
 }
 
@@ -447,14 +672,49 @@ pub fn sys_fchmodat(
     mode: u32,
     flags: u32,
 ) -> LinuxResult<isize> {
+    const ST_RDONLY: u32 = 1;
+    use starry_core::task::StarryTaskExt;
+    
     let path = nullable!(path.get_as_str())?;
-    resolve_at(dirfd, path, flags)?
+    let perm_bits = (mode as u16) & 0o7777;
+    let file = resolve_at(dirfd, path, flags)?
         .into_file()
-        .ok_or(LinuxError::EBADF)?
-        .update_metadata(MetadataUpdate {
-            mode: Some(NodePermission::from_bits(mode as u16).ok_or(LinuxError::EINVAL)?),
-            ..Default::default()
-        })?;
+        .ok_or(LinuxError::EBADF)?;
+
+    let fs_stat = file.filesystem().stat()?;
+    let mount_flags = fs_stat.mount_flags;
+    let device = file.mountpoint().device();
+    if (mount_flags & ST_RDONLY != 0) || is_mount_readonly(device) {
+        return Err(LinuxError::EROFS);
+    }
+    
+    let metadata = file.metadata()?;
+    let curr = starry_core::task::current();
+    let proc_data = StarryTaskExt::of(&curr).process_data();
+    let euid = proc_data.euid.load(core::sync::atomic::Ordering::Relaxed);
+    let egid = proc_data.egid.load(core::sync::atomic::Ordering::Relaxed);
+    
+    if euid != 0 && euid != metadata.uid {
+        return Err(LinuxError::EPERM);
+    }
+    
+    let mut final_perm = perm_bits;
+    let gid_matched = egid == metadata.gid
+        || proc_data
+            .supplementary_gids
+            .read()
+            .iter()
+            .any(|gid| *gid == metadata.gid);
+    if euid != 0 && (perm_bits & 0o2000) != 0 && !gid_matched {
+        // 中文注释：Linux 对非特权进程只会在“文件 gid 不匹配”时清掉 SGID，
+        // 这里的“匹配”既包括 egid，也包括补充组；不能把 0o4000 误伤掉。
+        final_perm &= !0o2000;
+    }
+    
+    file.update_metadata(MetadataUpdate {
+        mode: Some(NodePermission::from_bits(final_perm).ok_or(LinuxError::EINVAL)?),
+        ..Default::default()
+    })?;
     Ok(0)
 }
 

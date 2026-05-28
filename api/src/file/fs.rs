@@ -1,5 +1,5 @@
 use alloc::sync::Arc;
-use core::{any::Any, ffi::c_int};
+use core::{any::Any, ffi::c_int, sync::atomic::AtomicBool};
 
 use axerrno::{LinuxError, LinuxResult};
 use axfs_ng::{FS_CONTEXT, FsContext};
@@ -59,14 +59,32 @@ pub fn resolve_at(dirfd: c_int, path: Option<&str>, flags: u32) -> LinuxResult<R
                 ResolveAtResult::Other(file_like)
             })
         }
-        Some(path) => with_fs(dirfd, |fs| {
-            if flags & AT_SYMLINK_NOFOLLOW != 0 {
-                fs.resolve_no_follow(path)
-            } else {
-                fs.resolve(path)
+        Some(path) => {
+            // Check for pathname too long before resolving dirfd
+            const PATH_MAX: usize = 4096;
+            if path.len() > PATH_MAX {
+                return Err(LinuxError::ENAMETOOLONG);
             }
-            .map(ResolveAtResult::File)
-        }),
+            // Absolute paths should ignore dirfd
+            if path.starts_with('/') {
+                let fs = FS_CONTEXT.lock();
+                if flags & AT_SYMLINK_NOFOLLOW != 0 {
+                    fs.resolve_no_follow(path)
+                } else {
+                    fs.resolve(path)
+                }
+                .map(ResolveAtResult::File)
+            } else {
+                with_fs(dirfd, |fs| {
+                    if flags & AT_SYMLINK_NOFOLLOW != 0 {
+                        fs.resolve_no_follow(path)
+                    } else {
+                        fs.resolve(path)
+                    }
+                    .map(ResolveAtResult::File)
+                })
+            }
+        }
     }
 }
 
@@ -94,12 +112,14 @@ pub fn metadata_to_kstat(metadata: &Metadata) -> Kstat {
 /// File wrapper for `axfs::fops::File`.
 pub struct File {
     inner: Arc<Mutex<axfs_ng::File<RawMutex>>>,
+    path_only: bool,
 }
 
 impl File {
-    pub fn new(inner: axfs_ng::File<RawMutex>) -> Self {
+    pub fn new(inner: axfs_ng::File<RawMutex>, path_only: bool) -> Self {
         Self {
             inner: Arc::new(Mutex::new(inner)),
+            path_only,
         }
     }
 
@@ -111,15 +131,27 @@ impl File {
     pub fn clone_inner(&self) -> Arc<Mutex<axfs_ng::File<RawMutex>>> {
         self.inner.clone()
     }
+
+    pub fn is_path_only(&self) -> bool {
+        self.path_only
+    }
 }
 
 impl FileLike for File {
     fn read(&self, buf: &mut [u8]) -> LinuxResult<usize> {
-        Ok(self.inner().read(buf)?)
+        let mut inner = self.inner();
+        if !inner.readable() {
+            return Err(LinuxError::EBADF);
+        }
+        Ok(inner.read(buf)?)
     }
 
     fn write(&self, buf: &[u8]) -> LinuxResult<usize> {
-        self.inner().write(buf)
+        let mut inner = self.inner();
+        if !inner.writable() {
+            return Err(LinuxError::EBADF);
+        }
+        inner.write(buf)
     }
 
     fn stat(&self) -> LinuxResult<Kstat> {
@@ -157,6 +189,7 @@ impl FileLike for File {
 pub struct Directory {
     inner: Location<RawMutex>,
     pub offset: Mutex<u64>,
+    pub removed: AtomicBool,
 }
 
 impl Directory {
@@ -164,6 +197,7 @@ impl Directory {
         Self {
             inner,
             offset: Mutex::new(0),
+            removed: AtomicBool::new(false),
         }
     }
 
