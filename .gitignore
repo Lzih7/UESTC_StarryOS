@@ -3,6 +3,9 @@
 *.elf
 *.bin
 **/target/
+# 保留 vendored crate 自带的校验文件，避免 cargo checksum 失败
+!vendor/regex/record/old-bench-log/10-last-frontier/
+!vendor/regex/record/old-bench-log/10-last-frontier/*.log
 /.axconfig.*
 *.img
 /kernel-rv
