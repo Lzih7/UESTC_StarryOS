@@ -8,6 +8,7 @@ use axfs_ng_vfs::{
     FilesystemOps, Metadata, MetadataUpdate, NodeOps, NodePermission, NodeType, Reference, StatFs,
     VfsError, VfsResult, WeakDirEntry,
 };
+use axhal::time::monotonic_time_nanos;
 use axsync::{Mutex, RawMutex};
 use slab::Slab;
 
@@ -322,6 +323,9 @@ impl Inode {
         let mut inodes = fs.inodes.lock();
         let entry = inodes.vacant_entry();
         let ino = entry.key() as u64 + 1;
+        // 中文注释：tmpfs 的 inode 号会随着文件删除被复用，这里给每个新 inode
+        // 记录独立的创建时间，供上层区分“同 inode 号但已重建”的新文件。
+        let creation_time = Duration::from_nanos(monotonic_time_nanos());
         let metadata = Metadata {
             device: 0,
             inode: ino,
@@ -336,9 +340,9 @@ impl Inode {
             block_size: 4096,
             blocks: 0,
             rdev: DeviceId::default(),
-            atime: Duration::default(),
-            mtime: Duration::default(),
-            ctime: Duration::default(),
+            atime: creation_time,
+            mtime: creation_time,
+            ctime: creation_time,
         };
         let content = match node_type {
             NodeType::Directory => NodeContent::Dir(DirContent::default()),

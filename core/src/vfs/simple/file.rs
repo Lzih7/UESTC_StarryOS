@@ -101,11 +101,13 @@ impl<M: RawMutex + Send + Sync + 'static> FileNodeOps<M> for SimpleFile<M> {
     }
 
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
-        let data = self.ops.read_all()?;
-        if offset == 0 && buf.len() >= data.len() {
+        if offset == 0 {
+            // 中文注释：`RwFile` 主要承载 `/proc` 这类伪文件，
+            // 用户态常直接从偏移 0 覆写整文件内容，不能把旧尾巴再拼回去。
             self.ops.write_all(buf)?;
             return Ok(buf.len());
         }
+        let data = self.ops.read_all()?;
         let mut data = data.to_vec();
         let end_pos = offset + buf.len() as u64;
         if end_pos > data.len() as u64 {

@@ -17,6 +17,7 @@ use starry_core::{
 
 use crate::{
     apply_wipe_on_fork_ranges,
+    clone_process_file_mappings,
     file::FD_TABLE,
     imp::ipc::inherit_proc_shm,
     ptr::UserPtr,
@@ -242,6 +243,9 @@ pub fn sys_clone(
         // 中文注释：`fork()` 后子进程会继承父进程已经 attach 的 SysV shm，
         // 因此这里要把共享内存管理器里的 attach 计数和 pid 映射一并补齐。
         inherit_proc_shm(ext.thread.process().pid(), process.pid());
+        // 中文注释：文件映射元数据不在 `AddrSpace` 本身里，`fork()` 出来的新进程
+        // 需要补一份副本，后续 `msync()/munmap()/exit()` 才知道该回写哪个文件区间。
+        clone_process_file_mappings(ext.thread.process().pid(), process.pid());
     }
     if flags.contains(CloneFlags::CHILD_CLEARTID) {
         thread_data.set_clear_child_tid(child_tid);

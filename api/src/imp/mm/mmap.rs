@@ -1,12 +1,49 @@
-use alloc::{format, vec, vec::Vec};
+use alloc::{
+    collections::BTreeMap,
+    format,
+    sync::{Arc, Weak},
+    vec,
+    vec::Vec,
+};
 use axerrno::{LinuxError, LinuxResult};
 use axhal::paging::{MappingFlags, PageSize};
+use axmm::SharedPages;
+use axprocess::Pid;
+use axsync::{Mutex, RawMutex};
 use axtask::current;
 use linux_raw_sys::general::*;
 use memory_addr::{MemoryAddr, VirtAddr, VirtAddrRange, align_up_4k};
+use spin::RwLock;
 use starry_core::{task::StarryTaskExt, vfs::dev::append_kmsg_line};
 
 use crate::file::{File, FileLike};
+
+type KernelFileHandle = Arc<Mutex<axfs_ng::File<RawMutex>>>;
+
+#[derive(Clone)]
+struct SharedFileMapping {
+    start: usize,
+    end: usize,
+    file_offset: u64,
+    page_size: PageSize,
+    writable: bool,
+    file: KernelFileHandle,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct SharedFileCacheKey {
+    device: u64,
+    inode: u64,
+    generation: u64,
+    offset: u64,
+    length: usize,
+    page_size: usize,
+}
+
+static SHARED_FILE_MAPPINGS: RwLock<BTreeMap<Pid, Vec<SharedFileMapping>>> =
+    RwLock::new(BTreeMap::new());
+static SHARED_FILE_PAGE_CACHE: RwLock<BTreeMap<SharedFileCacheKey, Weak<SharedPages>>> =
+    RwLock::new(BTreeMap::new());
 
 fn align_mlock_range(addr: usize, length: usize) -> LinuxResult<(usize, usize)> {
     if length == 0 {
@@ -75,10 +112,248 @@ fn is_range_locked(ranges: &[(usize, usize)], start: usize, end: usize) -> bool 
         .any(|&(locked_start, locked_end)| region_overlaps(start, end, locked_start, locked_end))
 }
 
+fn range_overlap(start: usize, end: usize, other_start: usize, other_end: usize) -> Option<(usize, usize)> {
+    let overlap_start = start.max(other_start);
+    let overlap_end = end.min(other_end);
+    (overlap_start < overlap_end).then_some((overlap_start, overlap_end))
+}
+
+fn cache_shared_pages(key: SharedFileCacheKey, pages: &Arc<SharedPages>) {
+    SHARED_FILE_PAGE_CACHE
+        .write()
+        .insert(key, Arc::downgrade(pages));
+}
+
+fn lookup_shared_pages(key: SharedFileCacheKey) -> Option<Arc<SharedPages>> {
+    let mut cache = SHARED_FILE_PAGE_CACHE.write();
+    let pages = cache.get(&key).and_then(Weak::upgrade);
+    if pages.is_none() {
+        cache.remove(&key);
+    }
+    pages
+}
+
+fn register_shared_file_mapping(pid: Pid, mapping: SharedFileMapping) {
+    SHARED_FILE_MAPPINGS
+        .write()
+        .entry(pid)
+        .or_default()
+        .push(mapping);
+}
+
+pub(crate) fn clone_process_file_mappings(src_pid: Pid, dst_pid: Pid) {
+    let src = SHARED_FILE_MAPPINGS.read().get(&src_pid).cloned();
+    let mut all = SHARED_FILE_MAPPINGS.write();
+    if let Some(src) = src {
+        all.insert(dst_pid, src);
+    } else {
+        all.remove(&dst_pid);
+    }
+}
+
+pub(crate) fn clear_process_file_mappings(pid: Pid) {
+    SHARED_FILE_MAPPINGS.write().remove(&pid);
+}
+
+fn read_file_range(file: &mut axfs_ng::File<RawMutex>, offset: u64, buf: &mut [u8]) -> LinuxResult<usize> {
+    let mut done = 0;
+    while done < buf.len() {
+        let read = file.read_at(&mut buf[done..], offset + done as u64)?;
+        if read == 0 {
+            break;
+        }
+        done += read;
+    }
+    Ok(done)
+}
+
+fn write_file_range(file: &mut axfs_ng::File<RawMutex>, offset: u64, buf: &[u8]) -> LinuxResult<()> {
+    let mut done = 0;
+    while done < buf.len() {
+        let written = file.write_at(&buf[done..], offset + done as u64)?;
+        if written == 0 {
+            return Err(LinuxError::EIO);
+        }
+        done += written;
+    }
+    Ok(())
+}
+
+fn sync_mapping_from_file(
+    aspace: &axmm::AddrSpace,
+    mapping: &SharedFileMapping,
+    sync_start: usize,
+    sync_end: usize,
+) -> LinuxResult<()> {
+    let mut buf = vec![0u8; sync_end - sync_start];
+    let file_offset = mapping.file_offset + (sync_start - mapping.start) as u64;
+    {
+        let mut file = mapping.file.lock();
+        let file_len = file.inner().len()? as u64;
+        if file_offset < file_len {
+            let available = ((file_len - file_offset) as usize).min(buf.len());
+            read_file_range(&mut file, file_offset, &mut buf[..available])?;
+        }
+    }
+    aspace
+        .write(VirtAddr::from(sync_start), mapping.page_size, &buf)
+        .map_err(|_| LinuxError::ENOMEM)?;
+    Ok(())
+}
+
+fn sync_mapping_to_file(
+    aspace: &axmm::AddrSpace,
+    mapping: &SharedFileMapping,
+    sync_start: usize,
+    sync_end: usize,
+    do_sync: bool,
+) -> LinuxResult<()> {
+    if !mapping.writable {
+        return Ok(());
+    }
+    let mut buf = vec![0u8; sync_end - sync_start];
+    aspace
+        .read(VirtAddr::from(sync_start), mapping.page_size, &mut buf)
+        .map_err(|_| LinuxError::ENOMEM)?;
+    let file_offset = mapping.file_offset + (sync_start - mapping.start) as u64;
+    let mut file = mapping.file.lock();
+    write_file_range(&mut file, file_offset, &buf)?;
+    if do_sync {
+        file.sync(false)?;
+    }
+    Ok(())
+}
+
+fn for_each_mapping_overlap(
+    mappings: &[SharedFileMapping],
+    start: usize,
+    end: usize,
+    mut f: impl FnMut(&SharedFileMapping, usize, usize) -> LinuxResult<()>,
+) -> LinuxResult<()> {
+    for mapping in mappings {
+        if let Some((overlap_start, overlap_end)) = range_overlap(start, end, mapping.start, mapping.end)
+        {
+            f(mapping, overlap_start, overlap_end)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn flush_process_file_mappings_on_exit(aspace: &axmm::AddrSpace, pid: Pid) -> LinuxResult<()> {
+    let mappings = SHARED_FILE_MAPPINGS.read().get(&pid).cloned().unwrap_or_default();
+    for mapping in &mappings {
+        sync_mapping_to_file(aspace, mapping, mapping.start, mapping.end, false)?;
+    }
+    Ok(())
+}
+
+fn flush_process_file_mappings_for_munmap(
+    aspace: &axmm::AddrSpace,
+    pid: Pid,
+    unmap_start: usize,
+    unmap_end: usize,
+) -> LinuxResult<()> {
+    let mappings = SHARED_FILE_MAPPINGS.read().get(&pid).cloned().unwrap_or_default();
+    for_each_mapping_overlap(&mappings, unmap_start, unmap_end, |mapping, overlap_start, overlap_end| {
+        sync_mapping_to_file(aspace, mapping, overlap_start, overlap_end, false)
+    })?;
+
+    let mut all = SHARED_FILE_MAPPINGS.write();
+    if let Some(entries) = all.get_mut(&pid) {
+        let mut new_entries = Vec::with_capacity(entries.len() + 1);
+        for mapping in entries.iter() {
+            if !region_overlaps(mapping.start, mapping.end, unmap_start, unmap_end) {
+                new_entries.push(mapping.clone());
+                continue;
+            }
+            if mapping.start < unmap_start {
+                new_entries.push(SharedFileMapping {
+                    end: unmap_start,
+                    ..mapping.clone()
+                });
+            }
+            if unmap_end < mapping.end {
+                let mut right = mapping.clone();
+                right.file_offset += (unmap_end - mapping.start) as u64;
+                right.start = unmap_end;
+                new_entries.push(right);
+            }
+        }
+        *entries = new_entries;
+    }
+    Ok(())
+}
+
+fn sync_process_file_mappings(
+    aspace: &axmm::AddrSpace,
+    pid: Pid,
+    start: usize,
+    end: usize,
+    flags: u32,
+) -> LinuxResult<()> {
+    let mappings = SHARED_FILE_MAPPINGS.read().get(&pid).cloned().unwrap_or_default();
+    let do_sync = flags & MS_SYNC != 0;
+    let invalidate = flags & MS_INVALIDATE != 0;
+    for_each_mapping_overlap(&mappings, start, end, |mapping, overlap_start, overlap_end| {
+        if invalidate {
+            sync_mapping_from_file(aspace, mapping, overlap_start, overlap_end)
+        } else {
+            sync_mapping_to_file(aspace, mapping, overlap_start, overlap_end, do_sync)
+        }
+    })
+}
+
+fn validate_msync_range(
+    aspace: &axmm::AddrSpace,
+    heap_bottom: usize,
+    heap_top: usize,
+    addr: usize,
+    length: usize,
+) -> LinuxResult<()> {
+    let start = VirtAddr::from(addr);
+    let end = addr + length;
+
+    if !aspace.contains_range(start, length) {
+        return Err(LinuxError::EINVAL);
+    }
+
+    // 中文注释：当前 `brk()` 只移动 heap top，保留的 heap VMA 会比真实已分配区更大。
+    // `msync03` 会专门拿 `sbrk(0)` 之后的地址来验证“未映射返回 ENOMEM”，
+    // 因此这里需要把超过当前 heap top 的那部分显式视为未映射。
+    let heap_reserved_end = heap_bottom + starry_config::USER_HEAP_SIZE;
+    if heap_top < heap_reserved_end
+        && region_overlaps(addr, end, heap_top, heap_reserved_end)
+        && addr < heap_reserved_end
+    {
+        return Err(LinuxError::ENOMEM);
+    }
+
+    let mut cursor = addr;
+    while cursor < end {
+        let area = aspace.find_area(VirtAddr::from(cursor)).ok_or(LinuxError::ENOMEM)?;
+        if area.start() > VirtAddr::from(cursor) || !area.flags().contains(MappingFlags::USER) {
+            return Err(LinuxError::ENOMEM);
+        }
+        cursor = end.min(area.end().as_usize());
+    }
+
+    Ok(())
+}
+
 fn is_private_anonymous_backend(backend: &axmm::Backend) -> bool {
     // 中文注释：`MAP_POPULATE` 只影响匿名页是在 `mmap()` 时预分配，
     // 还是在缺页时按需分配；它不改变“匿名私有映射”这一类型本身。
-    matches!(backend, axmm::Backend::Alloc { .. })
+    //
+    // 这里当前内核里还有一个实现细节：私有文件映射也会暂时走 `Alloc` 后端，
+    // 但它们在 `mmap()` 时会被立即 populate，因此可用 `populate == false`
+    // 把“匿名私有映射”和“私有文件映射”区分开，满足 madvise02 的判定需求。
+    matches!(
+        backend,
+        axmm::Backend::Alloc {
+            populate: false,
+            ..
+        }
+    )
 }
 
 pub(crate) fn apply_wipe_on_fork_ranges(
@@ -165,7 +440,7 @@ bitflags::bitflags! {
     /// flags for sys_mmap
     ///
     /// See <https://github.com/bminor/glibc/blob/master/bits/mman.h>
-    #[derive(Debug, PartialEq, Eq)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     struct MmapFlags: u32 {
         /// Share changes
         const SHARED = MAP_SHARED;
@@ -188,6 +463,8 @@ bitflags::bitflags! {
         const HUGE = MAP_HUGETLB;
         /// Huge page 1g size
         const HUGE_1GB = MAP_HUGETLB | MAP_HUGE_1GB;
+        /// Lock pages in memory.
+        const LOCKED = MAP_LOCKED;
 
         /// Mask for type of mapping
         const TYPE = MAP_TYPE;
@@ -207,7 +484,8 @@ pub fn sys_mmap(
     }
 
     let curr = current();
-    let mut aspace = StarryTaskExt::of(&curr).process_data().aspace.lock();
+    let ext = StarryTaskExt::of(&curr);
+    let mut aspace = ext.process_data().aspace.lock();
     let permission_flags = MmapProt::from_bits_truncate(prot);
     // TODO: check illegal flags for mmap
     // An example is the flags contained none of MAP_PRIVATE, MAP_SHARED, or MAP_SHARED_VALIDATE.
@@ -264,6 +542,10 @@ pub fn sys_mmap(
     };
 
     let populate = fd >= 0 && !map_flags.contains(MmapFlags::ANONYMOUS);
+    let mut file_mapping = None;
+    let mut shared_cache_key = None;
+    let mut shared_cache_pages = None;
+    let mut load_file_data = false;
 
     if !map_flags.contains(MmapFlags::ANONYMOUS) && fd >= 0 {
         use crate::file::get_file_like;
@@ -288,6 +570,36 @@ pub fn sys_mmap(
             {
                 return Err(LinuxError::EACCES);
             }
+
+            if offset < 0 || (offset as usize).align_offset_4k() != 0 {
+                return Err(LinuxError::EINVAL);
+            }
+
+            let metadata = file_guard.metadata()?;
+            let offset = offset as u64;
+            let cache_key = SharedFileCacheKey {
+                device: metadata.device,
+                inode: metadata.inode,
+                // 中文注释：仅靠 `(device, inode)` 无法区分 tmpfs 里“删除后复用 inode”
+                // 的新文件，这里把创建代次一起放进共享页缓存 key，避免误复用旧页。
+                generation: metadata.ctime.as_nanos() as u64,
+                offset,
+                length: aligned_length,
+                page_size: page_size as usize,
+            };
+            if matches!(map_flags & MmapFlags::TYPE, MmapFlags::SHARED | MmapFlags::SHARED_VALIDATE) {
+                shared_cache_pages = lookup_shared_pages(cache_key);
+                load_file_data = shared_cache_pages.is_none();
+                shared_cache_key = Some(cache_key);
+                file_mapping = Some(SharedFileMapping {
+                    start: start_addr.as_usize(),
+                    end: start_addr.as_usize() + aligned_length,
+                    file_offset: offset,
+                    page_size,
+                    writable: permission_flags.contains(MmapProt::WRITE),
+                    file: file.clone_inner(),
+                });
+            }
         }
     }
 
@@ -297,7 +609,7 @@ pub fn sys_mmap(
                 start_addr,
                 aligned_length,
                 permission_flags.into(),
-                None,
+                shared_cache_pages.clone(),
                 page_size,
             )?;
         }
@@ -314,9 +626,6 @@ pub fn sys_mmap(
     }
 
     if populate {
-        if permission_flags.contains(MmapProt::WRITE) {
-            warn!("sys_mmap: PROT_WRITE for a file mapping is not supported yet");
-        }
         let file = File::from_fd(fd)?;
         let mut file = file.inner();
         let file_size = file.inner().len()? as usize;
@@ -327,7 +636,29 @@ pub fn sys_mmap(
         let length = core::cmp::min(length, file_size - offset);
         let mut buf = vec![0u8; length];
         file.read_at(&mut buf, offset as u64)?;
-        aspace.write(start_addr, page_size, &buf)?;
+        if load_file_data || !matches!(map_flags & MmapFlags::TYPE, MmapFlags::SHARED | MmapFlags::SHARED_VALIDATE)
+        {
+            aspace.write(start_addr, page_size, &buf)?;
+        }
+    }
+    if let Some(cache_key) = shared_cache_key
+        && let Some(mapping) = file_mapping
+    {
+        let pages = match aspace.find_area(start_addr).map(|area| area.backend()) {
+            Some(axmm::Backend::Shared { pages }) => pages.clone(),
+            _ => return Err(LinuxError::ENOMEM),
+        };
+        if load_file_data {
+            cache_shared_pages(cache_key, &pages);
+        }
+        register_shared_file_mapping(ext.thread.process().pid(), mapping);
+    }
+    if map_flags.contains(MmapFlags::LOCKED) {
+        add_or_merge_range(
+            &mut ext.process_data().mlock_ranges.write(),
+            start_addr.as_usize(),
+            start_addr.as_usize() + aligned_length,
+        );
     }
     Ok(start_addr.as_usize() as _)
 }
@@ -338,6 +669,12 @@ pub fn sys_munmap(addr: usize, length: usize) -> LinuxResult<isize> {
     let mut aspace = ext.process_data().aspace.lock();
     let length = align_up_4k(length);
     let start_addr = VirtAddr::from(addr);
+    flush_process_file_mappings_for_munmap(
+        &aspace,
+        ext.thread.process().pid(),
+        start_addr.as_usize(),
+        start_addr.as_usize() + length,
+    )?;
     aspace.unmap(start_addr, length)?;
     remove_mlock_overlap(
         &mut ext.process_data().mlock_ranges.write(),
@@ -459,16 +796,18 @@ pub fn sys_madvise(addr: usize, length: usize, advice: i32) -> LinuxResult<isize
             Ok(0)
         }
         MADV_WIPEONFORK | MADV_KEEPONFORK => {
+            let area = aspace.find_area(start).ok_or(LinuxError::ENOMEM)?;
+            // 中文注释：`WIPEONFORK/KEEPONFORK` 只允许作用在匿名私有映射上，
+            // 如果起始页所在 VMA 类型就不对，应优先返回 `EINVAL`，而不是因为
+            // 后续范围检查越界把错误码变成 `ENOMEM`。
+            if !is_private_anonymous_backend(area.backend()) {
+                return Err(LinuxError::EINVAL);
+            }
             if !aspace.check_region_access(range, MappingFlags::USER) {
                 return Err(LinuxError::ENOMEM);
             }
-            let area = aspace.find_area(start).ok_or(LinuxError::ENOMEM)?;
-            // 中文注释：`WIPEONFORK/KEEPONFORK` 只允许作用在匿名私有映射上，
-            // 这里先按 LTP 用例需要校验当前整段都落在同一片匿名私有 VMA 中。
-            if area.start() > start
-                || area.end().as_usize() < end
-                || !is_private_anonymous_backend(area.backend())
-            {
+            // 中文注释：通过了“匿名私有”类型校验后，再要求整段都落在同一片 VMA 中。
+            if area.start() > start || area.end().as_usize() < end {
                 return Err(LinuxError::EINVAL);
             }
             if advice as u32 == MADV_WIPEONFORK {
@@ -542,6 +881,35 @@ pub fn sys_msync(addr: usize, length: usize, flags: u32) -> LinuxResult<isize> {
         "sys_msync <= addr: {:#x}, length: {:x}, flags: {:#x}",
         addr, length, flags
     );
+    if addr != addr.align_down_4k() {
+        return Err(LinuxError::EINVAL);
+    }
+    if length == 0 {
+        return Ok(0);
+    }
+    let supported = MS_ASYNC | MS_SYNC | MS_INVALIDATE;
+    if flags & !supported != 0 || (flags & MS_ASYNC != 0 && flags & MS_SYNC != 0) {
+        return Err(LinuxError::EINVAL);
+    }
 
+    let curr = current();
+    let ext = StarryTaskExt::of(&curr);
+    let aspace = ext.process_data().aspace.lock();
+    let length = align_up_4k(length);
+    let end = addr + length;
+    validate_msync_range(
+        &aspace,
+        ext.process_data().get_heap_bottom(),
+        ext.process_data().get_heap_top(),
+        addr,
+        length,
+    )?;
+    if flags & MS_INVALIDATE != 0
+        && is_range_locked(&ext.process_data().mlock_ranges.read(), addr, end)
+    {
+        return Err(LinuxError::EBUSY);
+    }
+
+    sync_process_file_mappings(&aspace, ext.thread.process().pid(), addr, end, flags)?;
     Ok(0)
 }

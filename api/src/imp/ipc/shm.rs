@@ -71,6 +71,7 @@ pub const IPC_STAT: u32 = 2;
 pub const IPC_INFO: u32 = 3;
 const IPC_CREAT_FLAG: usize = 0o1000;
 const IPC_EXCL_FLAG: usize = 0o2000;
+const SHM_HUGETLB_FLAG: usize = 0o4000;
 pub const SHM_LOCK: u32 = 11;
 pub const SHM_UNLOCK: u32 = 12;
 pub const SHM_STAT: u32 = 13;
@@ -146,14 +147,21 @@ pub struct ShmidDs {
 }
 
 impl ShmidDs {
-    pub fn new(key: i32, size: usize, mode: __kernel_mode_t, pid: __kernel_pid_t) -> Self {
+    pub fn new(
+        key: i32,
+        size: usize,
+        mode: __kernel_mode_t,
+        pid: __kernel_pid_t,
+        uid: __kernel_uid32_t,
+        gid: __kernel_gid32_t,
+    ) -> Self {
         Self {
             shm_perm: IpcPerm {
                 key,
-                uid: 0,
-                gid: 0,
-                cuid: 0,
-                cgid: 0,
+                uid,
+                gid,
+                cuid: uid,
+                cgid: gid,
                 mode,
                 seq: 0,
                 pad1: [0; 4 - core::mem::size_of::<__kernel_mode_t>()],
@@ -196,6 +204,41 @@ fn shm_mapping_flags_from_mode(mode: __kernel_mode_t) -> MappingFlags {
     mapping_flags
 }
 
+fn check_shm_access(shmid_ds: &ShmidDs, requested_mode: __kernel_mode_t) -> LinuxResult<()> {
+    if requested_mode == 0 {
+        return Ok(());
+    }
+
+    let curr = current();
+    let proc_data = StarryTaskExt::of(&curr).process_data();
+    let euid = proc_data.euid.load(core::sync::atomic::Ordering::Relaxed);
+    if euid == 0 {
+        return Ok(());
+    }
+
+    let egid = proc_data.egid.load(core::sync::atomic::Ordering::Relaxed);
+    let supplementary_gids = proc_data.supplementary_gids.read();
+    let shm_perm = shmid_ds.shm_perm;
+    let granted_bits = if euid == shm_perm.uid || euid == shm_perm.cuid {
+        (shm_perm.mode >> 6) & 0o7
+    } else if egid == shm_perm.gid
+        || egid == shm_perm.cgid
+        || supplementary_gids.contains(&shm_perm.gid)
+        || supplementary_gids.contains(&shm_perm.cgid)
+    {
+        (shm_perm.mode >> 3) & 0o7
+    } else {
+        shm_perm.mode & 0o7
+    };
+    let requested_bits = (requested_mode >> 6) & 0o7;
+
+    if requested_bits & granted_bits == requested_bits {
+        Ok(())
+    } else {
+        Err(LinuxError::EACCES)
+    }
+}
+
 /**
  * This struct is used to maintain the shmem in kernel.
  */
@@ -217,6 +260,8 @@ impl ShmInner {
         mapping_flags: MappingFlags,
         mode: __kernel_mode_t,
         pid: Pid,
+        uid: u32,
+        gid: u32,
     ) -> Self {
         ShmInner {
             shmid,
@@ -230,6 +275,8 @@ impl ShmInner {
                 size,
                 mode,
                 pid as __kernel_pid_t,
+                uid,
+                gid,
             ),
         }
     }
@@ -240,13 +287,10 @@ impl ShmInner {
         requested_mode: __kernel_mode_t,
         pid: Pid,
     ) -> LinuxResult<isize> {
-        let curr_mode = self.shmid_ds.shm_perm.mode & SHM_PERM_MASK;
         if size > self.shmid_ds.shm_segsz as usize {
             return Err(LinuxError::EINVAL);
         }
-        if requested_mode & curr_mode != requested_mode {
-            return Err(LinuxError::EINVAL);
-        }
+        check_shm_access(&self.shmid_ds, requested_mode)?;
         self.shmid_ds.shm_lpid = pid as i32;
         Ok(self.shmid as isize)
     }
@@ -561,6 +605,12 @@ pub fn inherit_proc_shm(parent_pid: Pid, child_pid: Pid) {
 }
 
 pub fn sys_shmget(key: i32, size: usize, shmflg: usize) -> LinuxResult<isize> {
+    if shmflg & SHM_HUGETLB_FLAG != 0 {
+        // 中文注释：当前内核没有 hugetlb shm 支持，直接按 Linux 的
+        // “功能不存在/不支持”语义返回 `EINVAL`，避免误创建普通段。
+        return Err(LinuxError::EINVAL);
+    }
+
     if size < SHM_CTL_SHMMIN as usize || size > proc_shmctl_shmmax() {
         return Err(LinuxError::EINVAL);
     }
@@ -573,7 +623,12 @@ pub fn sys_shmget(key: i32, size: usize, shmflg: usize) -> LinuxResult<isize> {
     let mode = shm_perm_mode_from_flags(shmflg);
     let mapping_flags = shm_mapping_flags_from_mode(mode);
 
-    let cur_pid = StarryTaskExt::of(&current()).thread.process().pid();
+    let curr = current();
+    let ext = StarryTaskExt::of(&curr);
+    let cur_pid = ext.thread.process().pid();
+    let proc_data = ext.process_data();
+    let euid = proc_data.euid.load(core::sync::atomic::Ordering::Relaxed);
+    let egid = proc_data.egid.load(core::sync::atomic::Ordering::Relaxed);
     let mut shm_manager = SHM_MANAGER.lock();
 
     if key != IPC_PRIVATE {
@@ -587,6 +642,9 @@ pub fn sys_shmget(key: i32, size: usize, shmflg: usize) -> LinuxResult<isize> {
                 .ok_or(LinuxError::EINVAL)?;
             let mut shm_inner = shm_inner.lock();
             return shm_inner.try_update(size, mode, cur_pid);
+        }
+        if shmflg & IPC_CREAT_FLAG == 0 {
+            return Err(LinuxError::ENOENT);
         }
     }
 
@@ -612,6 +670,8 @@ pub fn sys_shmget(key: i32, size: usize, shmflg: usize) -> LinuxResult<isize> {
         mapping_flags,
         mode,
         cur_pid,
+        euid,
+        egid,
     )));
     let snapshot_line = build_proc_sysvipc_shm_line(&shm_inner.lock());
     shm_manager.insert_key_shmid(key, shmid);
@@ -636,6 +696,12 @@ pub fn sys_shmat(shmid: i32, addr: usize, shmflg: u32) -> LinuxResult<isize> {
     if shm_flg.contains(ShmAtFlags::SHM_RDONLY) {
         mapping_flags.remove(MappingFlags::WRITE);
     }
+    let requested_mode = if shm_flg.contains(ShmAtFlags::SHM_RDONLY) {
+        0o400
+    } else {
+        0o600
+    };
+    check_shm_access(&shm_inner.shmid_ds, requested_mode)?;
 
     let curr = current();
     let ext = StarryTaskExt::of(&curr);

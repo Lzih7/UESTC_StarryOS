@@ -10,7 +10,9 @@ use starry_core::{
 };
 
 use crate::{
+    clear_process_file_mappings,
     clear_proc_shm, exit_robust_list,
+    flush_process_file_mappings_on_exit,
     ptr::{UserPtr, nullable},
     signal::{send_signal_process, send_signal_thread},
 };
@@ -45,6 +47,12 @@ pub fn do_exit(exit_code: i32, group_exit: bool) -> ! {
 
     let process = thread.process();
     if thread.exit(exit_code) {
+        if let Some(data) = process.data::<ProcessData>()
+            && let Err(err) =
+                flush_process_file_mappings_on_exit(&data.aspace.lock(), process.pid())
+        {
+            warn!("flush shared file mappings failed: {:?}", err);
+        }
         process.exit();
         if let Some(parent) = process.parent() {
             if let Some(signo) = process.data::<ProcessData>().and_then(|it| it.exit_signal) {
@@ -56,6 +64,7 @@ pub fn do_exit(exit_code: i32, group_exit: bool) -> ! {
         }
 
         clear_proc_shm(process.pid());
+        clear_process_file_mappings(process.pid());
     }
     if group_exit && !process.is_group_exited() {
         process.group_exit();
