@@ -87,13 +87,17 @@ impl TimeManager {
     pub fn reset(&mut self, current_timestamp: usize) {
         self.utime_ns = 0;
         self.stime_ns = 0;
-        self.user_timestamp = 0;
+        // 用户态/内核态时间戳都从当前时刻起算，避免首次切换时出现异常大 delta。
+        self.user_timestamp = current_timestamp;
         self.kernel_timestamp = current_timestamp;
     }
 
     pub fn switch_into_kernel_mode(&mut self, current_timestamp: usize, emitter: impl Fn(Signo)) {
         let now_time_ns = current_timestamp;
-        let delta = now_time_ns - self.kernel_timestamp;
+        // 从用户态陷入内核态时，应统计自上次进入用户态后的用户态运行时间。
+        // 这里如果继续减 kernel_timestamp，会把之前的内核态时间重复扣进定时器，
+        // 导致 alarm()/setitimer() 的剩余时间偏小。
+        let delta = now_time_ns - self.user_timestamp;
         self.utime_ns += delta;
         self.kernel_timestamp = now_time_ns;
         self.update_itimer(ITimerType::Real, delta, &emitter);

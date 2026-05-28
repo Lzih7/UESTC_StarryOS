@@ -23,10 +23,9 @@ pub fn do_exit(exit_code: i32, group_exit: bool) -> ! {
     info!("{:?} exit with code: {}", thread, exit_code);
 
     let clear_child_tid = UserPtr::<Pid>::from(ext.thread_data().clear_child_tid());
-    if let Ok(clear_tid) = clear_child_tid.get_as_mut() {
-        *clear_tid = 0;
-
-        let key = FutexKey::new_current(clear_tid as *const _ as usize);
+    let clear_child_tid_addr = clear_child_tid.address().as_usize();
+    if clear_child_tid_addr != 0 && clear_child_tid.write_bytes(&0i32.to_ne_bytes()).is_ok() {
+        let key = FutexKey::new_current(clear_child_tid_addr);
         let guard = ext.process_data().futex_table_for(&key).get(&key);
         if let Some(futex) = guard {
             futex.wq.notify_one(false);
@@ -63,6 +62,12 @@ pub fn do_exit(exit_code: i32, group_exit: bool) -> ! {
         let sig = SignalInfo::new(Signo::SIGKILL, SI_KERNEL as _);
         for thr in process.threads() {
             let _ = send_signal_thread(&thr, sig.clone());
+        }
+        if let Some(data) = process.data::<ProcessData>() {
+            // 中文注释：glibc 的 `pthread_cond_wait()` 最终会睡在 futex 上。
+            // `exit_group()` 只投递 `SIGKILL` 还不够，阻塞线程可能永远醒不过来，
+            // 这里补一次显式唤醒，让它们回到内核路径后尽快观察到组退出。
+            data.wake_private_futex_waiters();
         }
     }
     axtask::exit(exit_code)

@@ -1,33 +1,198 @@
 use core::ffi::c_char;
 
-use axerrno::LinuxResult;
+use axerrno::{LinuxError, LinuxResult};
 use axfs_ng::FS_CONTEXT;
+use axtask::current;
 use linux_raw_sys::{
-    general::{GRND_INSECURE, GRND_NONBLOCK, GRND_RANDOM},
+    general::{GRND_INSECURE, GRND_NONBLOCK, GRND_RANDOM, membarrier_cmd},
+    prctl::{PR_GET_DUMPABLE, PR_SET_DUMPABLE},
     system::{new_utsname, sysinfo},
 };
-use starry_core::task::processes;
+use starry_core::task::{processes, StarryTaskExt};
 
 use crate::ptr::UserPtr;
 
+const NGROUPS_MAX: usize = 65536;
+
+const SUPPORTED_MEMBARRIER_COMMANDS: u32 = membarrier_cmd::MEMBARRIER_CMD_PRIVATE_EXPEDITED as u32
+    | membarrier_cmd::MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED as u32
+    | membarrier_cmd::MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE as u32
+    | membarrier_cmd::MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE as u32
+    | membarrier_cmd::MEMBARRIER_CMD_PRIVATE_EXPEDITED_RSEQ as u32
+    | membarrier_cmd::MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_RSEQ as u32;
+
+pub fn sys_prctl(
+    option: i32,
+    arg2: usize,
+    _arg3: usize,
+    _arg4: usize,
+    _arg5: usize,
+) -> LinuxResult<isize> {
+    match option as u32 {
+        PR_GET_DUMPABLE => Ok(1),
+        PR_SET_DUMPABLE => {
+            if arg2 > 1 {
+                return Err(LinuxError::EINVAL);
+            }
+            Ok(0)
+        }
+        _ => Err(LinuxError::EINVAL),
+    }
+}
+
+pub fn sys_membarrier(cmd: i32, flags: u32, _cpu_id: i32) -> LinuxResult<isize> {
+    if flags != 0 {
+        return Err(LinuxError::EINVAL);
+    }
+
+    match cmd as u32 {
+        x if x == membarrier_cmd::MEMBARRIER_CMD_QUERY as u32 => {
+            Ok(SUPPORTED_MEMBARRIER_COMMANDS as isize)
+        }
+        x if x == membarrier_cmd::MEMBARRIER_CMD_PRIVATE_EXPEDITED as u32
+            || x == membarrier_cmd::MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED as u32
+            || x == membarrier_cmd::MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE as u32
+            || x == membarrier_cmd::MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE as u32
+            || x == membarrier_cmd::MEMBARRIER_CMD_PRIVATE_EXPEDITED_RSEQ as u32
+            || x == membarrier_cmd::MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_RSEQ as u32 =>
+        {
+            // 中文注释：当前内核没有跨 CPU 内存屏障需求，线程库这里只需要
+            // 看到 syscall 存在并返回成功即可继续运行。
+            Ok(0)
+        }
+        _ => Err(LinuxError::EINVAL),
+    }
+}
+
 pub fn sys_getuid() -> LinuxResult<isize> {
-    Ok(0)
+    let curr = current();
+    let proc_data = StarryTaskExt::of(&curr).process_data();
+    Ok(proc_data.uid.load(core::sync::atomic::Ordering::Relaxed) as isize)
 }
 
 pub fn sys_geteuid() -> LinuxResult<isize> {
-    Ok(0)
+    let curr = current();
+    let proc_data = StarryTaskExt::of(&curr).process_data();
+    Ok(proc_data.euid.load(core::sync::atomic::Ordering::Relaxed) as isize)
 }
 
 pub fn sys_getgid() -> LinuxResult<isize> {
-    Ok(0)
+    let curr = current();
+    let proc_data = StarryTaskExt::of(&curr).process_data();
+    Ok(proc_data.gid.load(core::sync::atomic::Ordering::Relaxed) as isize)
 }
 
 pub fn sys_getegid() -> LinuxResult<isize> {
+    let curr = current();
+    let proc_data = StarryTaskExt::of(&curr).process_data();
+    Ok(proc_data.egid.load(core::sync::atomic::Ordering::Relaxed) as isize)
+}
+
+pub fn sys_getgroups(size: usize, list: UserPtr<u32>) -> LinuxResult<isize> {
+    let curr = current();
+    let proc_data = StarryTaskExt::of(&curr).process_data();
+    let supplementary = proc_data.supplementary_gids.read();
+    let group_count = supplementary.len();
+
+    if size == 0 {
+        return Ok(group_count as isize);
+    }
+    if size < group_count {
+        return Err(LinuxError::EINVAL);
+    }
+
+    // 中文注释：Linux 允许先用 size=0 询问长度，再分配足够的用户缓冲区取回补充组。
+    let user_groups = list.get_as_mut_slice(group_count)?;
+    user_groups.copy_from_slice(&supplementary);
+    Ok(group_count as isize)
+}
+
+pub fn sys_setgroups(size: usize, list: UserPtr<u32>) -> LinuxResult<isize> {
+    let curr = current();
+    let proc_data = StarryTaskExt::of(&curr).process_data();
+
+    if proc_data.euid.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+        return Err(LinuxError::EPERM);
+    }
+    if size > NGROUPS_MAX {
+        return Err(LinuxError::EINVAL);
+    }
+
+    let groups = if size == 0 {
+        &[][..]
+    } else {
+        list.get_as_mut_slice(size)?
+    };
+
+    // 中文注释：这里按 Linux 语义只更新补充组列表，不改 real/effective/saved gid。
+    let mut supplementary = proc_data.supplementary_gids.write();
+    supplementary.clear();
+    supplementary.extend_from_slice(groups);
     Ok(0)
 }
 
-pub fn sys_setuid(_uid: u32) -> LinuxResult<isize> {
-    debug!("sys_setuid <= uid: {}", _uid);
+pub fn sys_setuid(uid: u32) -> LinuxResult<isize> {
+    debug!("sys_setuid <= uid: {}", uid);
+    let curr = current();
+    let proc_data = StarryTaskExt::of(&curr).process_data();
+    let euid = proc_data.euid.load(core::sync::atomic::Ordering::Relaxed);
+    
+    // Only root (euid=0) can set uid to any value
+    // Non-root users can only set uid to their current uid, euid, or suid
+    if euid == 0 {
+        proc_data.uid.store(uid, core::sync::atomic::Ordering::Relaxed);
+        proc_data.euid.store(uid, core::sync::atomic::Ordering::Relaxed);
+        proc_data.suid.store(uid, core::sync::atomic::Ordering::Relaxed);
+    } else {
+        let current_uid = proc_data.uid.load(core::sync::atomic::Ordering::Relaxed);
+        let current_suid = proc_data.suid.load(core::sync::atomic::Ordering::Relaxed);
+        if uid != euid && uid != current_uid && uid != current_suid {
+            return Err(LinuxError::EPERM);
+        }
+        proc_data.euid.store(uid, core::sync::atomic::Ordering::Relaxed);
+    }
+    Ok(0)
+}
+
+pub fn sys_seteuid(euid: u32) -> LinuxResult<isize> {
+    debug!("sys_seteuid <= euid: {}", euid);
+    let curr = current();
+    let proc_data = StarryTaskExt::of(&curr).process_data();
+    let current_euid = proc_data.euid.load(core::sync::atomic::Ordering::Relaxed);
+    let current_uid = proc_data.uid.load(core::sync::atomic::Ordering::Relaxed);
+    let current_suid = proc_data.suid.load(core::sync::atomic::Ordering::Relaxed);
+    
+    // Root can set euid to any value
+    if current_euid == 0 {
+        proc_data.euid.store(euid, core::sync::atomic::Ordering::Relaxed);
+    } else if euid == current_uid || euid == current_suid || euid == current_euid {
+        proc_data.euid.store(euid, core::sync::atomic::Ordering::Relaxed);
+    } else {
+        return Err(LinuxError::EPERM);
+    }
+    Ok(0)
+}
+
+pub fn sys_setgid(gid: u32) -> LinuxResult<isize> {
+    debug!("sys_setgid <= gid: {}", gid);
+    let curr = current();
+    let proc_data = StarryTaskExt::of(&curr).process_data();
+    let egid = proc_data.egid.load(core::sync::atomic::Ordering::Relaxed);
+    
+    // Only root (egid=0) can set gid to any value
+    // Non-root users can only set gid to their current gid, egid, or sgid
+    if egid == 0 {
+        proc_data.gid.store(gid, core::sync::atomic::Ordering::Relaxed);
+        proc_data.egid.store(gid, core::sync::atomic::Ordering::Relaxed);
+        proc_data.sgid.store(gid, core::sync::atomic::Ordering::Relaxed);
+    } else {
+        let current_gid = proc_data.gid.load(core::sync::atomic::Ordering::Relaxed);
+        let current_sgid = proc_data.sgid.load(core::sync::atomic::Ordering::Relaxed);
+        if gid != egid && gid != current_gid && gid != current_sgid {
+            return Err(LinuxError::EPERM);
+        }
+        proc_data.egid.store(gid, core::sync::atomic::Ordering::Relaxed);
+    }
     Ok(0)
 }
 

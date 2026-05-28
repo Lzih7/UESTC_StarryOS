@@ -7,10 +7,13 @@ use axprocess::{Pid, Thread};
 use axsignal::{SignalInfo, SignalSet, SignalStack, Signo};
 use axtask::current;
 use linux_raw_sys::general::{
-    MINSIGSTKSZ, SI_TKILL, SI_USER, SIG_BLOCK, SIG_SETMASK, SIG_UNBLOCK, kernel_sigaction, siginfo,
-    timespec,
+    MINSIGSTKSZ, SA_NODEFER, SA_ONSTACK, SA_RESETHAND, SA_RESTART, SA_SIGINFO, SI_TKILL, SI_USER,
+    SIG_BLOCK, SIG_SETMASK, SIG_UNBLOCK, kernel_sigaction, siginfo, timespec,
 };
-use starry_core::task::{StarryTaskExt, get_process, get_process_group, get_thread, processes};
+use starry_core::{
+    mm::access_user_memory,
+    task::{StarryTaskExt, get_process, get_process_group, get_thread, processes},
+};
 
 use crate::{
     ptr::{UserConstPtr, UserPtr, nullable},
@@ -30,6 +33,20 @@ fn check_sigset_size(size: usize) -> LinuxResult<()> {
 
 fn parse_signo(signo: u32) -> LinuxResult<Signo> {
     Signo::from_repr(signo as u8).ok_or(LinuxError::EINVAL)
+}
+
+fn sanitize_sigaction_flags(act: &mut kernel_sigaction) {
+    const SA_RESTORER_COMPAT: u64 = 0x0400_0000;
+    let allowed = SA_SIGINFO as u64
+        | SA_ONSTACK as u64
+        | SA_RESTART as u64
+        | SA_NODEFER as u64
+        | SA_RESETHAND as u64
+        | SA_RESTORER_COMPAT;
+    // 中文注释：用户态常会顺手带上一些当前内核暂未使用的附加 flag。
+    // 这里先按 Linux 的宽松行为屏蔽未知位，避免像 `madvise11` 这样
+    // 仅注册 `SIGBUS` 处理函数的场景被误判成 `EINVAL`。
+    act.sa_flags &= allowed;
 }
 
 pub fn sys_rt_sigprocmask(
@@ -85,7 +102,9 @@ pub fn sys_rt_sigaction(
         actions[signo].to_ctype(oldact);
     }
     if let Some(act) = nullable!(act.get_as_ref())? {
-        actions[signo] = (*act).try_into()?;
+        let mut act = *act;
+        sanitize_sigaction_flags(&mut act);
+        actions[signo] = act.try_into()?;
     }
     Ok(0)
 }
@@ -210,10 +229,12 @@ pub fn sys_rt_tgsigqueueinfo(
 
 pub fn sys_rt_sigreturn(tf: &mut TrapFrame) -> LinuxResult<isize> {
     BLOCK_NEXT_SIGNAL_CHECK.store(true, Ordering::SeqCst);
-    StarryTaskExt::of(&current())
-        .thread_data()
-        .signal
-        .restore(tf);
+    access_user_memory(|| {
+        StarryTaskExt::of(&current())
+            .thread_data()
+            .signal
+            .restore(tf);
+    });
     Ok(tf.retval() as isize)
 }
 

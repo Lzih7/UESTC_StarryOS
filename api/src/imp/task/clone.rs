@@ -15,7 +15,7 @@ use starry_core::{
     task::{ProcessData, StarryTaskExt, ThreadData, add_thread_to_table, new_user_task},
 };
 
-use crate::{file::FD_TABLE, ptr::UserPtr};
+use crate::{apply_wipe_on_fork_ranges, file::FD_TABLE, ptr::UserPtr};
 
 bitflags! {
     /// Options for use with [`sys_clone`].
@@ -170,6 +170,44 @@ pub fn sys_clone(
             exit_signal,
         );
         process_data.umask = AtomicU32::new(ext.process_data().umask.load(Ordering::SeqCst));
+        
+        // Inherit uid/gid from parent process
+        process_data.uid.store(ext.process_data().uid.load(Ordering::SeqCst), Ordering::SeqCst);
+        process_data.euid.store(ext.process_data().euid.load(Ordering::SeqCst), Ordering::SeqCst);
+        process_data.suid.store(ext.process_data().suid.load(Ordering::SeqCst), Ordering::SeqCst);
+        process_data.gid.store(ext.process_data().gid.load(Ordering::SeqCst), Ordering::SeqCst);
+        process_data.egid.store(ext.process_data().egid.load(Ordering::SeqCst), Ordering::SeqCst);
+        process_data.sgid.store(ext.process_data().sgid.load(Ordering::SeqCst), Ordering::SeqCst);
+        process_data
+            .supplementary_gids
+            .write()
+            .clone_from(&ext.process_data().supplementary_gids.read());
+        process_data
+            .mlock_ranges
+            .write()
+            .clone_from(&ext.process_data().mlock_ranges.read());
+        process_data.coredump_filter.store(
+            ext.process_data().coredump_filter.load(Ordering::SeqCst),
+            Ordering::SeqCst,
+        );
+        process_data
+            .madvise_dontdump_ranges
+            .write()
+            .clone_from(&ext.process_data().madvise_dontdump_ranges.read());
+        process_data
+            .madvise_dodump_ranges
+            .write()
+            .clone_from(&ext.process_data().madvise_dodump_ranges.read());
+        process_data
+            .wipe_on_fork_ranges
+            .write()
+            .clone_from(&ext.process_data().wipe_on_fork_ranges.read());
+        if !flags.contains(CloneFlags::VM) {
+            let wipe_on_fork_ranges = process_data.wipe_on_fork_ranges.read().clone();
+            // 中文注释：`MADV_WIPEONFORK` 的效果发生在 fork 出来的子进程视角，
+            // 因此这里在复制完地址空间后，立刻把子进程对应范围清零。
+            apply_wipe_on_fork_ranges(&mut process_data.aspace.lock(), &wipe_on_fork_ranges)?;
+        }
 
         {
             let mut scope = process_data.scope.write();

@@ -2,7 +2,10 @@ use axerrno::{LinuxError, LinuxResult};
 use axhal::time::{TimeValue, monotonic_time, monotonic_time_nanos, nanos_to_ticks, wall_time};
 use axtask::current;
 use linux_raw_sys::general::{
-    __kernel_clockid_t, CLOCK_MONOTONIC, CLOCK_REALTIME, itimerval, timespec, timeval,
+    __kernel_clockid_t, CLOCK_BOOTTIME, CLOCK_BOOTTIME_ALARM, CLOCK_MONOTONIC,
+    CLOCK_MONOTONIC_COARSE, CLOCK_MONOTONIC_RAW, CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME,
+    CLOCK_REALTIME_ALARM, CLOCK_REALTIME_COARSE, CLOCK_THREAD_CPUTIME_ID, itimerval, timespec,
+    timeval,
 };
 use starry_core::{ITimerType, task::StarryTaskExt};
 
@@ -15,16 +18,28 @@ pub fn sys_clock_gettime(
     clock_id: __kernel_clockid_t,
     ts: UserPtr<timespec>,
 ) -> LinuxResult<isize> {
+    // 先校验 clock_id，避免非法时钟被误当成成功。
     let now = match clock_id as u32 {
         CLOCK_REALTIME => wall_time(),
         CLOCK_MONOTONIC => monotonic_time(),
+        CLOCK_REALTIME_COARSE | CLOCK_REALTIME_ALARM => wall_time(),
+        CLOCK_MONOTONIC_COARSE | CLOCK_MONOTONIC_RAW | CLOCK_BOOTTIME | CLOCK_BOOTTIME_ALARM => {
+            monotonic_time()
+        }
+        CLOCK_PROCESS_CPUTIME_ID | CLOCK_THREAD_CPUTIME_ID => {
+            let (utime, stime) = StarryTaskExt::of(&current())
+                .thread_data()
+                .time
+                .borrow()
+                .output();
+            utime + stime
+        }
         _ => {
             warn!(
                 "Called sys_clock_gettime for unsupported clock {}",
                 clock_id
             );
-            wall_time()
-            // return Err(LinuxError::EINVAL);
+            return Err(LinuxError::EINVAL);
         }
     };
     *ts.get_as_mut()? = timespec::from_time_value(now);
@@ -40,8 +55,24 @@ pub fn sys_clock_getres(
     clock_id: __kernel_clockid_t,
     res: UserPtr<timespec>,
 ) -> LinuxResult<isize> {
-    if clock_id as u32 != CLOCK_MONOTONIC && clock_id as u32 != CLOCK_REALTIME {
-        warn!("Called sys_clock_getres for unsupported clock {}", clock_id);
+    // LTP 会用多种合法 clock_id 调用 clock_getres()，这里只需保证：
+    // 1. 合法 clock 成功返回；
+    // 2. 非法 clock 返回 EINVAL。
+    match clock_id as u32 {
+        CLOCK_REALTIME
+        | CLOCK_MONOTONIC
+        | CLOCK_PROCESS_CPUTIME_ID
+        | CLOCK_THREAD_CPUTIME_ID
+        | CLOCK_MONOTONIC_RAW
+        | CLOCK_REALTIME_COARSE
+        | CLOCK_MONOTONIC_COARSE
+        | CLOCK_BOOTTIME
+        | CLOCK_REALTIME_ALARM
+        | CLOCK_BOOTTIME_ALARM => {}
+        _ => {
+            warn!("Called sys_clock_getres for unsupported clock {}", clock_id);
+            return Err(LinuxError::EINVAL);
+        }
     }
     if let Some(res) = nullable!(res.get_as_mut())? {
         *res = timespec::from_time_value(TimeValue::from_micros(1));

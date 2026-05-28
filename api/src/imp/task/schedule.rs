@@ -2,8 +2,8 @@ use axerrno::{LinuxError, LinuxResult};
 use axhal::time::TimeValue;
 use axtask::{AxCpuMask, current};
 use linux_raw_sys::general::{
-    __kernel_clockid_t, CLOCK_MONOTONIC, CLOCK_REALTIME, PRIO_PGRP, PRIO_PROCESS, PRIO_USER,
-    TIMER_ABSTIME, timespec,
+    __kernel_clockid_t, CLOCK_MONOTONIC, CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME,
+    CLOCK_THREAD_CPUTIME_ID, PRIO_PGRP, PRIO_PROCESS, PRIO_USER, TIMER_ABSTIME, timespec,
 };
 use starry_core::task::{get_process, get_process_group};
 
@@ -61,6 +61,10 @@ pub fn sys_clock_nanosleep(
     let clock = match clock_id as u32 {
         CLOCK_REALTIME => axhal::time::wall_time,
         CLOCK_MONOTONIC => axhal::time::monotonic_time,
+        // CPU 时间时钟在当前内核里还没有完整实现，按 Linux 语义返回不支持。
+        CLOCK_PROCESS_CPUTIME_ID | CLOCK_THREAD_CPUTIME_ID => {
+            return Err(LinuxError::EOPNOTSUPP);
+        }
         _ => {
             warn!("Unsupported clock_id: {}", clock_id);
             return Err(LinuxError::EINVAL);

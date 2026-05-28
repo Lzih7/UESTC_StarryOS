@@ -1,7 +1,7 @@
 use core::{alloc::Layout, ffi::c_char, mem::transmute, ptr, slice, str};
 
 use axerrno::{LinuxError, LinuxResult};
-use axhal::paging::MappingFlags;
+use axhal::paging::{MappingFlags, PageSize};
 use axtask::current;
 use memory_addr::{MemoryAddr, PAGE_SIZE_4K, VirtAddr, VirtAddrRange};
 use starry_core::{mm::access_user_memory, task::StarryTaskExt};
@@ -139,6 +139,23 @@ impl<T> UserPtr<T> {
     {
         let len = check_null_terminated::<T>(self.address(), Self::ACCESS_FLAGS)?;
         Ok(unsafe { slice::from_raw_parts_mut(self.0, len) })
+    }
+
+    /// Write data to user space using the address space's write method.
+    /// This is necessary for architectures with separate kernel/user page tables
+    /// (e.g., aarch64, loongarch64) where kernel cannot directly access user VA.
+    pub fn write_bytes(self, data: &[u8]) -> LinuxResult<()> {
+        check_region(
+            self.address(),
+            Layout::from_size_align(data.len(), 1).unwrap(),
+            Self::ACCESS_FLAGS,
+        )?;
+        let current = current();
+        let aspace = StarryTaskExt::of(&current).process_data().aspace.lock();
+        aspace
+            .write(self.address(), PageSize::Size4K, data)
+            .map_err(|_| LinuxError::EFAULT)?;
+        Ok(())
     }
 }
 

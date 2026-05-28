@@ -13,7 +13,7 @@ use axsync::RawMutex;
 use axtask::current;
 
 use crate::{
-    task::{StarryTaskExt, TaskStat, ThreadData, get_thread, processes},
+    task::{StarryTaskExt, TaskStat, ThreadData, core_pattern, get_thread, processes, set_core_pattern},
     vfs::simple::{
         DirMaker, DirMapping, NodeOpsMux, RwFile, SimpleDir, SimpleDirOps, SimpleFile,
         SimpleFileOperation, SimpleFs,
@@ -130,7 +130,7 @@ struct ThreadDir {
 impl SimpleDirOps<RawMutex> for ThreadDir {
     fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
         Box::new(
-            ["stat", "status", "oom_score_adj", "task", "maps", "mounts"]
+            ["stat", "status", "oom_score_adj", "task", "maps", "mounts", "coredump_filter"]
                 .into_iter()
                 .map(Cow::Borrowed),
         )
@@ -199,6 +199,32 @@ impl SimpleDirOps<RawMutex> for ThreadDir {
                 Ok("proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n")
             })
             .into(),
+            "coredump_filter" => SimpleFile::new(
+                fs,
+                RwFile::new(move |req| {
+                    let Some(proc_data) = thread.process().data::<crate::task::ProcessData>() else {
+                        return Err(VfsError::EBADF);
+                    };
+                    match req {
+                        SimpleFileOperation::Read => Ok(Some(
+                            format!("{:x}\n", proc_data.coredump_filter.load(Ordering::SeqCst))
+                                .into_bytes(),
+                        )),
+                        SimpleFileOperation::Write(data) => {
+                            if !data.is_empty() {
+                                let value = str::from_utf8(data)
+                                    .ok()
+                                    .map(str::trim)
+                                    .and_then(|it| u32::from_str_radix(it, 16).ok())
+                                    .ok_or(VfsError::EINVAL)?;
+                                proc_data.coredump_filter.store(value, Ordering::SeqCst);
+                            }
+                            Ok(None)
+                        }
+                    }
+                }),
+            )
+            .into(),
             _ => return Err(VfsError::ENOENT),
         })
     }
@@ -250,6 +276,10 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
             Ok("proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n")
         }),
     );
+    root.add(
+        "modules",
+        SimpleFile::new(fs.clone(), || Ok("hwpoison_inject 0 0 - Live 0x0\n")),
+    );
     root.add("meminfo", SimpleFile::new(fs.clone(), || Ok(DUMMY_MEMINFO)));
     root.add(
         "meminfo2",
@@ -266,6 +296,23 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
             let mut kernel = DirMapping::new();
 
             kernel.add("pid_max", SimpleFile::new(fs.clone(), || Ok("32768\n")));
+            kernel.add(
+                "core_pattern",
+                SimpleFile::new(
+                    fs.clone(),
+                    RwFile::new(|req| match req {
+                        SimpleFileOperation::Read => Ok(Some(format!("{}\n", core_pattern()).into_bytes())),
+                        SimpleFileOperation::Write(data) => {
+                            let value = str::from_utf8(data)
+                                .ok()
+                                .map(str::trim_end)
+                                .ok_or(VfsError::EINVAL)?;
+                            set_core_pattern(value);
+                            Ok(None)
+                        }
+                    }),
+                ),
+            );
 
             SimpleDir::new_maker(fs.clone(), Arc::new(kernel))
         });

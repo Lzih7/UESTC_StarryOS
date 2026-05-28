@@ -5,6 +5,7 @@ use core::{ops::Deref, sync::atomic::AtomicBool};
 use alloc::{
     collections::btree_map::BTreeMap,
     sync::{Arc, Weak},
+    vec::Vec,
 };
 use axmm::{AddrSpace, Backend, SharedPages};
 use axsync::Mutex;
@@ -109,6 +110,14 @@ impl FutexTable {
             table: self,
             key,
             inner: entry.clone(),
+        }
+    }
+
+    /// Wake all waiters in this futex table.
+    pub fn notify_all(&self) {
+        let entries: Vec<_> = self.0.lock().values().cloned().collect();
+        for entry in entries {
+            entry.wq.notify_all(false);
         }
     }
 }

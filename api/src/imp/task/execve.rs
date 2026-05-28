@@ -2,14 +2,47 @@ use core::ffi::c_char;
 
 use alloc::{string::ToString, vec::Vec};
 use axerrno::{LinuxError, LinuxResult};
+use axfs_ng::FS_CONTEXT;
+use axfs_ng_vfs::NodePermission;
 use axhal::arch::TrapFrame;
 use axtask::current;
 use starry_core::{
-    mm::{load_user_app, map_trampoline},
+    mm::{copy_from_kernel, load_user_app, map_trampoline, new_user_aspace_empty},
     task::StarryTaskExt,
 };
 
-use crate::ptr::UserConstPtr;
+use crate::ptr::{UserConstPtr, nullable};
+
+fn check_exec_permission(mode: NodePermission, uid: u32, gid: u32, euid: u32, egid: u32) -> LinuxResult<()> {
+    let mode_bits = mode.bits();
+
+    // 中文注释：`execve()` 这里按 Linux 的执行权限语义做最小检查：
+    // root 也至少需要 owner/group/other 任一执行位存在。
+    if euid == 0 {
+        let any_exec = NodePermission::OWNER_EXEC.bits()
+            | NodePermission::GROUP_EXEC.bits()
+            | NodePermission::OTHER_EXEC.bits();
+        return if (mode_bits & any_exec) != 0 {
+            Ok(())
+        } else {
+            Err(LinuxError::EACCES)
+        };
+    }
+
+    let required = if euid == uid {
+        NodePermission::OWNER_EXEC.bits()
+    } else if egid == gid {
+        NodePermission::GROUP_EXEC.bits()
+    } else {
+        NodePermission::OTHER_EXEC.bits()
+    };
+
+    if (mode_bits & required) != 0 {
+        Ok(())
+    } else {
+        Err(LinuxError::EACCES)
+    }
+}
 
 pub fn sys_execve(
     tf: &mut TrapFrame,
@@ -19,13 +52,13 @@ pub fn sys_execve(
 ) -> LinuxResult<isize> {
     let path = path.get_as_str()?.to_string();
 
-    let args = argv
-        .get_as_null_terminated()?
+    let args = nullable!(argv.get_as_null_terminated())?
+        .unwrap_or(&[])
         .iter()
         .map(|arg| arg.get_as_str().map(Into::into))
         .collect::<Result<Vec<_>, _>>()?;
-    let envs = envp
-        .get_as_null_terminated()?
+    let envs = nullable!(envp.get_as_null_terminated())?
+        .unwrap_or(&[])
         .iter()
         .map(|env| env.get_as_str().map(Into::into))
         .collect::<Result<Vec<_>, _>>()?;
@@ -44,16 +77,40 @@ pub fn sys_execve(
         return Err(LinuxError::EAGAIN);
     }
 
-    let mut aspace = ext.process_data().aspace.lock();
-    aspace.unmap_user_areas()?;
-    map_trampoline(&mut aspace)?;
-    axhal::arch::flush_tlb(None);
+    let metadata = FS_CONTEXT.lock().resolve(path.as_str())?.metadata()?;
+    check_exec_permission(
+        metadata.mode,
+        metadata.uid,
+        metadata.gid,
+        ext.process_data().euid.load(core::sync::atomic::Ordering::Relaxed),
+        ext.process_data().egid.load(core::sync::atomic::Ordering::Relaxed),
+    )?;
 
-    let (entry_point, user_stack_base) = load_user_app(&mut aspace, Some(&path), &args, &envs)
-        .map_err(|err| {
+    // 中文注释：`execve()` 失败时必须保留旧地址空间，不能像成功路径那样
+    // 先拆掉当前进程镜像，否则用户态拿到错误码后已经没有原程序可返回了。
+    let mut new_aspace = new_user_aspace_empty()?;
+    copy_from_kernel(&mut new_aspace)?;
+    map_trampoline(&mut new_aspace)?;
+    let (entry_point, user_stack_base) =
+        load_user_app(&mut new_aspace, Some(&path), &args, &envs).map_err(|err| {
             error!("Failed to load app {path}: {err:?}");
-            LinuxError::ENOENT
+            err
         })?;
+
+    let new_root = new_aspace.page_table_root();
+    let mut aspace = ext.process_data().aspace.lock();
+    // 中文注释：加载全部成功后再一次性切换页表根并替换进程地址空间。
+    unsafe { curr.set_page_table_root(new_root) };
+    #[cfg(target_arch = "loongarch64")]
+    unsafe {
+        axhal::arch::write_page_table_root0(new_root);
+    }
+    #[cfg(not(target_arch = "loongarch64"))]
+    unsafe {
+        axhal::arch::write_page_table_root(new_root);
+    }
+    *aspace = new_aspace;
+    axhal::arch::flush_tlb(None);
     drop(aspace);
 
     let name = path

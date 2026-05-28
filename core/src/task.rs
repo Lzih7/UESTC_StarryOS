@@ -23,7 +23,9 @@ use axsignal::{
     api::{ProcessSignalManager, SignalActions, ThreadSignalManager},
 };
 use axsync::{Mutex, RawMutex};
-use axtask::{AxTaskRef, TaskExt, TaskInner, WaitQueue, WeakAxTaskRef, current};
+use axtask::{AxTaskRef, TaskExt, TaskInner, WaitQueue, WeakAxTaskRef};
+
+pub use axtask::current;
 use extern_trait::extern_trait;
 use linux_raw_sys::general::SI_KERNEL;
 use scope_local::{ActiveScope, Scope};
@@ -276,7 +278,34 @@ pub struct ProcessData {
 
     /// The default mask for file permissions.
     pub umask: AtomicU32,
+    
+    /// Real user ID
+    pub uid: AtomicU32,
+    /// Effective user ID
+    pub euid: AtomicU32,
+    /// Saved user ID
+    pub suid: AtomicU32,
+    /// Real group ID
+    pub gid: AtomicU32,
+    /// Effective group ID
+    pub egid: AtomicU32,
+    /// Saved group ID
+    pub sgid: AtomicU32,
+    /// 补充组列表，不包含 real/effective/saved gid
+    pub supplementary_gids: RwLock<Vec<u32>>,
+    /// 被 mlock 锁住的用户虚拟地址区间，元素为 [start, end)
+    pub mlock_ranges: RwLock<Vec<(usize, usize)>>,
+    /// `/proc/self/coredump_filter` 的最小实现，当前只需要匿名私有内存位。
+    pub coredump_filter: AtomicU32,
+    /// 被 `MADV_DONTDUMP` 标记的地址区间，元素为 [start, end)。
+    pub madvise_dontdump_ranges: RwLock<Vec<(usize, usize)>>,
+    /// 被 `MADV_DODUMP` 显式要求写入 core dump 的地址区间，元素为 [start, end)。
+    pub madvise_dodump_ranges: RwLock<Vec<(usize, usize)>>,
+    /// 被 `MADV_WIPEONFORK` 标记的地址区间，元素为 [start, end)。
+    pub wipe_on_fork_ranges: RwLock<Vec<(usize, usize)>>,
 }
+
+static CORE_PATTERN: RwLock<String> = RwLock::new(String::new());
 
 impl ProcessData {
     /// Create a new [`ProcessData`].
@@ -306,6 +335,20 @@ impl ProcessData {
             futex_table: FutexTable::new(),
 
             umask: AtomicU32::new(0o022),
+            
+            // Default to root user (uid=0, gid=0)
+            uid: AtomicU32::new(0),
+            euid: AtomicU32::new(0),
+            suid: AtomicU32::new(0),
+            gid: AtomicU32::new(0),
+            egid: AtomicU32::new(0),
+            sgid: AtomicU32::new(0),
+            supplementary_gids: RwLock::new(Vec::new()),
+            mlock_ranges: RwLock::new(Vec::new()),
+            coredump_filter: AtomicU32::new(0x1),
+            madvise_dontdump_ranges: RwLock::new(Vec::new()),
+            madvise_dodump_ranges: RwLock::new(Vec::new()),
+            wipe_on_fork_ranges: RwLock::new(Vec::new()),
         }
     }
 
@@ -342,6 +385,28 @@ impl ProcessData {
             FutexKey::Shared { .. } => &SHARED_FUTEX_TABLE,
         }
     }
+
+    /// 唤醒当前进程私有 futex 上阻塞的线程，避免 `exit_group()` 时线程永久睡眠。
+    pub fn wake_private_futex_waiters(&self) {
+        self.futex_table.notify_all();
+    }
+}
+
+/// 返回当前全局 core pattern。
+pub fn core_pattern() -> String {
+    let pattern = CORE_PATTERN.read();
+    if pattern.is_empty() {
+        String::from("core")
+    } else {
+        pattern.clone()
+    }
+}
+
+/// 更新全局 core pattern。
+pub fn set_core_pattern(pattern: &str) {
+    let mut dst = CORE_PATTERN.write();
+    dst.clear();
+    dst.push_str(pattern.trim_end_matches('\n'));
 }
 
 static SHARED_FUTEX_TABLE: FutexTable = FutexTable::new();

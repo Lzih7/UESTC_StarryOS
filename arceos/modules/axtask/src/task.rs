@@ -7,7 +7,7 @@ use core::{alloc::Layout, cell::UnsafeCell, fmt, ptr::NonNull};
 use core::sync::atomic::AtomicUsize;
 
 use kspin::SpinNoIrq;
-use memory_addr::{VirtAddr, align_up_4k};
+use memory_addr::{PhysAddr, VirtAddr, align_up_4k};
 
 use axhal::arch::TaskContext;
 #[cfg(feature = "tls")]
@@ -418,6 +418,14 @@ impl TaskInner {
     #[inline]
     pub(crate) const unsafe fn ctx_mut_ptr(&self) -> *mut TaskContext {
         self.ctx.get()
+    }
+
+    /// Update the saved page table root for this task.
+    ///
+    /// # Safety
+    /// The caller must ensure the new page table root is valid for the task.
+    pub unsafe fn set_page_table_root(&self, root: PhysAddr) {
+        unsafe { (*self.ctx.get()).set_page_table_root(root) };
     }
 
     /// Returns whether the task is running on a CPU.
