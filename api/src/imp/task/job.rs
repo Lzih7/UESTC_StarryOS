@@ -27,11 +27,14 @@ pub fn sys_setsid() -> LinuxResult<isize> {
     }
 }
 
-pub fn sys_getpgid(pid: Pid) -> LinuxResult<isize> {
+pub fn sys_getpgid(pid: i32) -> LinuxResult<isize> {
     Ok(if pid == 0 {
         StarryTaskExt::of(&current()).thread.process().group()
     } else {
-        get_process(pid)?.group()
+        if pid < 0 {
+            return Err(LinuxError::EINVAL);
+        }
+        get_process(pid as Pid)?.group()
     }
     .pgid() as _)
 }

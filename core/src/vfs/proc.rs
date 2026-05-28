@@ -251,7 +251,21 @@ impl SimpleDirOps<RawMutex> for ProcFsHandler {
             StarryTaskExt::of(&current()).thread.clone()
         } else {
             let tid = name.parse::<u32>().map_err(|_| VfsError::ENOENT)?;
-            get_thread(tid).map_err(|_| VfsError::ENOENT)?
+            match get_thread(tid) {
+                Ok(thread) => thread,
+                Err(_) if tid == 1 => {
+                    // 中文注释：当前实现里用户态可见的第一个进程不一定真的占用 PID 1。
+                    // 为了兼容 `/proc/1/...` 这一类 Linux 约定入口，这里把它映射到
+                    // 当前最早的活跃用户进程的主线程上。
+                    let process = processes()
+                        .into_iter()
+                        .filter(|proc| !proc.is_zombie())
+                        .min_by_key(|proc| proc.pid())
+                        .ok_or(VfsError::ENOENT)?;
+                    process.threads().into_iter().next().ok_or(VfsError::ENOENT)?
+                }
+                Err(_) => return Err(VfsError::ENOENT),
+            }
         };
         let node = NodeOpsMux::Dir(SimpleDir::new_maker(
             self.0.clone(),

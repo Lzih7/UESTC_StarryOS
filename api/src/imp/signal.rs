@@ -24,6 +24,15 @@ use crate::{
     time::TimeValueLike,
 };
 
+fn validate_positive_pid(pid: i32) -> LinuxResult<Pid> {
+    if pid <= 0 {
+        // 中文注释：`tkill()`/`tgkill()` 的 tid/tgid 参数必须是正数。
+        // 用户传入 `-1` 时，不能先转成 `u32` 再去查表，否则会把 `EINVAL` 误报成 `ESRCH`。
+        return Err(LinuxError::EINVAL);
+    }
+    Ok(pid as Pid)
+}
+
 fn check_sigset_size(size: usize) -> LinuxResult<()> {
     if size != size_of::<SignalSet>() {
         return Err(LinuxError::EINVAL);
@@ -155,23 +164,26 @@ pub fn sys_kill(pid: i32, signo: u32) -> LinuxResult<isize> {
     Ok(0)
 }
 
-pub fn sys_tkill(tid: Pid, signo: u32) -> LinuxResult<isize> {
+pub fn sys_tkill(tid: i32, signo: u32) -> LinuxResult<isize> {
     let Some(sig) = make_siginfo(signo, SI_TKILL)? else {
         // TODO: should also check permissions
         return Ok(0);
     };
 
+    let tid = validate_positive_pid(tid)?;
     let thr = get_thread(tid)?;
     send_signal_thread(&thr, sig)?;
     Ok(0)
 }
 
-pub fn sys_tgkill(tgid: Pid, tid: Pid, signo: u32) -> LinuxResult<isize> {
+pub fn sys_tgkill(tgid: i32, tid: i32, signo: u32) -> LinuxResult<isize> {
     let Some(sig) = make_siginfo(signo, SI_TKILL)? else {
         // TODO: should also check permissions
         return Ok(0);
     };
 
+    let tgid = validate_positive_pid(tgid)?;
+    let tid = validate_positive_pid(tid)?;
     send_signal_thread(find_thread_in_group(tgid, tid)?.as_ref(), sig)?;
     Ok(0)
 }
