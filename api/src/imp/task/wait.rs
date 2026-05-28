@@ -2,6 +2,7 @@ use alloc::vec::Vec;
 use axerrno::{LinuxError, LinuxResult};
 use axprocess::{Pid, Process};
 use axtask::current;
+use axsignal::Signo;
 use bitflags::bitflags;
 use linux_raw_sys::general::{
     __WALL, __WCLONE, __WNOTHREAD, WCONTINUED, WEXITED, WNOHANG, WNOWAIT, WUNTRACED,
@@ -55,14 +56,35 @@ impl WaitPid {
     }
 }
 
+fn encode_stopped_status(signo: Signo) -> i32 {
+    0x7f | ((signo as i32) << 8)
+}
+
+fn take_waitable_stopped_child<'a>(
+    children: &'a [alloc::sync::Arc<Process>],
+    consume: bool,
+) -> Option<(&'a alloc::sync::Arc<Process>, Signo)> {
+    children.iter().find_map(|child| {
+        child.data::<ProcessData>().and_then(|data| {
+            data.waitable_stop_signal(consume)
+                .map(|signo| (child, signo))
+        })
+    })
+}
+
 pub fn sys_waitpid(pid: i32, exit_code_ptr: UserPtr<i32>, options: u32) -> LinuxResult<isize> {
-    let options = WaitOptions::from_bits_truncate(options);
+    let options = WaitOptions::from_bits(options).ok_or(LinuxError::EINVAL)?;
     info!("sys_waitpid <= pid: {:?}, options: {:?}", pid, options);
 
     let curr = current();
     let ext = StarryTaskExt::of(&curr);
     let process = ext.thread.process();
     let process_data = ext.process_data();
+
+    if pid == i32::MIN {
+        // 中文注释：`waitpid(INT_MIN, ...)` 在 Linux 上会因为无法取相反数而返回 `ESRCH`。
+        return Err(LinuxError::ESRCH);
+    }
 
     let pid = if pid == -1 {
         WaitPid::Any
@@ -90,6 +112,15 @@ pub fn sys_waitpid(pid: i32, exit_code_ptr: UserPtr<i32>, options: u32) -> Linux
 
     let exit_code = nullable!(exit_code_ptr.get_as_mut())?;
     loop {
+        if options.contains(WaitOptions::WUNTRACED)
+            && let Some((child, signo)) =
+                take_waitable_stopped_child(&children, !options.contains(WaitOptions::WNOWAIT))
+        {
+            if let Some(exit_code) = exit_code {
+                *exit_code = encode_stopped_status(signo);
+            }
+            return Ok(child.pid() as _);
+        }
         if let Some(child) = children.iter().find(|child| child.is_zombie()) {
             if !options.contains(WaitOptions::WNOWAIT) {
                 child.free();

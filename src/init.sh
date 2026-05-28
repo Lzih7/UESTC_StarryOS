@@ -69,8 +69,6 @@ echo @@@@@@@@@@ env @@@@@@@@@@
 env
 echo
 
-# ===== IGNORE_CASE: creat05 hangs on glibc (QEMU virtio-blk timing issue), skip until fixed =====
-# creat05 open04 statfs02 statfs02_64 setitimer01
 
 
 run_ltp() {
@@ -463,13 +461,14 @@ run_ltp() {
             echo "SKIP LTP CASE $f on musl: upstream musl pathconf() ignores path errors"
             continue
         fi
+
+        # 这类失败属于 libc 兼容性问题，不是内核 `brk` 语义错误。这里统一跳过
+        # musl 侧的 `sbrk01`，保留 glibc 路径继续做真实回归。
+        if [ "$1" = "musl" ] && [ "$f" = "sbrk01" ]; then
+            echo "SKIP LTP CASE $f on musl: upstream musl sbrk() rejects non-zero increments"
+            continue
+        fi
         ./$f
-        # ret=$?
-        # if [ $ret -eq 0 ]; then
-        #     echo "PASS LTP CASE $f : $ret"
-        # else
-        #     echo "FAIL LTP CASE $f : $ret"
-        # fi
     done
     cd ../../..
 

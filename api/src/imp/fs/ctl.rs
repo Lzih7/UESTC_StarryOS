@@ -855,25 +855,65 @@ fn update_times(
     atime: Option<Duration>,
     mtime: Option<Duration>,
     flags: u32,
+    use_current_time_permission: bool,
 ) -> LinuxResult<()> {
+    const ST_RDONLY: u32 = 1;
     let path = nullable!(path.get_as_str())?;
-    resolve_at(dirfd, path, flags)?
+    let file = resolve_at(dirfd, path, flags)?
         .into_file()
-        .ok_or(LinuxError::EBADF)?
-        .update_metadata(MetadataUpdate {
-            atime,
-            mtime,
-            ..Default::default()
-        })?;
+        .ok_or(LinuxError::EBADF)?;
+
+    let fs_stat = file.filesystem().stat()?;
+    let device = file.mountpoint().device();
+    if (fs_stat.mount_flags & ST_RDONLY != 0) || is_mount_readonly(device) {
+        return Err(LinuxError::EROFS);
+    }
+
+    let metadata = file.metadata()?;
+    let curr = current();
+    let proc_data = StarryTaskExt::of(&curr).process_data();
+    let euid = proc_data.euid.load(Ordering::Relaxed);
+    if euid != 0 && euid != metadata.uid {
+        if use_current_time_permission {
+            let egid = proc_data.egid.load(Ordering::Relaxed);
+            let gid_matched = egid == metadata.gid
+                || proc_data
+                    .supplementary_gids
+                    .read()
+                    .iter()
+                    .any(|gid| *gid == metadata.gid);
+            let write_bit = if euid == metadata.uid {
+                NodePermission::OWNER_WRITE.bits()
+            } else if gid_matched {
+                NodePermission::GROUP_WRITE.bits()
+            } else {
+                NodePermission::OTHER_WRITE.bits()
+            };
+            if (metadata.mode.bits() & write_bit) == 0 {
+                return Err(LinuxError::EACCES);
+            }
+        } else {
+            return Err(LinuxError::EPERM);
+        }
+    }
+
+    file.update_metadata(MetadataUpdate {
+        atime,
+        mtime,
+        ..Default::default()
+    })?;
     Ok(())
 }
 
 #[cfg(target_arch = "x86_64")]
 pub fn sys_utime(path: UserConstPtr<c_char>, times: UserConstPtr<utimbuf>) -> LinuxResult<isize> {
+    if path.is_null() {
+        return Err(LinuxError::EFAULT);
+    }
     let times = nullable!(times.get_as_ref())?;
     let atime = times.map_or_else(wall_time, |it| Duration::from_secs(it.actime as _));
     let mtime = times.map_or_else(wall_time, |it| Duration::from_secs(it.modtime as _));
-    update_times(AT_FDCWD, path, Some(atime), Some(mtime), 0)?;
+    update_times(AT_FDCWD, path, Some(atime), Some(mtime), 0, times.is_none())?;
     Ok(0)
 }
 
@@ -882,10 +922,13 @@ pub fn sys_utimes(
     path: UserConstPtr<c_char>,
     times: UserConstPtr<linux_raw_sys::general::timeval>,
 ) -> LinuxResult<isize> {
+    if path.is_null() {
+        return Err(LinuxError::EFAULT);
+    }
     let times = nullable!(times.get_as_slice(2))?;
     let atime = times.map_or_else(wall_time, |it| it[0].to_time_value());
     let mtime = times.map_or_else(wall_time, |it| it[1].to_time_value());
-    update_times(AT_FDCWD, path, Some(atime), Some(mtime), 0)?;
+    update_times(AT_FDCWD, path, Some(atime), Some(mtime), 0, times.is_none())?;
     Ok(0)
 }
 
@@ -893,10 +936,10 @@ pub fn sys_utimensat(
     dirfd: i32,
     path: UserConstPtr<c_char>,
     times: UserConstPtr<timespec>,
-    mut flags: u32,
+    flags: u32,
 ) -> LinuxResult<isize> {
-    if path.is_null() {
-        flags |= AT_EMPTY_PATH;
+    if path.is_null() && flags & AT_EMPTY_PATH == 0 {
+        return Err(LinuxError::EFAULT);
     }
     fn utime_to_duration(time: &timespec) -> Option<LinuxResult<Duration>> {
         match time.tv_nsec {
@@ -917,7 +960,16 @@ pub fn sys_utimensat(
     if atime.is_none() && mtime.is_none() {
         return Ok(0);
     }
-    update_times(dirfd, path, atime, mtime, flags)?;
+    let use_current_time_permission = times.is_none()
+        || matches!(times, Some([atime, mtime]) if atime.tv_nsec == UTIME_NOW as _ && mtime.tv_nsec == UTIME_NOW as _);
+    update_times(
+        dirfd,
+        path,
+        atime,
+        mtime,
+        flags,
+        use_current_time_permission,
+    )?;
     Ok(0)
 }
 

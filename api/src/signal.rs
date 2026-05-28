@@ -78,11 +78,30 @@ pub fn check_signals(tf: &mut TrapFrame, restore_blocked: Option<SignalSet>) -> 
             do_exit(128 + signo as i32, true);
         }
         SignalOSAction::Stop => {
-            // TODO: implement stop
-            do_exit(1, true);
+            let curr = current();
+            let process = StarryTaskExt::of(&curr).thread.process();
+            let Some(proc_data) = process.data::<ProcessData>() else {
+                do_exit(1, true);
+            };
+
+            // 中文注释：先把 stop 事件记到进程上，再唤醒父进程里的 waitpid。
+            proc_data.mark_stopped(signo);
+            if let Some(parent) = process.parent()
+                && let Some(parent_data) = parent.data::<ProcessData>()
+            {
+                parent_data.child_exit_wq.notify_all(false);
+            }
+
+            // 中文注释：这里做一个最小 stop/continue 语义，当前线程会一直睡到
+            // `SIGCONT` 把 stopped 状态清掉为止，满足 waitpid08/13 的需求。
+            proc_data.stop_wq.wait_until(|| !proc_data.is_stopped());
         }
         SignalOSAction::Continue => {
-            // TODO: implement continue
+            let curr = current();
+            let process = StarryTaskExt::of(&curr).thread.process();
+            if let Some(proc_data) = process.data::<ProcessData>() {
+                proc_data.resume_stopped();
+            }
         }
         SignalOSAction::Handler => {
             // do nothing
@@ -127,6 +146,9 @@ pub fn send_signal_process(proc: &Process, sig: SignalInfo) -> LinuxResult<()> {
     let Some(proc) = proc.data::<ProcessData>() else {
         return Err(LinuxError::EPERM);
     };
+    if sig.signo() == axsignal::Signo::SIGCONT {
+        proc.resume_stopped();
+    }
     proc.signal.send_signal(sig);
     Ok(())
 }

@@ -5,7 +5,7 @@ mod stat;
 use core::{
     cell::RefCell,
     ops::Deref,
-    sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering},
     time::Duration,
 };
 
@@ -267,11 +267,18 @@ pub struct ProcessData {
 
     /// The child exit wait queue
     pub child_exit_wq: WaitQueue,
+    /// 进程因默认 stop 信号进入停止态时，用这个等待队列挂起/恢复执行。
+    pub stop_wq: WaitQueue,
     /// The exit signal of the thread
     pub exit_signal: Option<Signo>,
 
     /// The process signal manager
     pub signal: Arc<ProcessSignalManager<RawMutex, WaitQueueWrapper>>,
+
+    /// 最近一次可向父进程汇报的 stop 信号；0 表示当前未停止。
+    stopped_signal: AtomicU32,
+    /// `waitpid(WUNTRACED)` 只应消费一次 stop 事件，这里记录该事件是否待汇报。
+    stop_report_pending: AtomicBool,
 
     /// The futex table.
     futex_table: FutexTable,
@@ -325,12 +332,16 @@ impl ProcessData {
             rlim: RwLock::default(),
 
             child_exit_wq: WaitQueue::new(),
+            stop_wq: WaitQueue::new(),
             exit_signal,
 
             signal: Arc::new(ProcessSignalManager::new(
                 signal_actions,
                 starry_config::SIGNAL_TRAMPOLINE,
             )),
+
+            stopped_signal: AtomicU32::new(0),
+            stop_report_pending: AtomicBool::new(false),
 
             futex_table: FutexTable::new(),
 
@@ -376,6 +387,37 @@ impl ProcessData {
     /// signal other than SIGCHLD to its parent upon termination.
     pub fn is_clone_child(&self) -> bool {
         self.exit_signal != Some(Signo::SIGCHLD)
+    }
+
+    /// 记录一个默认 stop 信号，让父进程后续可通过 `waitpid(WUNTRACED)` 观察到。
+    pub fn mark_stopped(&self, signo: Signo) {
+        self.stopped_signal.store(signo as u32, Ordering::SeqCst);
+        self.stop_report_pending.store(true, Ordering::SeqCst);
+    }
+
+    /// 清除停止态，并唤醒在 stop 状态上等待继续执行的线程。
+    pub fn resume_stopped(&self) {
+        if self.stopped_signal.swap(0, Ordering::SeqCst) != 0 {
+            self.stop_wq.notify_all(false);
+        }
+    }
+
+    /// 当前进程是否还处于 stop 状态。
+    pub fn is_stopped(&self) -> bool {
+        self.stopped_signal.load(Ordering::SeqCst) != 0
+    }
+
+    /// 读取一次待汇报的 stop 信号；`consume=true` 时会把这次 stop 事件消费掉。
+    pub fn waitable_stop_signal(&self, consume: bool) -> Option<Signo> {
+        let pending = if consume {
+            self.stop_report_pending.swap(false, Ordering::SeqCst)
+        } else {
+            self.stop_report_pending.load(Ordering::SeqCst)
+        };
+        if !pending {
+            return None;
+        }
+        Signo::from_repr(self.stopped_signal.load(Ordering::SeqCst) as u8)
     }
 
     /// Returns the futex table for the given key.
