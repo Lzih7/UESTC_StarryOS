@@ -110,6 +110,8 @@ lwext4_rust = { path = "vendor/lwext4_rust" }
 sbi-spec = { path = "vendor/sbi-spec" }
 clang-sys = { path = "vendor/clang-sys" }
 loongArch64 = { path = "vendor/loongArch64" }
+page_table_entry = { path = "vendor/page_table_entry" }
+page_table_multiarch = { path = "vendor/page_table_multiarch" }
 proc-macro-error2 = { path = "vendor/proc-macro-error2" }
 zerocopy = { path = "vendor/zerocopy" }
 

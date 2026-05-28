@@ -79,6 +79,10 @@ DirectMap2M:    31492096 kB
 DirectMap1G:     1048576 kB
 ";
 
+const SHM_SYSCTL_SHMMAX: &str = "1073741824\n";
+const SHM_SYSCTL_SHMMNI: &str = "4096\n";
+const SHM_SYSCTL_SHMALL: &str = "1048576\n";
+
 pub fn new_procfs() -> Filesystem<RawMutex> {
     SimpleFs::new_with("proc".into(), 0x9fa0, builder)
 }
@@ -310,6 +314,11 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
             let mut kernel = DirMapping::new();
 
             kernel.add("pid_max", SimpleFile::new(fs.clone(), || Ok("32768\n")));
+            // 中文注释：`shmctl(IPC_INFO)` 相关用例会把返回结果和 `/proc/sys/kernel/shm*`
+            // 对齐校验，这里提供与 SysV shm 实现一致的最小 sysctl 视图。
+            kernel.add("shmmax", SimpleFile::new(fs.clone(), || Ok(SHM_SYSCTL_SHMMAX)));
+            kernel.add("shmmni", SimpleFile::new(fs.clone(), || Ok(SHM_SYSCTL_SHMMNI)));
+            kernel.add("shmall", SimpleFile::new(fs.clone(), || Ok(SHM_SYSCTL_SHMALL)));
             kernel.add(
                 "core_pattern",
                 SimpleFile::new(

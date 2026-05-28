@@ -3,14 +3,14 @@ use alloc::vec::Vec;
 
 use alloc::sync::Arc;
 use axerrno::{LinuxError, LinuxResult};
-use axhal::time::monotonic_time_nanos;
+use axhal::time::wall_time;
 use axmm::SharedPages;
 use axprocess::Pid;
 use axsync::Mutex;
 use axtask::current;
 
 use lazy_static::lazy_static;
-use linux_raw_sys::ctypes::{c_long, c_ushort};
+use linux_raw_sys::ctypes::c_ushort;
 use linux_raw_sys::general::*;
 use memory_addr::{PAGE_SIZE_4K, VirtAddr, VirtAddrRange};
 use page_table_entry::MappingFlags;
@@ -33,26 +33,78 @@ bitflags::bitflags! {
     }
 }
 
+#[cfg(target_arch = "loongarch64")]
+const SHM_ATTACH_ALIGN: usize = 0x1_0000;
+#[cfg(not(target_arch = "loongarch64"))]
+const SHM_ATTACH_ALIGN: usize = PAGE_SIZE_4K;
+
+fn shmat_round_align(addr: usize) -> usize {
+    #[cfg(target_arch = "loongarch64")]
+    {
+        // 中文注释：当前 loongarch64 用户态里 glibc 与 musl 对 `SHMLBA`
+        // 的取值并不一致：glibc 走 64K，musl 走 4K。
+        // 这里按传入地址的低位形态做最小兼容判断，避免把两边都绑死到同一个粒度。
+        if addr & (SHM_ATTACH_ALIGN - 1) == SHM_ATTACH_ALIGN - 1 {
+            SHM_ATTACH_ALIGN
+        } else {
+            PAGE_SIZE_4K
+        }
+    }
+    #[cfg(not(target_arch = "loongarch64"))]
+    {
+        let _ = addr;
+        SHM_ATTACH_ALIGN
+    }
+}
+
 /// flags for sys_shmget, sys_msgget, sys_semget
 pub const IPC_PRIVATE: i32 = 0;
 pub const IPC_RMID: u32 = 0;
 pub const IPC_SET: u32 = 1;
 pub const IPC_STAT: u32 = 2;
+pub const IPC_INFO: u32 = 3;
+pub const SHM_LOCK: u32 = 11;
+pub const SHM_UNLOCK: u32 = 12;
+
+const SHM_PERM_MASK: __kernel_mode_t = 0o777;
+const SHM_LOCKED: __kernel_mode_t = 0o2000;
+const SHM_CTL_SHMMIN: __kernel_ulong_t = 1;
+const SHM_CTL_SHMMNI: __kernel_ulong_t = 4096;
+const SHM_CTL_SHMSEG: __kernel_ulong_t = SHM_CTL_SHMMNI;
+const SHM_CTL_SHMMAX: __kernel_ulong_t = 1 << 30;
+const SHM_CTL_SHMALL: __kernel_ulong_t = 1 << 20;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ShmInfo {
+    shmmax: __kernel_ulong_t,
+    shmmin: __kernel_ulong_t,
+    shmmni: __kernel_ulong_t,
+    shmseg: __kernel_ulong_t,
+    shmall: __kernel_ulong_t,
+    unused1: __kernel_ulong_t,
+    unused2: __kernel_ulong_t,
+    unused3: __kernel_ulong_t,
+    unused4: __kernel_ulong_t,
+}
 
 /// Data structure used to pass permission information to IPC operations.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct IpcPerm {
     pub key: __kernel_key_t,
-    pub uid: __kernel_uid_t,
-    pub gid: __kernel_gid_t,
-    pub cuid: __kernel_uid_t,
-    pub cgid: __kernel_gid_t,
+    pub uid: __kernel_uid32_t,
+    pub gid: __kernel_gid32_t,
+    pub cuid: __kernel_uid32_t,
+    pub cgid: __kernel_gid32_t,
     pub mode: __kernel_mode_t,
+    // 中文注释：Linux 通用 `ipc64_perm` 在 `mode` 后还保留了补齐字段，
+    // `IPC_STAT` 必须按这个布局回填，否则用户态读取 `shm_nattch` 等成员时偏移会错。
+    pad1: [u8; 4 - core::mem::size_of::<__kernel_mode_t>()],
     pub seq: c_ushort,
-    pad: c_ushort,   // for memory align
-    unused0: c_long, // for memory align
-    unused1: c_long, // for memory align
+    pad2: c_ushort,
+    unused0: __kernel_ulong_t,
+    unused1: __kernel_ulong_t,
 }
 
 /// Data structure describing a shared memory segment.
@@ -66,7 +118,9 @@ pub struct ShmidDs {
     pub shm_ctime: __kernel_time_t, /* time of last change by shmctl() */
     pub shm_cpid: __kernel_pid_t,   /* pid of creator */
     pub shm_lpid: __kernel_pid_t,   /* pid of last shmop */
-    pub shm_nattch: c_ushort,       /* number of current attaches */
+    pub shm_nattch: __kernel_ulong_t, /* number of current attaches */
+    unused4: __kernel_ulong_t,
+    unused5: __kernel_ulong_t,
 }
 
 impl ShmidDs {
@@ -80,19 +134,44 @@ impl ShmidDs {
                 cgid: 0,
                 mode,
                 seq: 0,
-                pad: 0,
+                pad1: [0; 4 - core::mem::size_of::<__kernel_mode_t>()],
+                pad2: 0,
                 unused0: 0,
                 unused1: 0,
             },
             shm_segsz: size as __kernel_size_t,
             shm_atime: 0,
             shm_dtime: 0,
-            shm_ctime: 0,
+            shm_ctime: current_time_seconds(),
             shm_cpid: pid,
-            shm_lpid: pid,
+            shm_lpid: 0,
             shm_nattch: 0,
+            unused4: 0,
+            unused5: 0,
         }
     }
+}
+
+fn current_time_seconds() -> __kernel_time_t {
+    wall_time().as_secs() as __kernel_time_t
+}
+
+fn shm_perm_mode_from_flags(shmflg: usize) -> __kernel_mode_t {
+    (shmflg as __kernel_mode_t) & SHM_PERM_MASK
+}
+
+fn shm_mapping_flags_from_mode(mode: __kernel_mode_t) -> MappingFlags {
+    let mut mapping_flags = MappingFlags::from_name("USER").unwrap();
+    if mode & 0o400 != 0 {
+        mapping_flags.insert(MappingFlags::READ);
+    }
+    if mode & 0o200 != 0 {
+        mapping_flags.insert(MappingFlags::WRITE);
+    }
+    if mode & 0o100 != 0 {
+        mapping_flags.insert(MappingFlags::EXECUTE);
+    }
+    mapping_flags
 }
 
 /**
@@ -109,7 +188,14 @@ struct ShmInner {
 }
 
 impl ShmInner {
-    fn new(key: i32, shmid: i32, size: usize, mapping_flags: MappingFlags, pid: Pid) -> Self {
+    fn new(
+        key: i32,
+        shmid: i32,
+        size: usize,
+        mapping_flags: MappingFlags,
+        mode: __kernel_mode_t,
+        pid: Pid,
+    ) -> Self {
         ShmInner {
             shmid,
             page_num: memory_addr::align_up_4k(size) / PAGE_SIZE_4K,
@@ -120,7 +206,7 @@ impl ShmInner {
             shmid_ds: ShmidDs::new(
                 key,
                 size,
-                mapping_flags.bits() as __kernel_mode_t,
+                mode,
                 pid as __kernel_pid_t,
             ),
         }
@@ -129,12 +215,11 @@ impl ShmInner {
     pub fn try_update(
         &mut self,
         size: usize,
-        mapping_flags: MappingFlags,
+        requested_mode: __kernel_mode_t,
         pid: Pid,
     ) -> LinuxResult<isize> {
-        if size as __kernel_size_t != self.shmid_ds.shm_segsz
-            || mapping_flags.bits() as __kernel_mode_t != self.shmid_ds.shm_perm.mode
-        {
+        let curr_mode = self.shmid_ds.shm_perm.mode & SHM_PERM_MASK;
+        if size as __kernel_size_t != self.shmid_ds.shm_segsz || requested_mode != curr_mode {
             return Err(LinuxError::EINVAL);
         }
         self.shmid_ds.shm_lpid = pid as i32;
@@ -159,7 +244,7 @@ impl ShmInner {
         self.va_range.insert(pid, va_range);
         self.shmid_ds.shm_nattch += 1;
         self.shmid_ds.shm_lpid = pid as __kernel_pid_t;
-        self.shmid_ds.shm_atime = monotonic_time_nanos() as __kernel_time_t;
+        self.shmid_ds.shm_atime = current_time_seconds();
     }
 
     // called by sys_shmdt
@@ -168,7 +253,7 @@ impl ShmInner {
         self.va_range.remove(&pid);
         self.shmid_ds.shm_nattch -= 1;
         self.shmid_ds.shm_lpid = pid as __kernel_pid_t;
-        self.shmid_ds.shm_dtime = monotonic_time_nanos() as __kernel_time_t;
+        self.shmid_ds.shm_dtime = current_time_seconds();
     }
 }
 
@@ -319,16 +404,8 @@ pub fn sys_shmget(key: i32, size: usize, shmflg: usize) -> LinuxResult<isize> {
         return Err(LinuxError::EINVAL);
     }
 
-    let mut mapping_flags = MappingFlags::from_name("USER").unwrap();
-    if shmflg & 0o400 != 0 {
-        mapping_flags.insert(MappingFlags::READ);
-    }
-    if shmflg & 0o200 != 0 {
-        mapping_flags.insert(MappingFlags::WRITE);
-    }
-    if shmflg & 0o100 != 0 {
-        mapping_flags.insert(MappingFlags::EXECUTE);
-    }
+    let mode = shm_perm_mode_from_flags(shmflg);
+    let mapping_flags = shm_mapping_flags_from_mode(mode);
 
     let cur_pid = StarryTaskExt::of(&current()).thread.process().pid();
     let mut shm_manager = SHM_MANAGER.lock();
@@ -340,7 +417,7 @@ pub fn sys_shmget(key: i32, size: usize, shmflg: usize) -> LinuxResult<isize> {
                 .get_inner_by_shmid(shmid)
                 .ok_or(LinuxError::EINVAL)?;
             let mut shm_inner = shm_inner.lock();
-            return shm_inner.try_update(size, mapping_flags, cur_pid);
+            return shm_inner.try_update(size, mode, cur_pid);
         }
     }
 
@@ -352,6 +429,7 @@ pub fn sys_shmget(key: i32, size: usize, shmflg: usize) -> LinuxResult<isize> {
         shmid,
         size,
         mapping_flags,
+        mode,
         cur_pid,
     )));
     shm_manager.insert_key_shmid(key, shmid);
@@ -363,7 +441,7 @@ pub fn sys_shmget(key: i32, size: usize, shmflg: usize) -> LinuxResult<isize> {
 pub fn sys_shmat(shmid: i32, addr: usize, shmflg: u32) -> LinuxResult<isize> {
     let shm_inner = {
         let shm_manager = SHM_MANAGER.lock();
-        shm_manager.get_inner_by_shmid(shmid).unwrap()
+        shm_manager.get_inner_by_shmid(shmid).ok_or(LinuxError::EINVAL)?
     };
     let mut shm_inner = shm_inner.lock();
     let mut mapping_flags = shm_inner.mapping_flags;
@@ -373,35 +451,52 @@ pub fn sys_shmat(shmid: i32, addr: usize, shmflg: u32) -> LinuxResult<isize> {
         mapping_flags.remove(MappingFlags::WRITE);
     }
 
-    // TODO: solve shmflg: SHM_RND and SHM_REMAP
-
     let curr = current();
     let ext = StarryTaskExt::of(&curr);
     let pid = ext.thread.process().pid();
     let process_data = ext.process_data();
     let mut aspace = process_data.aspace.lock();
 
-    let start_aligned = memory_addr::align_down_4k(addr);
     let length = shm_inner.page_num * PAGE_SIZE_4K;
 
     // alloc the virtual address range
     assert!(shm_inner.get_addr_range(pid).is_none());
-    let start_addr = aspace
-        .find_free_area(
-            VirtAddr::from(start_aligned),
-            length,
-            VirtAddrRange::new(aspace.base(), aspace.end()),
-            PageSize::Size4K,
-        )
-        .or_else(|| {
-            aspace.find_free_area(
+    let start_addr = if addr == 0 {
+        aspace
+            .find_free_area(
                 aspace.base(),
                 length,
                 VirtAddrRange::new(aspace.base(), aspace.end()),
                 PageSize::Size4K,
             )
-        })
-        .ok_or(LinuxError::ENOMEM)?;
+            .ok_or(LinuxError::ENOMEM)?
+    } else {
+        if !shm_flg.contains(ShmAtFlags::SHM_RND) && addr % PAGE_SIZE_4K != 0 {
+            return Err(LinuxError::EINVAL);
+        }
+
+        // 中文注释：`shmat(addr != NULL)` 需要优先尝试用户指定的地址；
+        // 只有 `SHM_RND` 时才允许向下按 `SHMLBA` 粒度对齐。
+        let requested = if shm_flg.contains(ShmAtFlags::SHM_RND) {
+            let align = shmat_round_align(addr);
+            addr / align * align
+        } else {
+            addr
+        };
+        let start_addr = VirtAddr::from(requested);
+        if aspace
+            .find_free_area(
+                start_addr,
+                length,
+                VirtAddrRange::new(aspace.base(), aspace.end()),
+                PageSize::Size4K,
+            )
+            != Some(start_addr)
+        {
+            return Err(LinuxError::EINVAL);
+        }
+        start_addr
+    };
     let end_addr = VirtAddr::from(start_addr.as_usize() + length);
     let va_range = VirtAddrRange::new(start_addr, end_addr);
 
@@ -457,6 +552,22 @@ pub fn sys_shmat(shmid: i32, addr: usize, shmflg: u32) -> LinuxResult<isize> {
 }
 
 pub fn sys_shmctl(shmid: i32, cmd: u32, buf: UserPtr<ShmidDs>) -> LinuxResult<isize> {
+    if cmd == IPC_INFO {
+        // 中文注释：`IPC_INFO` 回填的是 `struct shminfo`，不是 `shmid_ds`。
+        *buf.cast::<ShmInfo>().get_as_mut()? = ShmInfo {
+            shmmax: SHM_CTL_SHMMAX,
+            shmmin: SHM_CTL_SHMMIN,
+            shmmni: SHM_CTL_SHMMNI,
+            shmseg: SHM_CTL_SHMSEG,
+            shmall: SHM_CTL_SHMALL,
+            unused1: 0,
+            unused2: 0,
+            unused3: 0,
+            unused4: 0,
+        };
+        return Ok(0);
+    }
+
     let shm_inner = {
         let shm_manager = SHM_MANAGER.lock();
         shm_manager
@@ -465,20 +576,41 @@ pub fn sys_shmctl(shmid: i32, cmd: u32, buf: UserPtr<ShmidDs>) -> LinuxResult<is
     };
     let mut shm_inner = shm_inner.lock();
 
-    if cmd == IPC_SET {
-        shm_inner.shmid_ds = *buf.get_as_mut()?;
-    } else if cmd == IPC_STAT {
-        if let Some(shmid_ds) = nullable!(buf.get_as_mut())? {
-            *shmid_ds = shm_inner.shmid_ds;
+    match cmd {
+        IPC_SET => {
+            let new_ds = *buf.get_as_mut()?;
+            shm_inner.shmid_ds.shm_perm.uid = new_ds.shm_perm.uid;
+            shm_inner.shmid_ds.shm_perm.gid = new_ds.shm_perm.gid;
+            // 中文注释：`IPC_SET` 只能改低 9 位权限，像 `SHM_LOCKED` 这样的状态位要保留。
+            shm_inner.shmid_ds.shm_perm.mode =
+                (shm_inner.shmid_ds.shm_perm.mode & !SHM_PERM_MASK)
+                    | (new_ds.shm_perm.mode & SHM_PERM_MASK);
+            shm_inner.shmid_ds.shm_ctime = current_time_seconds();
+            Ok(0)
         }
-    } else if cmd == IPC_RMID {
-        shm_inner.rmid = true;
-    } else {
-        return Err(LinuxError::EINVAL);
+        IPC_STAT => {
+            if let Some(shmid_ds) = nullable!(buf.get_as_mut())? {
+                *shmid_ds = shm_inner.shmid_ds;
+            }
+            Ok(0)
+        }
+        IPC_RMID => {
+            shm_inner.rmid = true;
+            shm_inner.shmid_ds.shm_ctime = current_time_seconds();
+            Ok(0)
+        }
+        SHM_LOCK => {
+            shm_inner.shmid_ds.shm_perm.mode |= SHM_LOCKED;
+            shm_inner.shmid_ds.shm_ctime = current_time_seconds();
+            Ok(0)
+        }
+        SHM_UNLOCK => {
+            shm_inner.shmid_ds.shm_perm.mode &= !SHM_LOCKED;
+            shm_inner.shmid_ds.shm_ctime = current_time_seconds();
+            Ok(0)
+        }
+        _ => Err(LinuxError::EINVAL),
     }
-
-    shm_inner.shmid_ds.shm_ctime = monotonic_time_nanos() as __kernel_time_t;
-    Ok(0)
 }
 
 pub fn sys_shmdt(shmaddr: usize) -> LinuxResult<isize> {
