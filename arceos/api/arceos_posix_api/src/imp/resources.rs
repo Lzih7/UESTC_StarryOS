@@ -61,6 +61,24 @@ pub unsafe fn sys_setrlimit(resource: c_int, rlimits: *mut crate::ctypes::rlimit
             return Ok(0);
         }
         match resource as u32 {
+            crate::ctypes::RLIMIT_NOFILE => unsafe {
+                let curr = current();
+                let proc = StarryTaskExt::of(&curr).process_data();
+                let mut rlim = proc.rlim.write();
+                let cur = (*rlimits).rlim_cur;
+                let max = (*rlimits).rlim_max;
+                if cur > max {
+                    return Err(LinuxError::EINVAL);
+                }
+                // 中文注释：`RLIMIT_NOFILE` 不能提升到系统支持的最大打开文件数
+                // 之上；LTP 的 setrlimit03 会把 hard limit 设成 `nr_open + 1`
+                //，这里需要返回 `EPERM`。
+                if max > super::fd_ops::AX_FILE_LIMIT as u64 {
+                    return Err(LinuxError::EPERM);
+                }
+                rlim[crate::ctypes::RLIMIT_NOFILE] =
+                    starry_core::resources::Rlimit::new(cur, max);
+            },
             RLIMIT_FSIZE => unsafe {
                 let curr = current();
                 let proc = StarryTaskExt::of(&curr).process_data();

@@ -207,7 +207,8 @@ const fn pad_str(info: &str) -> [c_char; 65] {
 }
 
 const UTSNAME: new_utsname = new_utsname {
-    sysname: pad_str("Starry"),
+    // 中文注释：LTP 的 uname01 只要求 `sysname` 与 Linux 保持一致。
+    sysname: pad_str("Linux"),
     nodename: pad_str("Starry - machine[0]"),
     release: pad_str("10.0.0"),
     version: pad_str("10.0.0"),

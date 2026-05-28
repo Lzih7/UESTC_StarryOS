@@ -7,6 +7,16 @@ use crate::{
     socket::SocketAddrExt,
 };
 
+fn validate_input_addrlen(addrlen: UserPtr<socklen_t>) -> LinuxResult<()> {
+    let input_len = *addrlen.get_as_mut()?;
+    if input_len > i32::MAX as socklen_t {
+        // 中文注释：用户传入的 socklen_t 可能来自负数，例如 `(socklen_t)-1`。
+        // Linux 在 `getpeername()`/`getsockname()` 里会把这种情况当成 `EINVAL`。
+        return Err(LinuxError::EINVAL);
+    }
+    Ok(())
+}
+
 fn write_addrlen(addrlen: UserPtr<socklen_t>, value: socklen_t) -> LinuxResult<()> {
     let bytes = value.to_ne_bytes();
     addrlen.write_bytes(&bytes)?;
@@ -18,6 +28,7 @@ pub fn sys_getsockname(
     addr: UserPtr<sockaddr>,
     addrlen: UserPtr<socklen_t>,
 ) -> LinuxResult<isize> {
+    validate_input_addrlen(addrlen)?;
     // Try UnixSocket first
     if let Ok(unix_sock) = UnixSocket::from_fd(fd) {
         let local_addr = unix_sock.bound_addr.lock().clone();
@@ -46,6 +57,7 @@ pub fn sys_getpeername(
     addr: UserPtr<sockaddr>,
     addrlen: UserPtr<socklen_t>,
 ) -> LinuxResult<isize> {
+    validate_input_addrlen(addrlen)?;
     // Try UnixSocket first
     if let Ok(unix_sock) = UnixSocket::from_fd(fd) {
         let peer_addr = unix_sock.peer_addr.lock().clone();

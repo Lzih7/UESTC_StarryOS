@@ -2,8 +2,11 @@ use axerrno::{LinuxError, LinuxResult};
 use axhal::time::TimeValue;
 use axprocess::{Pid, Thread};
 use axtask::current;
-use linux_raw_sys::general::{__kernel_old_timeval, RLIM_NLIMITS, rlimit64, rusage};
-use starry_core::task::{ProcessData, StarryTaskExt, ThreadData, get_process};
+use linux_raw_sys::general::{__kernel_old_timeval, RLIM_NLIMITS, RLIMIT_NOFILE, rlimit64, rusage};
+use starry_core::{
+    resources::AX_FILE_LIMIT,
+    task::{ProcessData, StarryTaskExt, ThreadData, get_process},
+};
 
 use crate::{
     ptr::{UserConstPtr, UserPtr, nullable},
@@ -36,6 +39,12 @@ pub fn sys_prlimit64(
     if let Some(new_limit) = nullable!(new_limit.get_as_ref())? {
         if new_limit.rlim_cur > new_limit.rlim_max {
             return Err(LinuxError::EINVAL);
+        }
+
+        if resource == RLIMIT_NOFILE && new_limit.rlim_max > AX_FILE_LIMIT as u64 {
+            // 中文注释：即便是 root，`RLIMIT_NOFILE` 的 hard limit 也不能超过
+            // 系统允许的最大打开文件数；LTP 的 setrlimit03 会专门验证这里返回 `EPERM`。
+            return Err(LinuxError::EPERM);
         }
 
         let limit = &mut proc_data.rlim.write()[resource];

@@ -148,6 +148,11 @@ pub fn sys_readv(fd: i32, iov: UserPtr<iovec>, iovcnt: usize) -> LinuxResult<isi
 ///
 /// Return the written size if success.
 pub fn sys_write(fd: i32, buf: UserConstPtr<u8>, len: usize) -> LinuxResult<isize> {
+    if len == 0 {
+        // 中文注释：Linux 允许 `write(fd, NULL, 0)` 直接成功返回 0，
+        // 不能因为空指针去提前做用户内存访问检查。
+        return Ok(0);
+    }
     let buf = buf.get_as_slice(len)?;
     debug!(
         "sys_write <= fd: {}, buf: {:p}, len: {}",
@@ -667,6 +672,14 @@ pub fn sys_splice(
 
     if !(Pipe::from_fd(fd_in).is_ok() || Pipe::from_fd(fd_out).is_ok()) {
         return Err(LinuxError::EINVAL);
+    }
+
+    if let Ok(file) = File::from_fd(fd_out) {
+        if file.inner().is_append() {
+            // 中文注释：Linux 不允许把 splice() 的目标端设为 O_APPEND 文件，
+            // 否则像 splice03 这样的负例会被错误地当成普通写入成功。
+            return Err(LinuxError::EINVAL);
+        }
     }
 
     let mut off_in = nullable!(off_in.get_as_mut())?;
