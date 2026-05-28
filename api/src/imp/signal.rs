@@ -240,13 +240,27 @@ pub fn sys_rt_tgsigqueueinfo(
 }
 
 pub fn sys_rt_sigreturn(tf: &mut TrapFrame) -> LinuxResult<isize> {
-    BLOCK_NEXT_SIGNAL_CHECK.store(true, Ordering::SeqCst);
+    let curr = current();
+    let ext = StarryTaskExt::of(&curr);
+    let returning_signo = Signo::from_repr(
+        ext.thread_data()
+            .current_handler_signo
+            .swap(0, Ordering::SeqCst) as u8,
+    );
     access_user_memory(|| {
-        StarryTaskExt::of(&current())
-            .thread_data()
-            .signal
-            .restore(tf);
+        ext.thread_data().signal.restore(tf);
     });
+    let pending_after = ext.thread_data().signal.pending();
+
+    // 中文注释：只在“刚返回的这个 handler 对应信号”仍然 pending 时，
+    // 跳过下一次立即检查，避免周期性信号在 `sigreturn()` 后立刻重入，
+    // 导致 `setitimer01` 这样的场景卡在 handler 风暴里。
+    // 如果 pending 的是别的信号，则不跳过，让 `sigpending02` 这类
+    // “不同信号应连续递送”的语义继续成立。
+    BLOCK_NEXT_SIGNAL_CHECK.store(
+        returning_signo.is_some_and(|signo| pending_after.has(signo)),
+        Ordering::SeqCst,
+    );
     Ok(tf.retval() as isize)
 }
 

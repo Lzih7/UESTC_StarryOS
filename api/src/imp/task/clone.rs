@@ -96,6 +96,13 @@ pub fn sys_clone(
     #[cfg(not(any(target_arch = "x86_64", target_arch = "loongarch64")))] child_tid: usize,
 ) -> LinuxResult<isize> {
     const FLAG_MASK: u32 = 0xff;
+    const NAMESPACE_FLAGS: CloneFlags = CloneFlags::NEWNS
+        .union(CloneFlags::NEWUTS)
+        .union(CloneFlags::NEWIPC)
+        .union(CloneFlags::NEWUSER)
+        .union(CloneFlags::NEWPID)
+        .union(CloneFlags::NEWNET)
+        .union(CloneFlags::NEWCGROUP);
     let exit_signal = flags & FLAG_MASK;
     let flags = CloneFlags::from_bits_truncate(flags & !FLAG_MASK);
 
@@ -109,6 +116,17 @@ pub fn sys_clone(
     }
     if flags.contains(CloneFlags::THREAD) && !flags.contains(CloneFlags::VM | CloneFlags::SIGHAND) {
         return Err(LinuxError::EINVAL);
+    }
+    if flags.intersects(NAMESPACE_FLAGS)
+        && StarryTaskExt::of(&current())
+            .process_data()
+            .euid
+            .load(Ordering::SeqCst)
+            != 0
+    {
+        // 中文注释：当前还没有实现 namespace 的真正隔离，
+        // 对非特权进程先按 Linux 语义返回 `EPERM`，避免把请求误当成普通 `fork()`。
+        return Err(LinuxError::EPERM);
     }
     let exit_signal = Signo::from_repr(exit_signal as u8);
 

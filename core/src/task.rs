@@ -191,6 +191,12 @@ pub struct ThreadData {
     /// The thread-level signal manager
     pub signal: ThreadSignalManager<RawMutex, WaitQueueWrapper>,
 
+    /// 当前正在执行的用户态 signal handler 对应的 signo。
+    ///
+    /// 这里只记录最近一次进入 handler 的信号号，供 `sigreturn()` 判断
+    /// “是否仍有同一个信号 pending，需要先跳过一次立即重入检查”。
+    pub current_handler_signo: AtomicU32,
+
     /// Time manager
     ///
     /// This is assumed to be `Sync` because it's only borrowed mutably during
@@ -215,6 +221,7 @@ impl ThreadData {
             robust_list_head: AtomicUsize::new(0),
 
             signal: ThreadSignalManager::new(proc.signal.clone()),
+            current_handler_signo: AtomicU32::new(0),
 
             time: AssumeSync(RefCell::new(TimeManager::new())),
 

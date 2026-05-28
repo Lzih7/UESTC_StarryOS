@@ -57,8 +57,10 @@ fn write_core_dump() -> LinuxResult<()> {
 }
 
 pub fn check_signals(tf: &mut TrapFrame, restore_blocked: Option<SignalSet>) -> bool {
+    let curr = current();
+    let ext = StarryTaskExt::of(&curr);
     let Some((sig, os_action)) = access_user_memory(|| {
-        StarryTaskExt::of(&current())
+        ext
             .thread_data()
             .signal
             .check_signals(tf, restore_blocked)
@@ -104,7 +106,11 @@ pub fn check_signals(tf: &mut TrapFrame, restore_blocked: Option<SignalSet>) -> 
             }
         }
         SignalOSAction::Handler => {
-            // do nothing
+            // 中文注释：记录这次进入用户态 handler 的信号号，供后续
+            // `sigreturn()` 判断是否要跳过一次“同信号立即重入”的检查。
+            ext.thread_data()
+                .current_handler_signo
+                .store(signo as u32, Ordering::SeqCst);
         }
     }
     true
