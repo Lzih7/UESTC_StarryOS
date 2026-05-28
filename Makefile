@@ -96,7 +96,8 @@ clean:
 	@PATH="$(PWD)/bin:$$PATH" $(MAKE) -C arceos clean
 
 docker:
-	docker run --rm -it --platform linux/amd64 -v .:/code --entrypoint bash -w /code --privileged $(DOCKER)
+	# 中文注释：进入容器后把 /code/bin 前置到 PATH，同时保留镜像自带的 cargo 等工具路径。
+	docker run --rm -it --platform linux/amd64 -v .:/code --entrypoint bash -w /code --privileged $(DOCKER) -lc 'export PATH=/code/bin:$$PATH; exec bash'
 
 get_img:
 	@if [ ! -f sdcard-rv.img ]; then \

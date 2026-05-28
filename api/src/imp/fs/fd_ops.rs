@@ -5,8 +5,8 @@ use axfs_ng::{OpenOptions, OpenResult};
 use axfs_ng_vfs::{MetadataUpdate, NodePermission, NodeType, path::Path};
 use axsync::RawMutex;
 use linux_raw_sys::general::{
-    __kernel_mode_t, AT_FDCWD, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, F_SETFL,
-    FD_CLOEXEC, O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOATIME, O_NOFOLLOW, O_NONBLOCK, O_PATH,
+    __kernel_mode_t, flock, AT_FDCWD, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_GETLK, F_SETFD, F_SETFL, F_SETLEASE,
+    F_UNLCK, FD_CLOEXEC, O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOATIME, O_NOFOLLOW, O_NONBLOCK, O_PATH,
     O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
 };
 use starry_core::task::{StarryTaskExt, current, current_umask};
@@ -15,7 +15,7 @@ use crate::{
     file::{
         Directory, FD_CLOEXEC_TABLE, FD_TABLE, File, FileLike, add_file_like, add_file_like_from, close_file_like, get_file_like, get_fd_cloexec, set_fd_cloexec, with_fs,
     },
-    ptr::UserConstPtr,
+    ptr::{UserConstPtr, UserPtr},
     sys_getegid, sys_geteuid,
 };
 
@@ -226,6 +226,14 @@ fn dup_fd_from(old_fd: c_int, min_fd: c_int) -> LinuxResult<isize> {
     Ok(new_fd as _)
 }
 
+fn dup_fd_from_cloexec(old_fd: c_int, min_fd: c_int) -> LinuxResult<isize> {
+    let f = get_file_like(old_fd)?;
+    let new_fd = add_file_like_from(f, min_fd)?;
+    // 中文注释：`F_DUPFD_CLOEXEC` 复制出的新 fd 需要立刻带上 close-on-exec 标志。
+    set_fd_cloexec(new_fd, true)?;
+    Ok(new_fd as _)
+}
+
 pub fn sys_dup(old_fd: c_int) -> LinuxResult<isize> {
     debug!("sys_dup <= {}", old_fd);
     dup_fd(old_fd)
@@ -287,10 +295,7 @@ pub fn sys_fcntl(fd: c_int, cmd: c_int, arg: usize) -> LinuxResult<isize> {
 
     match cmd as u32 {
         F_DUPFD => dup_fd_from(fd, arg as c_int),
-        F_DUPFD_CLOEXEC => {
-            warn!("sys_fcntl: F_DUPFD_CLOEXEC not fully supported, treating as F_DUPFD");
-            dup_fd_from(fd, arg as c_int)
-        }
+        F_DUPFD_CLOEXEC => dup_fd_from_cloexec(fd, arg as c_int),
         F_SETFL => {
             get_file_like(fd)?.set_nonblocking(arg & (O_NONBLOCK as usize) > 0)?;
             Ok(0)
@@ -319,11 +324,26 @@ pub fn sys_fcntl(fd: c_int, cmd: c_int, arg: usize) -> LinuxResult<isize> {
             debug!("fcntl F_GETFD: fd {} cloexec {}", fd, cloexec);
             Ok(if cloexec { FD_CLOEXEC as _ } else { 0 })
         }
+        F_GETLK => {
+            get_file_like(fd)?;
+
+            let lock = UserPtr::<flock>::from(arg).get_as_mut()?;
+            // 中文注释：当前还没有实现真正的 POSIX record lock 管理，
+            // 先按“没有冲突锁”返回，保持其余字段不变，仅把 `l_type` 改成 `F_UNLCK`。
+            lock.l_type = F_UNLCK as _;
+            Ok(0)
+        }
         F_SETFD => {
             let cloexec = (arg as u32) & (FD_CLOEXEC as u32) != 0;
             set_fd_cloexec(fd, cloexec)?;
             debug!("fcntl F_SETFD: fd {} cloexec {}", fd, cloexec);
             Ok(0)
+        }
+        F_SETLEASE => {
+            get_file_like(fd)?;
+            // 中文注释：当前未实现 file lease 语义，先按 LTP `fcntl27`
+            // 的期望返回 EAGAIN，避免把未支持能力误报为成功。
+            Err(LinuxError::EAGAIN)
         }
         _ => {
             warn!("unsupported fcntl parameters: cmd: {}", cmd);

@@ -1,4 +1,8 @@
 /.idea
+/target
+/bin/*
+!/bin/
+!/bin/axconfig-gen
 .DS_Store
 *.elf
 *.bin
@@ -23,4 +27,7 @@ kernel-la
 kernel-rv
 vendor/rustversion/core
 .cargo/config.toml
-auto-test/test_report_*.txt
+auto-test/*
+!auto-test/run-la.sh
+!auto-test/run-rv.sh
+!auto-test/analyze_logs.py
