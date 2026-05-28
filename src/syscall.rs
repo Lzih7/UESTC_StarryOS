@@ -414,7 +414,7 @@ fn handle_syscall_impl(tf: &mut TrapFrame, sysno: Sysno) -> LinuxResult<isize> {
         Sysno::getrandom => sys_getrandom(tf.arg0().into(), tf.arg1() as _, tf.arg2() as _),
 
         // time
-        Sysno::gettimeofday => sys_gettimeofday(tf.arg0().into()),
+        Sysno::gettimeofday => sys_gettimeofday(tf.arg0().into(), tf.arg1().into()),
         Sysno::times => sys_times(tf.arg0().into()),
         Sysno::clock_gettime => sys_clock_gettime(tf.arg0() as _, tf.arg1().into()),
         Sysno::clock_getres => sys_clock_getres(tf.arg0() as _, tf.arg1().into()),

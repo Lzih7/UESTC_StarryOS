@@ -412,6 +412,12 @@ pub fn sys_linkat(
     
     let (new_dir, new_name) = with_fs(new_dirfd, |fs| fs.resolve_nonexistent(new_path.into()))?;
 
+    match new_dir.lookup_no_follow(new_name) {
+        Ok(_) => return Err(LinuxError::EEXIST),
+        Err(LinuxError::ENOENT) => {}
+        Err(err) => return Err(err),
+    }
+
     if !Arc::ptr_eq(&old.mountpoint(), &new_dir.mountpoint()) {
         return Err(LinuxError::EXDEV);
     }
@@ -643,6 +649,11 @@ pub fn sys_readlinkat(
     buf: UserPtr<u8>,
     size: usize,
 ) -> LinuxResult<isize> {
+    if size == 0 {
+        // 中文注释：Linux 规定 `readlinkat()` 在 `bufsiz == 0` 时直接返回 `EINVAL`，
+        // 不能像“空读”那样成功返回 0；`readlinkat02` 会专门检查这一点。
+        return Err(LinuxError::EINVAL);
+    }
     let path = path.get_as_str()?;
     let buf = buf.get_as_mut_slice(size)?;
 

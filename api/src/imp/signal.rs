@@ -8,7 +8,7 @@ use axsignal::{SignalInfo, SignalSet, SignalStack, Signo};
 use axtask::current;
 use linux_raw_sys::general::{
     MINSIGSTKSZ, SA_NODEFER, SA_ONSTACK, SA_RESETHAND, SA_RESTART, SA_SIGINFO, SI_TKILL, SI_USER,
-    SIG_BLOCK, SIG_SETMASK, SIG_UNBLOCK, kernel_sigaction, siginfo, timespec,
+    SIG_BLOCK, SIG_SETMASK, SIG_UNBLOCK, SS_DISABLE, kernel_sigaction, siginfo, timespec,
 };
 use starry_core::{
     mm::access_user_memory,
@@ -309,6 +309,16 @@ pub fn sys_sigaltstack(
                 *old_ss = stack.clone();
             }
             if let Some(ss) = nullable!(ss.get_as_ref())? {
+                // 中文注释：用户设置新备用信号栈时，`ss_flags` 只允许为 0 或
+                // `SS_DISABLE`。`SS_ONSTACK` 仅用于内核回报当前状态，用户传入
+                // 其它未知位时应返回 `EINVAL`。
+                if ss.flags & !SS_DISABLE != 0 {
+                    return Err(LinuxError::EINVAL);
+                }
+                if ss.flags == SS_DISABLE {
+                    *stack = ss.clone();
+                    return Ok(0);
+                }
                 if ss.size <= MINSIGSTKSZ as usize {
                     return Err(LinuxError::ENOMEM);
                 }

@@ -5,7 +5,7 @@ use linux_raw_sys::general::{
     __kernel_clockid_t, CLOCK_BOOTTIME, CLOCK_BOOTTIME_ALARM, CLOCK_MONOTONIC,
     CLOCK_MONOTONIC_COARSE, CLOCK_MONOTONIC_RAW, CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME,
     CLOCK_REALTIME_ALARM, CLOCK_REALTIME_COARSE, CLOCK_THREAD_CPUTIME_ID, itimerval, timespec,
-    timeval,
+    timeval, timezone,
 };
 use starry_core::{ITimerType, task::StarryTaskExt};
 
@@ -46,8 +46,13 @@ pub fn sys_clock_gettime(
     Ok(0)
 }
 
-pub fn sys_gettimeofday(ts: UserPtr<timeval>) -> LinuxResult<isize> {
-    *ts.get_as_mut()? = timeval::from_time_value(wall_time());
+pub fn sys_gettimeofday(ts: UserPtr<timeval>, tz: UserPtr<timezone>) -> LinuxResult<isize> {
+    if let Some(ts) = nullable!(ts.get_as_mut())? {
+        *ts = timeval::from_time_value(wall_time());
+    }
+    // 中文注释：`timezone` 参数虽然早已废弃，但 Linux 仍会在它非空时先做
+    // 一次用户地址可访问性校验；LTP 会用非法 tz 指针检查这里是否返回 `EFAULT`。
+    let _ = nullable!(tz.get_as_mut())?;
     Ok(0)
 }
 
