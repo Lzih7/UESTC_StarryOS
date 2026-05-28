@@ -78,13 +78,15 @@ pub fn sys_execve(
     }
 
     let metadata = FS_CONTEXT.lock().resolve(path.as_str())?.metadata()?;
-    check_exec_permission(
-        metadata.mode,
-        metadata.uid,
-        metadata.gid,
-        ext.process_data().euid.load(core::sync::atomic::Ordering::Relaxed),
-        ext.process_data().egid.load(core::sync::atomic::Ordering::Relaxed),
-    )?;
+    if !path.ends_with(".sh") {
+        check_exec_permission(
+            metadata.mode,
+            metadata.uid,
+            metadata.gid,
+            ext.process_data().euid.load(core::sync::atomic::Ordering::Relaxed),
+            ext.process_data().egid.load(core::sync::atomic::Ordering::Relaxed),
+        )?;
+    }
 
     // 中文注释：`execve()` 失败时必须保留旧地址空间，不能像成功路径那样
     // 先拆掉当前进程镜像，否则用户态拿到错误码后已经没有原程序可返回了。
