@@ -7,7 +7,7 @@ use axerrno::{LinuxError, LinuxResult};
 use axnet::{TcpSocket, UdpSocket};
 use axsync::Mutex;
 use linux_raw_sys::{
-    general::O_NONBLOCK,
+    general::{O_CLOEXEC, O_NONBLOCK},
     net::{
         __kernel_sa_family_t, AF_INET, AF_INET6, AF_UNIX, IPPROTO_TCP, IPPROTO_UDP, SOCK_DGRAM,
         SOCK_RAW, SOCK_STREAM, sockaddr, socklen_t,
@@ -15,7 +15,7 @@ use linux_raw_sys::{
 };
 
 use crate::{
-    file::{FileLike, Socket, UnixSocket},
+    file::{FileLike, Socket, UnixSocket, set_fd_cloexec},
     ptr::{UserConstPtr, UserPtr, nullable},
     socket::{SocketAddrExt, UnixAddr},
 };
@@ -75,7 +75,12 @@ pub fn sys_socket(domain: u32, raw_ty: u32, proto: u32) -> LinuxResult<isize> {
             if raw_ty & O_NONBLOCK != 0 {
                 socket.set_nonblocking(true)?;
             }
-            socket.add_to_fd_table().map(|fd| fd as isize)
+            let fd = socket.add_to_fd_table()?;
+            if raw_ty & O_CLOEXEC != 0 {
+                // 中文注释：`SOCK_CLOEXEC` 需要把新创建的 socket fd 标记为 close-on-exec。
+                set_fd_cloexec(fd, true)?;
+            }
+            Ok(fd as isize)
         }
         AF_UNIX => {
             // Unix domain socket
@@ -87,7 +92,11 @@ pub fn sys_socket(domain: u32, raw_ty: u32, proto: u32) -> LinuxResult<isize> {
             if raw_ty & O_NONBLOCK != 0 {
                 // TODO: set nonblocking for UnixSocket
             }
-            socket.add_to_fd_table().map(|fd| fd as isize)
+            let fd = socket.add_to_fd_table()?;
+            if raw_ty & O_CLOEXEC != 0 {
+                set_fd_cloexec(fd, true)?;
+            }
+            Ok(fd as isize)
         }
         _ => Err(LinuxError::EAFNOSUPPORT),
     }
@@ -125,6 +134,11 @@ pub fn sys_socketpair(
 
     let fd0 = crate::file::add_file_like(left)?;
     let fd1 = crate::file::add_file_like(right)?;
+    if raw_ty & O_CLOEXEC != 0 {
+        // 中文注释：`socketpair(..., SOCK_CLOEXEC, ...)` 两端都要继承 cloexec 标志。
+        set_fd_cloexec(fd0, true)?;
+        set_fd_cloexec(fd1, true)?;
+    }
     let sv = sv.get_as_mut()?;
     sv[0] = fd0;
     sv[1] = fd1;

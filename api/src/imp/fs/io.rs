@@ -12,6 +12,15 @@ use crate::{
     ptr::{UserConstPtr, UserPtr, nullable},
 };
 
+fn get_read_file_like(fd: c_int) -> LinuxResult<Arc<dyn FileLike>> {
+    let f = get_file_like(fd)?;
+    if f.clone().into_any().is::<Directory>() {
+        // 中文注释：Linux 对目录执行 read/readv 应返回 `EISDIR`，不能误报成 `EBADF`。
+        return Err(LinuxError::EISDIR);
+    }
+    Ok(f)
+}
+
 fn resize_file(file: &axfs_ng_vfs::FileNode<axsync::RawMutex>, len: u64) -> LinuxResult<()> {
     let cur = file.len()?;
     if len <= cur {
@@ -42,7 +51,7 @@ pub fn sys_read(fd: i32, buf: UserPtr<u8>, len: usize) -> LinuxResult<isize> {
         buf.as_ptr(),
         buf.len()
     );
-    Ok(get_file_like(fd)?.read(buf)? as _)
+    Ok(get_read_file_like(fd)?.read(buf)? as _)
 }
 
 fn readv_impl(
@@ -57,9 +66,24 @@ fn readv_impl(
     }
 
     let iovs = iov.get_as_mut_slice(iovcnt)?;
+    let mut total_len = 0u64;
+    for iov in iovs.iter() {
+        // 中文注释：`readv()` 需要先拒绝 `iov_len` 为负数重解释后的超大值，
+        // 否则像 `(size_t)-1` 会被错误地当成“空段”并返回成功。
+        if iov.iov_len > isize::MAX as u64 {
+            return Err(LinuxError::EINVAL);
+        }
+        total_len = total_len
+            .checked_add(iov.iov_len)
+            .ok_or(LinuxError::EINVAL)?;
+        if total_len > isize::MAX as u64 {
+            return Err(LinuxError::EINVAL);
+        }
+    }
+
     let mut ret = 0;
     for iov in iovs {
-        if iov.iov_len as i64 <= 0 {
+        if iov.iov_len == 0 {
             continue;
         }
         let buf = UserPtr::<u8>::from(iov.iov_base as usize);
@@ -116,7 +140,7 @@ fn writev_impl(
 
 pub fn sys_readv(fd: i32, iov: UserPtr<iovec>, iovcnt: usize) -> LinuxResult<isize> {
     debug!("sys_readv <= fd: {}, iovcnt: {}", fd, iovcnt);
-    let f = get_file_like(fd)?;
+    let f = get_read_file_like(fd)?;
     readv_impl(iov, iovcnt, |buf| f.read(buf))
 }
 

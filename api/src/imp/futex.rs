@@ -1,10 +1,11 @@
 use core::sync::atomic::Ordering;
 
 use axerrno::{LinuxError, LinuxResult};
+use axhal::time::{TimeValue, monotonic_time, wall_time};
 use axtask::current;
 use linux_raw_sys::general::{
-    FUTEX_CMD_MASK, FUTEX_CMP_REQUEUE, FUTEX_REQUEUE, FUTEX_WAIT, FUTEX_WAIT_BITSET, FUTEX_WAKE,
-    FUTEX_WAKE_BITSET, robust_list, robust_list_head, timespec,
+    FUTEX_CLOCK_REALTIME, FUTEX_CMD_MASK, FUTEX_CMP_REQUEUE, FUTEX_REQUEUE, FUTEX_WAIT,
+    FUTEX_WAIT_BITSET, FUTEX_WAKE, FUTEX_WAKE_BITSET, robust_list, robust_list_head, timespec,
 };
 use starry_core::{
     futex::FutexKey,
@@ -24,6 +25,31 @@ fn assert_unsigned(value: u32) -> LinuxResult<u32> {
     } else {
         Ok(value)
     }
+}
+
+fn futex_timeout_to_duration(
+    command: u32,
+    futex_op: u32,
+    timeout: Option<timespec>,
+) -> LinuxResult<Option<TimeValue>> {
+    let Some(timeout) = timeout else {
+        return Ok(None);
+    };
+    let timeout = timeout.try_into_time_value()?;
+    let dur = if command == FUTEX_WAIT_BITSET {
+        // 中文注释：`FUTEX_WAIT_BITSET` 的超时参数是绝对时间；
+        // `pthread_cond_timedwait()` 会依赖这一语义，否则会被误当成超长相对睡眠。
+        let now = if futex_op & FUTEX_CLOCK_REALTIME != 0 {
+            wall_time()
+        } else {
+            monotonic_time()
+        };
+        timeout.saturating_sub(now)
+    } else {
+        // 中文注释：普通 `FUTEX_WAIT` 的超时参数按相对时长处理。
+        timeout
+    };
+    Ok(Some(dur))
 }
 
 pub fn sys_futex(
@@ -51,9 +77,11 @@ pub fn sys_futex(
                 return Err(LinuxError::EAGAIN);
             }
 
-            let timeout = nullable!(timeout.get_as_ref())?
-                .map(|ts| ts.try_into_time_value())
-                .transpose()?;
+            let timeout = futex_timeout_to_duration(
+                command,
+                futex_op,
+                nullable!(timeout.get_as_ref())?.copied(),
+            )?;
 
             // This function is called with the lock to run queue being held by
             // us, and thus we need to check FOR ONCE if the value has changed.
