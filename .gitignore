@@ -10,3 +10,5 @@
 /.cargo
 /.crates*
 /mnt
+auto-test/testsuits-for-oskernel-pre-2025/
+*.log
