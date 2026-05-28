@@ -41,7 +41,11 @@ pub fn set_oneshot_timer(deadline_ns: u64) {
 
     let ticks_now = current_ticks();
     let ticks_deadline = nanos_to_ticks(deadline_ns);
-    let init_value = ticks_deadline - ticks_now;
+    // 中文注释：若 deadline 已经过去，不能让无符号减法回绕成一个超大的等待时间，
+    // 否则像 `pthread_cond_timedwait()` 这类超时等待会表现成“永远不超时”。
+    // 同时 LoongArch 定时器要求初值按 4 tick 对齐，这里顺手补齐最小有效值。
+    let interval = ticks_deadline.saturating_sub(ticks_now).max(4);
+    let init_value = interval.saturating_add(3) & !3;
     tcfg::set_init_val(init_value as _);
     tcfg::set_en(true);
 }

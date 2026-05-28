@@ -19,7 +19,9 @@ impl Backend {
         pt: &mut PageTable,
         pa_va_offset: usize,
     ) -> bool {
-        let va_to_pa = |va: VirtAddr| PhysAddr::from(va.as_usize() - pa_va_offset);
+        // 中文注释：这里要和 `AddrSpace::map_linear()` 一样使用环绕减法，
+        // 否则 offset 为“负值回绕”时，debug 构建会在真正建映射前再次 panic。
+        let va_to_pa = |va: VirtAddr| PhysAddr::from(va.as_usize().wrapping_sub(pa_va_offset));
         debug!(
             "map_linear: [{:#x}, {:#x}) -> [{:#x}, {:#x}) {:?}",
             start,

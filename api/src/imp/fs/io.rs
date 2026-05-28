@@ -408,12 +408,24 @@ pub fn sys_pwrite64(
     len: usize,
     offset: __kernel_off_t,
 ) -> LinuxResult<isize> {
+    if offset < 0 {
+        return Err(LinuxError::EINVAL);
+    }
     if len == 0 {
         return Ok(0);
     }
     let buf = buf.get_as_slice(len)?;
     let f = File::from_fd(fd)?;
-    let write = f.inner().write_at(buf, offset as _)?;
+    let write = {
+        let mut inner = f.inner();
+        if inner.is_append() {
+            // 中文注释：Linux 上带 `O_APPEND` 的 `pwrite()` 会忽略传入 offset，
+            // 直接追加到 EOF，但不会修改当前 fd 偏移。
+            inner.access(FileFlags::WRITE)?.append(buf)?.0
+        } else {
+            inner.write_at(buf, offset as _)? 
+        }
+    };
     Ok(write as _)
 }
 
@@ -465,10 +477,21 @@ pub fn sys_pwritev2(
         "sys_pwritev2 <= fd: {}, iovcnt: {}, offset: {}, flags: {}",
         fd, iovcnt, offset, _flags
     );
+    if offset < 0 {
+        return Err(LinuxError::EINVAL);
+    }
     let f = File::from_fd(fd)?;
     writev_impl(iov, iovcnt, |buf| {
-        let write = f.inner().write_at(buf, offset as _)?;
-        offset += write as __kernel_off_t;
+        let write = {
+            let mut inner = f.inner();
+            if inner.is_append() {
+                inner.access(FileFlags::WRITE)?.append(buf)?.0
+            } else {
+                let write = inner.write_at(buf, offset as _)?;
+                offset += write as __kernel_off_t;
+                write
+            }
+        };
         Ok(write)
     })
 }

@@ -187,7 +187,13 @@ impl AddrSpace {
             return ax_err!(InvalidInput, "address not aligned");
         }
 
-        let offset = start_vaddr.as_usize() - start_paddr.as_usize();
+        // 中文注释：线性映射的偏移本质上是按地址位宽取模计算的。
+        // 像 signal trampoline 这种“低虚拟地址映射到高物理页”的场景，
+        // 在 release 下原本依赖整数回绕工作；这里显式使用 wrapping_sub，
+        // 避免 debug 构建因为下溢直接 panic。
+        let offset = start_vaddr
+            .as_usize()
+            .wrapping_sub(start_paddr.as_usize());
         let area = MemoryArea::new(start_vaddr, size, flags, Backend::new_linear(offset, align));
         self.areas
             .map(area, &mut self.pt, false)

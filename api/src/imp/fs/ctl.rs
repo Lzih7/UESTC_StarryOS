@@ -8,7 +8,7 @@ use core::{
 use alloc::{ffi::CString, sync::Arc};
 use axerrno::{LinuxError, LinuxResult};
 use axfs_ng::FS_CONTEXT;
-use axfs_ng_vfs::{MetadataUpdate, NodePermission, NodeType, path::Path};
+use axfs_ng_vfs::{Metadata, MetadataUpdate, NodePermission, NodeType, path::Path};
 use axhal::time::wall_time;
 use chrono::{Datelike, Timelike};
 use linux_raw_sys::{
@@ -18,7 +18,10 @@ use linux_raw_sys::{
     ioctl::{BLKGETSIZE, BLKGETSIZE64, BLKRAGET, BLKRASET, BLKROGET, BLKROSET},
     loop_device::{LOOP_CLR_FD, LOOP_GET_STATUS, LOOP_SET_FD, LOOP_SET_STATUS},
 };
-use starry_core::{task::current_umask, vfs::dev};
+use starry_core::{
+    task::{StarryTaskExt, current, current_umask},
+    vfs::dev,
+};
 
 use crate::{
     file::{
@@ -231,6 +234,9 @@ pub fn sys_mkdirat(dirfd: i32, path: UserConstPtr<c_char>, mode: u32) -> LinuxRe
         // 中文注释：新建目录的 owner 需要记成当前进程的 euid/egid，
         // 否则非 root 降权后创建的目录会错误地仍属 root，后续 chmod/chown 会被 EPERM 卡住。
         dir.update_metadata(MetadataUpdate {
+            // 中文注释：有些底层文件系统在 create 阶段只保留 0o777 普通权限位，
+            // 这里补一次 mode 回写，确保 sticky/setgid 这类特殊位不会被吃掉。
+            mode: Some(mode),
             owner: Some(owner),
             ..Default::default()
         })?;
@@ -449,6 +455,56 @@ pub fn sys_link(
     sys_linkat(AT_FDCWD, old_path, AT_FDCWD, new_path, 0)
 }
 
+fn gid_matches(file_gid: u32) -> bool {
+    let curr = current();
+    let proc_data = StarryTaskExt::of(&curr).process_data();
+    let egid = proc_data.egid.load(Ordering::Relaxed);
+    egid == file_gid
+        || proc_data
+            .supplementary_gids
+            .read()
+            .iter()
+            .any(|gid| *gid == file_gid)
+}
+
+fn check_dir_write_search_perm(meta: &Metadata) -> LinuxResult<()> {
+    let euid = sys_geteuid()? as u32;
+    if euid == 0 {
+        return Ok(());
+    }
+
+    let (write_bit, exec_bit) = if euid == meta.uid {
+        (NodePermission::OWNER_WRITE, NodePermission::OWNER_EXEC)
+    } else if gid_matches(meta.gid) {
+        (NodePermission::GROUP_WRITE, NodePermission::GROUP_EXEC)
+    } else {
+        (NodePermission::OTHER_WRITE, NodePermission::OTHER_EXEC)
+    };
+
+    // 中文注释：删除目录项需要父目录同时具备写权限和搜索权限。
+    if !meta.mode.contains(write_bit) || !meta.mode.contains(exec_bit) {
+        return Err(LinuxError::EACCES);
+    }
+    Ok(())
+}
+
+fn check_sticky_delete_perm(parent_meta: &Metadata, target_meta: &Metadata) -> LinuxResult<()> {
+    let euid = sys_geteuid()? as u32;
+    if euid == 0
+        || !parent_meta.mode.contains(NodePermission::STICKY)
+        || euid == parent_meta.uid
+        || euid == target_meta.uid
+    {
+        return Ok(());
+    }
+    Err(LinuxError::EPERM)
+}
+
+fn is_dot_path(path: &str) -> bool {
+    let trimmed = path.trim_end_matches('/');
+    trimmed == "." || trimmed.ends_with("/.")
+}
+
 /// remove link of specific file (can be used to delete file)
 /// dir_fd: the directory of link to be removed
 /// path: the name of link to be removed
@@ -462,16 +518,54 @@ pub fn sys_unlinkat(dirfd: i32, path: UserConstPtr<c_char>, flags: usize) -> Lin
         dirfd, path, flags
     );
 
-    if flags == 0 && UnixSocket::unlink_path(path) {
+    if flags != 0 && flags != AT_REMOVEDIR as usize {
+        return Err(LinuxError::EINVAL);
+    }
+    if path.is_empty() {
+        return Err(LinuxError::ENOENT);
+    }
+    let remove_dir = flags == AT_REMOVEDIR as usize;
+    if remove_dir && is_dot_path(path) {
+        return Err(LinuxError::EINVAL);
+    }
+
+    if !remove_dir && UnixSocket::unlink_path(path) {
         return Ok(0);
     }
 
     with_fs(dirfd, |fs| {
-        if flags == AT_REMOVEDIR as _ {
-            fs.remove_dir(path)?;
-        } else {
-            fs.remove_file(path)?;
+        let entry = fs.resolve_no_follow(Path::new(path))?;
+
+        if remove_dir {
+            if !entry.is_dir() {
+                return Err(LinuxError::ENOTDIR);
+            }
+        } else if entry.is_dir() {
+            return Err(LinuxError::EISDIR);
         }
+
+        let parent = entry.parent().ok_or(if remove_dir {
+            LinuxError::EBUSY
+        } else {
+            LinuxError::EISDIR
+        })?;
+
+        // 中文注释：被挂载占用的目录作为 mount point 时，rmdir 应返回 `EBUSY`。
+        if remove_dir && !Arc::ptr_eq(entry.mountpoint(), parent.mountpoint()) {
+            return Err(LinuxError::EBUSY);
+        }
+
+        let fs_stat = parent.filesystem().stat()?;
+        if (fs_stat.mount_flags & 1 != 0) || is_mount_readonly(parent.mountpoint().device()) {
+            return Err(LinuxError::EROFS);
+        }
+
+        let parent_meta = parent.metadata()?;
+        check_dir_write_search_perm(&parent_meta)?;
+        let entry_meta = entry.metadata()?;
+        check_sticky_delete_perm(&parent_meta, &entry_meta)?;
+
+        parent.unlink(entry.name(), remove_dir)?;
         Ok(0)
     })
 }

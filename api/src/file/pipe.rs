@@ -4,7 +4,10 @@ use alloc::sync::Arc;
 use axerrno::{LinuxError, LinuxResult};
 use axio::PollState;
 use axsync::Mutex;
-use linux_raw_sys::general::S_IFIFO;
+use linux_raw_sys::general::{SI_KERNEL, S_IFIFO};
+use axsignal::{SignalInfo, Signo};
+use axtask::current;
+use starry_core::task::StarryTaskExt;
 
 use crate::signal::have_signals;
 
@@ -117,6 +120,17 @@ impl Pipe {
         }
         avail
     }
+
+    fn write_broken_pipe(&self) -> LinuxResult<usize> {
+        let curr = current();
+        // 中文注释：向已无读端的 pipe 写数据时，需要同时触发 `SIGPIPE`
+        // 并让本次写调用以 `EPIPE` 失败。
+        StarryTaskExt::of(&curr)
+            .thread_data()
+            .signal
+            .send_signal(SignalInfo::new(Signo::SIGPIPE, SI_KERNEL as _));
+        Err(LinuxError::EPIPE)
+    }
 }
 
 impl FileLike for Pipe {
@@ -155,7 +169,7 @@ impl FileLike for Pipe {
             return Err(LinuxError::EBADF);
         }
         if self.closed() {
-            return Err(LinuxError::EPIPE);
+            return self.write_broken_pipe();
         }
         if buf.is_empty() {
             return Ok(0);
@@ -168,7 +182,11 @@ impl FileLike for Pipe {
             let loop_write = ring_buffer.available_write();
             if loop_write == 0 {
                 if self.closed() {
-                    return Ok(write_size);
+                    return if write_size == 0 {
+                        self.write_broken_pipe()
+                    } else {
+                        Ok(write_size)
+                    };
                 }
                 drop(ring_buffer);
                 // Buffer is full, wait for read end to consume
