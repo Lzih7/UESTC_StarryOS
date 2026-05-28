@@ -12,3 +12,11 @@
 /mnt
 auto-test/testsuits-for-oskernel-pre-2025/
 *.log
+auto-test/rv/
+auto-test/la/
+migrate-main-commits.sh
+*.xz
+kernel-la
+kernel-rv
+vendor/rustversion/core
+.cargo/config.toml
