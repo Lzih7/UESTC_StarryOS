@@ -31,3 +31,5 @@ auto-test/*
 !auto-test/run-la.sh
 !auto-test/run-rv.sh
 !auto-test/analyze_logs.py
+/My_Learning/
+/.idea/
