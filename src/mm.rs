@@ -45,10 +45,15 @@ fn handle_page_fault(vaddr: VirtAddr, access_flags: MappingFlags, is_user: bool)
     let ext = StarryTaskExt::of(&curr);
 
     if !handle_user_page_fault(ext, vaddr, access_flags) {
+        // 中文注释：这里不要再打印任务名字符串。
+        // 当前 `splice02` 崩溃现场里，怀疑任务名或相关字符串元数据已经被破坏，
+        // 若继续走 `curr.id_name()` 的 `{:?}` 格式化，可能在 `core::fmt`
+        // 里再次 panic，把真正的首个页错误现场覆盖掉。
         warn!(
-            "{} ({:?}): segmentation fault at {:#x}",
-            curr.id_name(),
-            ext.thread,
+            "segmentation fault: task_id={}, tid={}, pid={}, fault_vaddr={:#x}",
+            curr.id().as_u64(),
+            ext.thread.tid(),
+            ext.thread.process().pid(),
             vaddr
         );
         send_signal_process(

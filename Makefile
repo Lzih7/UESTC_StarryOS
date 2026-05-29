@@ -1,4 +1,4 @@
-DOCKER ?= zhouzhouyi/os-contest:20260104
+DOCKER ?= zhouzhouyi/os-contest:20260510
 RV_IMG_URL = https://github.com/oscomp/testsuits-for-oskernel/releases/download/pre-20250615/sdcard-rv.img.xz
 LA_IMG_URL = https://github.com/oscomp/testsuits-for-oskernel/releases/download/pre-20250615/sdcard-la.img.xz
 

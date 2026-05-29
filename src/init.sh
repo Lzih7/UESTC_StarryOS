@@ -469,6 +469,11 @@ run_ltp() {
             continue
         fi
         ./$f
+        ret=$?
+        # 中文注释：当前评测器是以 `FAIL LTP CASE ... : retcode` 作为
+        # 单个 LTP case 的收尾标记来解析结果，而不是看 `PASS LTP CASE`
+        # 或仅依赖 `Summary:`。这里保持与最初版兼容，统一输出 `FAIL` 行。
+        echo "FAIL LTP CASE $f : $ret"
     done
     cd ../../..
 
