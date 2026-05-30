@@ -24,6 +24,15 @@ pub trait SocketAddrExt: Sized {
     /// [`sockaddr`] structure pointed to by `addr` in user space.
     fn write_to_user(&self, addr: UserPtr<sockaddr>) -> LinuxResult<socklen_t>;
 
+    /// This method serializes the current socket address into the user buffer,
+    /// but only copies at most `max_len` bytes and still returns the full
+    /// encoded length, matching Linux `sockaddr` output semantics.
+    fn write_to_user_limited(
+        &self,
+        addr: UserPtr<sockaddr>,
+        max_len: socklen_t,
+    ) -> LinuxResult<socklen_t>;
+
     /// Gets the address family of the socket address.
     fn family(&self) -> u16;
 
@@ -54,6 +63,23 @@ fn copy_sockaddr_from_user(
         )
     };
     Ok(storage)
+}
+
+fn write_sockaddr_bytes(
+    addr: UserPtr<sockaddr>,
+    bytes: &[u8],
+    full_len: socklen_t,
+    max_len: socklen_t,
+) -> LinuxResult<socklen_t> {
+    if addr.is_null() {
+        return Err(LinuxError::EINVAL);
+    }
+
+    let copy_len = (max_len as usize).min(bytes.len());
+    // 中文注释：Linux 会把真实地址长度写回 `addrlen`，但只向用户缓冲区
+    // 拷贝其声明可容纳的那部分字节，避免把过短缓冲区后的内容覆盖掉。
+    addr.write_bytes(&bytes[..copy_len])?;
+    Ok(full_len)
 }
 
 impl SocketAddrExt for SocketAddr {
@@ -105,6 +131,21 @@ impl SocketAddrExt for SocketAddr {
         }
     }
 
+    fn write_to_user_limited(
+        &self,
+        addr: UserPtr<sockaddr>,
+        max_len: socklen_t,
+    ) -> LinuxResult<socklen_t> {
+        if addr.is_null() {
+            return Err(LinuxError::EINVAL);
+        }
+
+        match self {
+            SocketAddr::V4(v4) => v4.write_to_user_limited(addr, max_len),
+            SocketAddr::V6(v6) => v6.write_to_user_limited(addr, max_len),
+        }
+    }
+
     /// Gets the address family of the [`SocketAddr`].
     ///
     /// Returns `AF_INET` for IPv4 addresses or `AF_INET6` for IPv6 addresses.
@@ -147,6 +188,14 @@ impl SocketAddrExt for SocketAddrV4 {
 
     /// Writes the `SocketAddrV4` to user space.
     fn write_to_user(&self, addr: UserPtr<sockaddr>) -> LinuxResult<socklen_t> {
+        self.write_to_user_limited(addr, size_of::<sockaddr_in>() as socklen_t)
+    }
+
+    fn write_to_user_limited(
+        &self,
+        addr: UserPtr<sockaddr>,
+        max_len: socklen_t,
+    ) -> LinuxResult<socklen_t> {
         if addr.is_null() {
             return Err(LinuxError::EINVAL);
         }
@@ -165,9 +214,7 @@ impl SocketAddrExt for SocketAddrV4 {
                 len as usize,
             )
         };
-        addr.write_bytes(bytes)?;
-
-        Ok(len)
+        write_sockaddr_bytes(addr, bytes, len, max_len)
     }
 
     /// Gets the address family for [`SocketAddrV4`].
@@ -202,6 +249,14 @@ impl SocketAddrExt for SocketAddrV6 {
     }
     /// Writes the `SocketAddrV6` to user space.
     fn write_to_user(&self, addr: UserPtr<sockaddr>) -> LinuxResult<socklen_t> {
+        self.write_to_user_limited(addr, size_of::<sockaddr_in6>() as socklen_t)
+    }
+
+    fn write_to_user_limited(
+        &self,
+        addr: UserPtr<sockaddr>,
+        max_len: socklen_t,
+    ) -> LinuxResult<socklen_t> {
         if addr.is_null() {
             return Err(LinuxError::EINVAL);
         }
@@ -224,9 +279,7 @@ impl SocketAddrExt for SocketAddrV6 {
                 len as usize,
             )
         };
-        addr.write_bytes(bytes)?;
-
-        Ok(len)
+        write_sockaddr_bytes(addr, bytes, len, max_len)
     }
 
     /// Gets the address family for [`SocketAddrV6`].
@@ -356,6 +409,14 @@ impl SocketAddrExt for UnixAddr {
     }
 
     fn write_to_user(&self, addr: UserPtr<sockaddr>) -> LinuxResult<socklen_t> {
+        self.write_to_user_limited(addr, size_of::<sockaddr_un>() as socklen_t)
+    }
+
+    fn write_to_user_limited(
+        &self,
+        addr: UserPtr<sockaddr>,
+        max_len: socklen_t,
+    ) -> LinuxResult<socklen_t> {
         if addr.is_null() {
             return Err(LinuxError::EINVAL);
         }
@@ -408,9 +469,7 @@ impl SocketAddrExt for UnixAddr {
                 len as usize,
             )
         };
-        addr.write_bytes(bytes)?;
-
-        Ok(len)
+        write_sockaddr_bytes(addr, bytes, len, max_len)
     }
 
     fn family(&self) -> u16 {

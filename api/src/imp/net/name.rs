@@ -7,14 +7,14 @@ use crate::{
     socket::SocketAddrExt,
 };
 
-fn validate_input_addrlen(addrlen: UserPtr<socklen_t>) -> LinuxResult<()> {
+fn read_input_addrlen(addrlen: UserPtr<socklen_t>) -> LinuxResult<socklen_t> {
     let input_len = *addrlen.get_as_mut()?;
     if input_len > i32::MAX as socklen_t {
         // 中文注释：用户传入的 socklen_t 可能来自负数，例如 `(socklen_t)-1`。
         // Linux 在 `getpeername()`/`getsockname()` 里会把这种情况当成 `EINVAL`。
         return Err(LinuxError::EINVAL);
     }
-    Ok(())
+    Ok(input_len)
 }
 
 fn write_addrlen(addrlen: UserPtr<socklen_t>, value: socklen_t) -> LinuxResult<()> {
@@ -28,13 +28,13 @@ pub fn sys_getsockname(
     addr: UserPtr<sockaddr>,
     addrlen: UserPtr<socklen_t>,
 ) -> LinuxResult<isize> {
-    validate_input_addrlen(addrlen)?;
+    let input_len = read_input_addrlen(addrlen)?;
     // Try UnixSocket first
     if let Ok(unix_sock) = UnixSocket::from_fd(fd) {
         let local_addr = unix_sock.bound_addr.lock().clone();
         if let Some(unix_addr) = local_addr {
             debug!("sys_getsockname <= fd: {}, unix_addr: {:?}", fd, unix_addr);
-            let written_len = unix_addr.write_to_user(addr)?;
+            let written_len = unix_addr.write_to_user_limited(addr, input_len)?;
             write_addrlen(addrlen, written_len)?;
             return Ok(0);
         }
@@ -45,9 +45,7 @@ pub fn sys_getsockname(
     // Fall back to Socket (Tcp/Udp)
     let socket = Socket::from_fd(fd)?;
     let local_addr = socket.local_addr()?;
-    debug!("sys_getsockname <= fd: {}, addr: {:?}", fd, local_addr);
-
-    let written_len = local_addr.write_to_user(addr)?;
+    let written_len = local_addr.write_to_user_limited(addr, input_len)?;
     write_addrlen(addrlen, written_len)?;
     Ok(0)
 }
@@ -57,13 +55,13 @@ pub fn sys_getpeername(
     addr: UserPtr<sockaddr>,
     addrlen: UserPtr<socklen_t>,
 ) -> LinuxResult<isize> {
-    validate_input_addrlen(addrlen)?;
+    let input_len = read_input_addrlen(addrlen)?;
     // Try UnixSocket first
     if let Ok(unix_sock) = UnixSocket::from_fd(fd) {
         let peer_addr = unix_sock.peer_addr.lock().clone();
         if let Some(unix_addr) = peer_addr {
             debug!("sys_getpeername <= fd: {}, unix_addr: {:?}", fd, unix_addr);
-            let written_len = unix_addr.write_to_user(addr)?;
+            let written_len = unix_addr.write_to_user_limited(addr, input_len)?;
             write_addrlen(addrlen, written_len)?;
             return Ok(0);
         }
@@ -74,8 +72,7 @@ pub fn sys_getpeername(
     // Fall back to Socket (Tcp/Udp)
     let socket = Socket::from_fd(fd)?;
     let peer_addr = socket.peer_addr()?;
-    debug!("sys_getpeername <= fd: {}, addr: {:?}", fd, peer_addr);
-    let written_len = peer_addr.write_to_user(addr)?;
+    let written_len = peer_addr.write_to_user_limited(addr, input_len)?;
     write_addrlen(addrlen, written_len)?;
 
     Ok(0)

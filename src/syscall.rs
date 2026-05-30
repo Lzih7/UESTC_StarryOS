@@ -447,6 +447,13 @@ fn handle_syscall_impl(tf: &mut TrapFrame, sysno: Sysno) -> LinuxResult<isize> {
             tf.arg4().into(),
             tf.arg5() as _,
         ),
+        Sysno::sendmsg => sys_sendmsg(tf.arg0() as _, tf.arg1().into(), tf.arg2() as _),
+        Sysno::sendmmsg => sys_sendmmsg(
+            tf.arg0() as _,
+            tf.arg1().into(),
+            tf.arg2() as _,
+            tf.arg3() as _,
+        ),
         Sysno::recvfrom => sys_recvfrom(
             tf.arg0() as _,
             tf.arg1().into(),
@@ -455,12 +462,20 @@ fn handle_syscall_impl(tf: &mut TrapFrame, sysno: Sysno) -> LinuxResult<isize> {
             tf.arg4().into(),
             tf.arg5().into(),
         ),
+        Sysno::recvmsg => sys_recvmsg(tf.arg0() as _, tf.arg1().into(), tf.arg2() as _),
+        Sysno::recvmmsg => sys_recvmmsg(
+            tf.arg0() as _,
+            tf.arg1().into(),
+            tf.arg2() as _,
+            tf.arg3() as _,
+            tf.arg4().into(),
+        ),
         Sysno::getsockopt => sys_getsockopt(
             tf.arg0() as _,
             tf.arg1() as _,
             tf.arg2() as _,
             tf.arg3().into(),
-            tf.arg4() as _,
+            tf.arg4().into(),
         ),
         Sysno::setsockopt => sys_setsockopt(
             tf.arg0() as _,

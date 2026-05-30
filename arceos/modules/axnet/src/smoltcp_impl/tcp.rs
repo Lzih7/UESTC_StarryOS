@@ -1,9 +1,10 @@
 use core::cell::UnsafeCell;
 use core::net::SocketAddr;
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::time::Duration;
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use axerrno::{AxError, AxResult, ax_err, ax_err_type};
-use axhal::time::current_ticks;
+use axhal::time::{ticks_to_nanos, wall_time};
 use axio::{PollState, Read, Write};
 use axsync::Mutex;
 
@@ -44,6 +45,9 @@ pub struct TcpSocket {
     peer_addr: UnsafeCell<IpEndpoint>,
     nonblock: AtomicBool,
     reuse_addr: AtomicBool,
+    recv_buf_size: AtomicUsize,
+    send_buf_size: AtomicUsize,
+    recv_timeout_ns: AtomicU64,
 }
 
 unsafe impl Sync for TcpSocket {}
@@ -58,6 +62,9 @@ impl TcpSocket {
             peer_addr: UnsafeCell::new(UNSPECIFIED_ENDPOINT),
             nonblock: AtomicBool::new(false),
             reuse_addr: AtomicBool::new(false),
+            recv_buf_size: AtomicUsize::new(super::TCP_RX_BUF_LEN),
+            send_buf_size: AtomicUsize::new(super::TCP_TX_BUF_LEN),
+            recv_timeout_ns: AtomicU64::new(0),
         }
     }
 
@@ -74,6 +81,9 @@ impl TcpSocket {
             peer_addr: UnsafeCell::new(peer_addr),
             nonblock: AtomicBool::new(false),
             reuse_addr: AtomicBool::new(false),
+            recv_buf_size: AtomicUsize::new(super::TCP_RX_BUF_LEN),
+            send_buf_size: AtomicUsize::new(super::TCP_TX_BUF_LEN),
+            recv_timeout_ns: AtomicU64::new(0),
         }
     }
 
@@ -137,6 +147,36 @@ impl TcpSocket {
         self.reuse_addr.store(reuse_addr, Ordering::Release);
     }
 
+    #[inline]
+    pub fn recv_buf_size(&self) -> usize {
+        self.recv_buf_size.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn send_buf_size(&self) -> usize {
+        self.send_buf_size.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn set_recv_buf_size(&self, size: usize) {
+        self.recv_buf_size.store(size, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn set_send_buf_size(&self, size: usize) {
+        self.send_buf_size.store(size, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn recv_timeout_ns(&self) -> u64 {
+        self.recv_timeout_ns.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn set_recv_timeout_ns(&self, timeout_ns: u64) {
+        self.recv_timeout_ns.store(timeout_ns, Ordering::Release);
+    }
+
     /// To get the address pair of the socket.
     ///
     /// Returns the local and remote endpoint pair.
@@ -177,7 +217,6 @@ impl TcpSocket {
             let bound_endpoint = self.bound_endpoint()?;
             info!("bound endpoint: {:?}", bound_endpoint);
             info!("remote endpoint: {:?}", remote_endpoint);
-            warn!("Temporarily net bridge used");
             let iface = if remote_endpoint.addr.as_bytes()[0] == 127 {
                 super::LOOPBACK.get().unwrap()
             } else {
@@ -242,6 +281,11 @@ impl TcpSocket {
     pub fn bind(&self, mut local_addr: SocketAddr) -> AxResult {
         self.update_state(STATE_CLOSED, STATE_CLOSED, || {
             // TODO: check addr is available
+            if local_addr.ip().is_unspecified() {
+                // 中文注释：把用户传入的 `::`/`0.0.0.0` 都统一成 IPv4 wildcard，
+                // 避免监听/getsockname 路径一直保留 IPv6 全零地址，影响 IPv4 测试用例。
+                local_addr = SocketAddr::from(([0, 0, 0, 0], local_addr.port()));
+            }
             if local_addr.port() == 0 {
                 local_addr.set_port(get_ephemeral_port()?);
             }
@@ -263,7 +307,7 @@ impl TcpSocket {
             });
 
             if !self.is_reuse_addr() {
-                SOCKET_SET.bind_check(local_endpoint.addr, local_endpoint.port)?;
+                SOCKET_SET.bind_check(true, local_endpoint.addr, local_endpoint.port)?;
             }
             Ok(())
         })
@@ -398,36 +442,53 @@ impl TcpSocket {
             return ax_err!(NotConnected, "socket recv() failed");
         }
 
-        let expire_at = current_ticks() + ticks;
+        let deadline = wall_time() + Duration::from_nanos(ticks_to_nanos(ticks));
 
         // SAFETY: `self.handle` should be initialized in a connected socket.
         let handle = unsafe { self.handle.get().read().unwrap() };
-        self.block_on(|| {
+        if self.is_nonblocking() {
             SOCKET_SET.with_socket_mut::<tcp::Socket, _, _>(handle, |socket| {
                 if socket.recv_queue() > 0 {
-                    // data available
-                    // TODO: use socket.recv(|buf| {...})
                     let len = socket
                         .recv_slice(buf)
                         .map_err(|_| ax_err_type!(BadState, "socket recv() failed"))?;
                     Ok(len)
                 } else if !socket.is_active() {
-                    // not open
                     ax_err!(ConnectionRefused, "socket recv() failed")
                 } else if !socket.may_recv() {
-                    // connection closed
                     Ok(0)
                 } else {
-                    // no more data
-                    if current_ticks() > expire_at {
-                        // TODO:timeout
+                    Err(AxError::WouldBlock)
+                }
+            })
+        } else {
+            loop {
+                SOCKET_SET.poll_interfaces();
+                let result = SOCKET_SET.with_socket_mut::<tcp::Socket, _, _>(handle, |socket| {
+                    if socket.recv_queue() > 0 {
+                        let len = socket
+                            .recv_slice(buf)
+                            .map_err(|_| ax_err_type!(BadState, "socket recv() failed"))?;
+                        Ok(len)
+                    } else if !socket.is_active() {
+                        ax_err!(ConnectionRefused, "socket recv() failed")
+                    } else if !socket.may_recv() {
+                        Ok(0)
+                    } else if wall_time() >= deadline {
+                        // 中文注释：这里要在“当前无数据”分支直接检查截止时间，
+                        // 否则阻塞接收会一直循环 `WouldBlock`，永远不会超时。
                         Err(AxError::Unsupported)
                     } else {
                         Err(AxError::WouldBlock)
                     }
+                });
+                match result {
+                    Ok(value) => return Ok(value),
+                    Err(AxError::WouldBlock) => axtask::yield_now(),
+                    Err(e) => return Err(e),
                 }
-            })
-        })
+            }
+        }
     }
 
     /// Transmits data in the given buffer.

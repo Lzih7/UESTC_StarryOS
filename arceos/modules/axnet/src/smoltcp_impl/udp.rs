@@ -1,8 +1,9 @@
 use core::net::SocketAddr;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::time::Duration;
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use axerrno::{AxError, AxResult, ax_err, ax_err_type};
-use axhal::time::current_ticks;
+use axhal::time::{ticks_to_nanos, wall_time};
 use axio::{PollState, Read, Write};
 use axsync::Mutex;
 use spin::RwLock;
@@ -21,6 +22,9 @@ pub struct UdpSocket {
     peer_addr: RwLock<Option<IpEndpoint>>,
     nonblock: AtomicBool,
     reuse_addr: AtomicBool,
+    recv_buf_size: AtomicUsize,
+    send_buf_size: AtomicUsize,
+    recv_timeout_ns: AtomicU64,
 }
 
 impl UdpSocket {
@@ -35,6 +39,9 @@ impl UdpSocket {
             peer_addr: RwLock::new(None),
             nonblock: AtomicBool::new(false),
             reuse_addr: AtomicBool::new(false),
+            recv_buf_size: AtomicUsize::new(super::UDP_RX_BUF_LEN),
+            send_buf_size: AtomicUsize::new(super::UDP_TX_BUF_LEN),
+            recv_timeout_ns: AtomicU64::new(0),
         }
     }
 
@@ -97,6 +104,36 @@ impl UdpSocket {
         self.reuse_addr.store(reuse_addr, Ordering::Release);
     }
 
+    #[inline]
+    pub fn recv_buf_size(&self) -> usize {
+        self.recv_buf_size.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn send_buf_size(&self) -> usize {
+        self.send_buf_size.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn set_recv_buf_size(&self, size: usize) {
+        self.recv_buf_size.store(size, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn set_send_buf_size(&self, size: usize) {
+        self.send_buf_size.store(size, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn recv_timeout_ns(&self) -> u64 {
+        self.recv_timeout_ns.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn set_recv_timeout_ns(&self, timeout_ns: u64) {
+        self.recv_timeout_ns.store(timeout_ns, Ordering::Release);
+    }
+
     /// Binds an unbound socket to the given address and port.
     ///
     /// It's must be called before [`send_to`](Self::send_to) and
@@ -104,6 +141,12 @@ impl UdpSocket {
     pub fn bind(&self, mut local_addr: SocketAddr) -> AxResult {
         let mut self_local_addr = self.local_addr.write();
 
+        if local_addr.ip().is_unspecified() {
+            // 中文注释：用户态常会把 `::` 当成“任意地址”传进来，
+            // 但当前测试环境实际只走 IPv4 loopback。这里统一收敛成 `0.0.0.0`，
+            // 避免 `getsockname()` 和后续本地端点记录持续带着 IPv6 全零地址。
+            local_addr = SocketAddr::from(([0, 0, 0, 0], local_addr.port()));
+        }
         if local_addr.port() == 0 {
             local_addr.set_port(get_ephemeral_port()?);
         }
@@ -119,7 +162,7 @@ impl UdpSocket {
 
         if !self.is_reuse_addr() {
             // Check if the address is already in use
-            SOCKET_SET.bind_check(local_endpoint.addr, local_endpoint.port)?;
+            SOCKET_SET.bind_check(false, local_endpoint.addr, local_endpoint.port)?;
         }
 
         SOCKET_SET.with_socket_mut::<udp::Socket, _, _>(self.handle, |socket| {
@@ -156,18 +199,51 @@ impl UdpSocket {
     ///
     /// It will return [`Err(Timeout)`](AxError::Timeout) if expired.
     pub fn recv_from_timeout(&self, buf: &mut [u8], ticks: u64) -> AxResult<(usize, SocketAddr)> {
-        let expire_at = current_ticks() + ticks;
-        self.recv_impl(|socket| match socket.recv_slice(buf) {
-            Ok((len, meta)) => Ok((len, into_core_sockaddr(meta.endpoint))),
-            Err(_) => {
-                if current_ticks() > expire_at {
-                    // TODO:timeout
-                    Err(AxError::Unsupported)
+        if self.local_addr.read().is_none() {
+            return ax_err!(NotConnected, "socket send() failed");
+        }
+
+        let deadline = wall_time() + Duration::from_nanos(ticks_to_nanos(ticks));
+
+        if self.is_nonblocking() {
+            SOCKET_SET.with_socket_mut::<udp::Socket, _, _>(self.handle, |socket| {
+                if !socket.is_open() {
+                    ax_err!(NotConnected, "socket recv() failed")
+                } else if socket.can_recv() {
+                    socket
+                        .recv_slice(buf)
+                        .map(|(len, meta)| (len, into_core_sockaddr(meta.endpoint)))
+                        .map_err(|_| ax_err_type!(BadState, "socket recv_from() failed"))
                 } else {
                     Err(AxError::WouldBlock)
                 }
+            })
+        } else {
+            loop {
+                SOCKET_SET.poll_interfaces();
+                let result = SOCKET_SET.with_socket_mut::<udp::Socket, _, _>(self.handle, |socket| {
+                    if !socket.is_open() {
+                        ax_err!(NotConnected, "socket recv() failed")
+                    } else if socket.can_recv() {
+                        socket
+                            .recv_slice(buf)
+                            .map(|(len, meta)| (len, into_core_sockaddr(meta.endpoint)))
+                            .map_err(|_| ax_err_type!(BadState, "socket recv_from() failed"))
+                    } else if wall_time() >= deadline {
+                        // 中文注释：旧实现把超时判断放在 `recv_slice()` 失败之后，
+                        // 队列一直为空时永远走不到这里，导致阻塞接收不会超时返回。
+                        Err(AxError::Unsupported)
+                    } else {
+                        Err(AxError::WouldBlock)
+                    }
+                });
+                match result {
+                    Ok(value) => return Ok(value),
+                    Err(AxError::WouldBlock) => axtask::yield_now(),
+                    Err(e) => return Err(e),
+                }
             }
-        })
+        }
     }
 
     /// Receives a single datagram message on the socket, without removing it from
@@ -191,6 +267,17 @@ impl UdpSocket {
 
         if self.local_addr.read().is_none() {
             self.bind(into_core_sockaddr(UNSPECIFIED_ENDPOINT))?;
+        }
+
+        let mut self_local_addr = self.local_addr.write();
+        if let Some(local_addr) = self_local_addr.as_mut()
+            && is_unspecified(local_addr.addr)
+            && addr.ip().is_loopback()
+        {
+            // 中文注释：Linux 上回环 UDP `connect()` 之后，`getsockname()`
+            // 通常会拿到真实的 `127.0.0.1:ephemeral`。这里仅修正内核缓存的
+            // 本地地址展示语义，不改底层 bind 路径，避免再次影响真实收发。
+            local_addr.addr = smoltcp::wire::IpAddress::v4(127, 0, 0, 1);
         }
 
         *self_peer_addr = Some(from_core_sockaddr(addr));

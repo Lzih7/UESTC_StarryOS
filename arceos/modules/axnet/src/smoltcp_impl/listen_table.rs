@@ -80,7 +80,10 @@ impl ListenTable {
 
     pub fn can_accept(&self, port: u16) -> AxResult<bool> {
         if let Some(entry) = self.tcp[port as usize].lock().deref() {
-            Ok(entry.syn_queue.iter().any(|&handle| is_connected(handle)))
+            Ok(entry
+                .syn_queue
+                .iter()
+                .any(|&handle| !matches!(get_state(handle), State::Listen | State::SynReceived)))
         } else {
             ax_err!(InvalidInput, "socket accept() failed: not listen")
         }
@@ -94,13 +97,6 @@ impl ListenTable {
                 .enumerate()
                 .find_map(|(idx, &handle)| is_connected(handle).then(|| idx))
                 .ok_or(AxError::WouldBlock)?; // wait for connection
-            if idx > 0 {
-                warn!(
-                    "slow SYN queue enumeration: index = {}, len = {}!",
-                    idx,
-                    syn_queue.len()
-                );
-            }
             let handle = syn_queue.swap_remove_front(idx).unwrap();
             // If the connection is reset, return ConnectionReset error
             // Otherwise, return the handle and the address tuple
@@ -116,27 +112,26 @@ impl ListenTable {
 
     pub fn incoming_tcp_packet(
         &self,
-        src: IpEndpoint,
+        _src: IpEndpoint,
         dst: IpEndpoint,
         sockets: &mut SocketSet<'_>,
     ) {
-        if let Some(entry) = self.tcp[dst.port as usize].lock().deref_mut() {
+        let mut entry_guard = self.tcp[dst.port as usize].lock();
+        let Some(entry) = entry_guard.deref_mut() else {
+            return;
+        };
+        {
             if !entry.can_accept(dst.addr) {
                 // not listening on this address
                 return;
             }
             if entry.syn_queue.len() >= LISTEN_QUEUE_SIZE {
                 // SYN queue is full, drop the packet
-                warn!("SYN queue overflow!");
                 return;
             }
             let mut socket = SocketSetWrapper::new_tcp_socket();
             if socket.listen(entry.listen_endpoint).is_ok() {
                 let handle = sockets.add(socket);
-                debug!(
-                    "TCP socket {}: prepare for connection {} -> {}",
-                    handle, src, entry.listen_endpoint
-                );
                 entry.syn_queue.push_back(handle);
             }
         }
@@ -161,4 +156,8 @@ fn get_addr_tuple(handle: SocketHandle) -> (IpEndpoint, IpEndpoint) {
             socket.remote_endpoint().unwrap(),
         )
     })
+}
+
+fn get_state(handle: SocketHandle) -> State {
+    SOCKET_SET.with_socket::<tcp::Socket, _, _>(handle, |socket| socket.state())
 }

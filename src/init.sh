@@ -484,6 +484,125 @@ run_ltp() {
     echo "#### OS COMP TEST GROUP END ltp-$1 ####"
 }
 
+is_supported_other_selector() {
+    case "$1" in
+        other|glibc-pthread_cancel|cyclictest-glibc|cyclictest-musl|iozone-glibc|iozone-musl|iperf-glibc|iperf-musl|lmbench-glibc|lmbench-musl|netperf-glibc|netperf-musl)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+run_one_other_suite() {
+    local runtime="$1"
+    local suite="$2"
+
+    case "$suite" in
+        cyclictest)
+            cd "/$runtime"
+            timeout 120 ./cyclictest_testcode.sh
+            ;;
+        iperf)
+            cd "/$runtime"
+            timeout 180 ./iperf_testcode.sh
+            ;;
+        netperf)
+            cd "/$runtime"
+            timeout 180 ./netperf_testcode.sh
+            ;;
+        iozone)
+            cd /tmp
+            # 中文注释：`iozone_testcode.sh` 依赖当前目录里的 `busybox/iozone` 名字，
+            # 这里按目标 runtime 临时重建软链接，便于单独调某一项。
+            ln -v -sf /musl/busybox busybox
+            ln -v -sf "/$runtime/iozone" iozone
+            timeout 300 "/$runtime/iozone_testcode.sh"
+            ;;
+        lmbench)
+            cd "/$runtime"
+            prepare_lmbench_hello "/$runtime"
+            timeout 300 ./lmbench_testcode.sh
+            ;;
+        *)
+            echo "unsupported other suite: $suite"
+            return 1
+            ;;
+    esac
+}
+
+run_selected_other_tests() {
+    local selector
+    local runtime
+    local suite
+
+    for selector in $LTP_CASES; do
+        if [[ "$selector" == "other" ]]; then
+            run_other_tests
+            continue
+        fi
+
+        if [[ "$selector" == "glibc-pthread_cancel" ]]; then
+            cd /glibc
+            timeout 60 ./entry-static.exe pthread_cancel
+            continue
+        fi
+
+        suite="${selector%-*}"
+        runtime="${selector##*-}"
+        run_one_other_suite "$runtime" "$suite"
+    done
+}
+
+cleanup_background_test_processes() {
+    # 中文注释：测试盘里的 `iperf3`/`netserver` 会自己 daemon 化，
+    # `hackbench` 也可能因为脚本异常提前返回而残留。这里在非 LTP
+    # 测试切换点统一扫一遍 `/proc/<pid>/stat`，把这些已知长活进程清掉，
+    # 避免端口被前一轮污染，也避免整套测试跑完后 guest 迟迟不退出。
+    local target
+    local stat_file
+    local line
+    local pid
+
+    for target in hackbench iperf3 netserver; do
+        for stat_file in /proc/[0-9]*/stat; do
+            [ -r "$stat_file" ] || continue
+            IFS= read -r line < "$stat_file" || continue
+            case "$line" in
+                *"($target)"*)
+                    pid=${stat_file#/proc/}
+                    pid=${pid%%/*}
+                    kill -9 "$pid" 2>/dev/null || true
+                    ;;
+            esac
+        done
+    done
+}
+
+prepare_lmbench_hello() {
+    local runtime_dir="$1"
+    local hello_path="$runtime_dir/hello"
+
+    # 中文注释：lmbench 打包进 guest 的 `hello` 不是 ELF，而是宿主侧生成的
+    # 文本包装文件，内容里还带 `/code/...` 绝对路径。这里统一把 `/$runtime/hello`
+    # 和 `/tmp/hello` 都改写成标准 shebang 脚本，这样：
+    # 1. `lat_proc exec` 可以直接执行 `/tmp/hello`
+    # 2. `cp hello /tmp` 之后，`lat_proc shell` 也不会再把 `/tmp/hello` 覆盖回
+    #    无法执行的纯文本版本。
+    cat >"$hello_path" <<EOF
+#!/bin/sh
+exec $runtime_dir/lmbench_all hello "\$@"
+EOF
+    chmod +x "$hello_path"
+
+    cat >/tmp/hello <<EOF
+#!/bin/sh
+exec $runtime_dir/lmbench_all hello "\$@"
+EOF
+    chmod +x /tmp/hello
+}
+
 run_other_tests() {
     # 中文注释：这里收拢非 LTP 的通用测试组，便于通过 `make other`
     # 单独验证 basic/lua/busybox/libctest/libcbench/iozone/lmbench。
@@ -510,16 +629,22 @@ run_other_tests() {
     timeout 60 ./libcbench_testcode.sh
     # 中文注释：这几类之前没有放进总入口，先直接接入现有评测流程。
     timeout 120 ./cyclictest_testcode.sh
+    cleanup_background_test_processes
     timeout 180 ./iperf_testcode.sh
+    cleanup_background_test_processes
     timeout 180 ./netperf_testcode.sh
+    cleanup_background_test_processes
 
     cd /glibc
     timeout 60 ./libctest_testcode.sh
     timeout 60 ./libcbench_testcode.sh
     # 中文注释：glibc 侧和 musl 保持一致，避免判题只看到一边结果。
     timeout 120 ./cyclictest_testcode.sh
+    cleanup_background_test_processes
     timeout 180 ./iperf_testcode.sh
+    cleanup_background_test_processes
     timeout 180 ./netperf_testcode.sh
+    cleanup_background_test_processes
 
     cd /tmp
     ln -v -s /musl/busybox busybox
@@ -527,18 +652,31 @@ run_other_tests() {
     timeout 300 /musl/iozone_testcode.sh
     ln -v -s /glibc/iozone iozone
     timeout 300 /glibc/iozone_testcode.sh
+    cleanup_background_test_processes
 
     # 中文注释：lmbench 测试太慢（enough机制导致迭代次数过多），暂时跳过
-    # cd /musl
-    # timeout 300 ./lmbench_testcode.sh
-    # cd /glibc
-    # timeout 300 ./lmbench_testcode.sh
+    cd /musl
+    prepare_lmbench_hello /musl
+    timeout 300 ./lmbench_testcode.sh
+    cd /glibc
+    prepare_lmbench_hello /glibc
+    timeout 300 ./lmbench_testcode.sh
 }
 
-# 如果 CASES=other 或调试专用的 glibc-pthread_cancel，就只跑 non-LTP 这组。
-if [[ "$LTP_CASES" == "other" || "$LTP_CASES" == "glibc-pthread_cancel" ]]; then
-    run_other_tests
-    exit 0
+# 中文注释：支持把 non-LTP 记分项按名字单独跑，避免 `CASES=other`
+# 每次都把整套 cyclictest/iperf/netperf/iozone/lmbench 全跑一遍。
+if [[ -n "$LTP_CASES" ]]; then
+    only_other_cases=1
+    for selector in $LTP_CASES; do
+        if ! is_supported_other_selector "$selector"; then
+            only_other_cases=0
+            break
+        fi
+    done
+    if [[ $only_other_cases -eq 1 ]]; then
+        run_selected_other_tests
+        exit 0
+    fi
 fi
 
 # 如果指定了明确的 LTP 测项，就只跑这部分，不再继续后面的通用测试。

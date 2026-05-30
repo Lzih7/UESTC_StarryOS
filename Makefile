@@ -7,7 +7,7 @@ LA_LIBGCC_S_SO = /opt/gcc-13.2.0-loongarch64-linux-gnu/loongarch64-linux-gnu/lib
 
 ARCH ?= riscv64
 MODE ?= release
-LOG ?= warn
+LOG ?= off
 CASES ?=
 RUSTUP_TOOLCHAIN ?= nightly-2025-05-20
 TEST_DISK_RV ?= ./sdcard-rv.img

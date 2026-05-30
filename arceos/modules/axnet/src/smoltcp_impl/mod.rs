@@ -127,18 +127,31 @@ impl<'a> SocketSetWrapper<'a> {
         f(socket)
     }
 
-    pub fn bind_check(&self, addr: IpAddress, _port: u16) -> AxResult {
+    fn bind_addr_conflicts(bound: Option<IpAddress>, req: IpAddress) -> bool {
+        // 中文注释：`0.0.0.0:port` 会占住该端口上的所有本地地址；
+        // 具体地址只与相同地址或 `0.0.0.0` 冲突，不能把整个 IP 都判成冲突。
+        bound.is_none() || req.is_unspecified() || bound == Some(req)
+    }
+
+    pub fn bind_check(&self, is_tcp: bool, addr: IpAddress, port: u16) -> AxResult {
         let mut sockets = self.0.lock();
         for item in sockets.iter_mut() {
             match item.1 {
                 Socket::Tcp(s) => {
+                    if !is_tcp {
+                        continue;
+                    }
                     let local_addr = s.get_bound_endpoint();
-                    if local_addr.addr == Some(addr) {
+                    if local_addr.port == port && Self::bind_addr_conflicts(local_addr.addr, addr) {
                         return Err(AxError::AddrInUse);
                     }
                 }
                 Socket::Udp(s) => {
-                    if s.endpoint().addr == Some(addr) {
+                    if is_tcp {
+                        continue;
+                    }
+                    let endpoint = s.endpoint();
+                    if endpoint.port == port && Self::bind_addr_conflicts(endpoint.addr, addr) {
                         return Err(AxError::AddrInUse);
                     }
                 }

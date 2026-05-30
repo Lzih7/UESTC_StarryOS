@@ -13,12 +13,15 @@ use linux_raw_sys::{
         SOCK_RAW, SOCK_STREAM, sockaddr, socklen_t,
     },
 };
-
 use crate::{
     file::{FileLike, Socket, UnixSocket, set_fd_cloexec},
     ptr::{UserConstPtr, UserPtr, nullable},
     socket::{SocketAddrExt, UnixAddr},
 };
+
+fn write_addrlen(addrlen: UserPtr<socklen_t>, value: socklen_t) -> LinuxResult<()> {
+    addrlen.write_bytes(&value.to_ne_bytes())
+}
 
 fn current_ipv4_addr() -> Option<Ipv4Addr> {
     option_env!("AX_IP").and_then(|ip| ip.parse().ok())
@@ -232,19 +235,19 @@ pub fn sys_accept(
     addr: UserPtr<sockaddr>,
     addrlen: UserPtr<socklen_t>,
 ) -> LinuxResult<isize> {
-    debug!("sys_accept <= fd: {}", fd);
-
     let socket = Socket::from_fd(fd)?;
     let socket = socket.accept()?;
 
-    let remote_addr = socket.local_addr()?;
+    // 中文注释：`accept()` 需要把新连接的对端地址返回给用户态，
+    // 这里之前误用了本地地址，导致用户态看到的客户端地址总是服务端自己。
+    let remote_addr = socket.peer_addr()?;
     let fd = socket.add_to_fd_table().map(|fd| fd as isize)?;
-    debug!("sys_accept => fd: {}, addr: {:?}", fd, remote_addr);
 
     if !addr.is_null() {
-        let len = remote_addr.write_to_user(addr)?;
         if let Some(addrlen) = nullable!(addrlen.get_as_mut())? {
-            *addrlen = len;
+            let input_len = *addrlen;
+            let len = remote_addr.write_to_user_limited(addr, input_len)?;
+            write_addrlen(UserPtr::from(addrlen as *mut socklen_t), len)?;
         }
     }
 

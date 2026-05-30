@@ -8,7 +8,6 @@ use linux_raw_sys::{
     general::{__FD_SETSIZE, __kernel_fd_set, timespec, timeval},
     select_macros::{FD_ISSET, FD_SET, FD_ZERO},
 };
-
 use crate::{
     file::get_file_like,
     ptr::{UserConstPtr, UserPtr, nullable},
@@ -161,15 +160,14 @@ fn do_select(
             return Ok(res as _);
         }
 
-        if res > 0 {
-            return Ok(res as _);
-        }
-
-        axtask::yield_now();
-
+        // 中文注释：`select/pselect` 的超时要在本轮 poll 后立即生效，
+        // 零超时时更不能先 `yield_now()`，否则会把“本应立刻返回 0”
+        // 的探针错误地变成一次可能卡住的调度让出。
         if deadline.is_some_and(|d| wall_time() >= d) {
             return Ok(0);
         }
+
+        axtask::yield_now();
     }
 }
 

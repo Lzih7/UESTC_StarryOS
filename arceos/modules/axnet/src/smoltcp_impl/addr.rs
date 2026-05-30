@@ -29,7 +29,13 @@ pub const fn into_core_sockaddr(addr: IpEndpoint) -> SocketAddr {
 }
 
 pub fn is_unspecified(ip: IpAddress) -> bool {
-    ip.as_bytes() == [0, 0, 0, 0]
+    match ip {
+        // 中文注释：用户态常会把 `::` 当成“任意本地地址”来监听，
+        // 在当前以 IPv4 为主的测试环境里，这里也要把 IPv6 全零地址
+        // 视作未指定地址，否则会把 `:::port` 错判成“只能接 IPv6”。
+        IpAddress::Ipv4(v4) => v4.0 == [0, 0, 0, 0],
+        IpAddress::Ipv6(v6) => v6.0 == [0; 16],
+    }
 }
 
 pub const UNSPECIFIED_IP: IpAddress = IpAddress::v4(0, 0, 0, 0);

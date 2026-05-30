@@ -12,6 +12,13 @@ use crate::{
     ptr::{UserConstPtr, UserPtr, nullable},
 };
 
+fn write_user_buf(buf: UserPtr<u8>, data: &[u8]) -> LinuxResult<()> {
+    if !data.is_empty() {
+        buf.write_bytes(data)?;
+    }
+    Ok(())
+}
+
 fn get_read_file_like(fd: c_int) -> LinuxResult<Arc<dyn FileLike>> {
     let f = get_file_like(fd)?;
     if f.clone().into_any().is::<Directory>() {
@@ -64,14 +71,17 @@ fn write_file_with_offset(file: &File, offset: u64, buf: &[u8], update_pos: bool
 ///
 /// Return the read size if success.
 pub fn sys_read(fd: i32, buf: UserPtr<u8>, len: usize) -> LinuxResult<isize> {
-    let buf = buf.get_as_mut_slice(len)?;
-    debug!(
-        "sys_read <= fd: {}, buf: {:p}, len: {}",
-        fd,
-        buf.as_ptr(),
-        buf.len()
-    );
-    Ok(get_read_file_like(fd)?.read(buf)? as _)
+    debug!("sys_read <= fd: {}, buf: {:?}, len: {}", fd, buf.address(), len);
+    if len == 0 {
+        return Ok(0);
+    }
+
+    // 中文注释：loongarch64/aarch64 这类架构下，内核不能把用户虚拟地址
+    // 直接当成普通 `&mut [u8]` 去写；先读到内核临时缓冲，再统一回写用户态。
+    let mut kernel_buf = vec![0; len];
+    let read = get_read_file_like(fd)?.read(&mut kernel_buf)?;
+    write_user_buf(buf, &kernel_buf[..read])?;
+    Ok(read as _)
 }
 
 fn readv_impl(
@@ -106,13 +116,13 @@ fn readv_impl(
         if iov.iov_len == 0 {
             continue;
         }
-        let buf = UserPtr::<u8>::from(iov.iov_base as usize);
-        let buf = buf.get_as_mut_slice(iov.iov_len as _)?;
-
-        let read = f(buf)?;
+        let user_buf = UserPtr::<u8>::from(iov.iov_base as usize);
+        let mut kernel_buf = vec![0; iov.iov_len as usize];
+        let read = f(&mut kernel_buf)?;
+        write_user_buf(user_buf, &kernel_buf[..read])?;
         ret += read;
 
-        if read < buf.len() {
+        if read < kernel_buf.len() {
             break;
         }
     }
@@ -418,12 +428,17 @@ pub fn sys_pread64(
     len: usize,
     offset: __kernel_off_t,
 ) -> LinuxResult<isize> {
-    let buf = buf.get_as_mut_slice(len)?;
     let f = File::from_fd(fd)?;
     if offset < 0 {
         return Err(LinuxError::EINVAL);
     }
-    let read = f.inner().read_at(buf, offset as _)?;
+    if len == 0 {
+        return Ok(0);
+    }
+
+    let mut kernel_buf = vec![0; len];
+    let read = f.inner().read_at(&mut kernel_buf, offset as _)?;
+    write_user_buf(buf, &kernel_buf[..read])?;
     Ok(read as _)
 }
 

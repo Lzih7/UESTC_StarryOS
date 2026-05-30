@@ -1,25 +1,56 @@
-use axerrno::LinuxResult;
-use linux_raw_sys::net::socklen_t;
+use core::mem::size_of;
 
+use axerrno::LinuxResult;
+use linux_raw_sys::net::{
+    IP_TTL, SO_BINDTODEVICE, SO_BROADCAST, SO_ERROR, SO_RCVBUF, SO_RCVBUFFORCE, SO_RCVTIMEO,
+    SO_RCVTIMEO_NEW, SO_RCVTIMEO_OLD, SO_REUSEADDR, SO_SNDBUF, SO_SNDBUFFORCE, SO_TYPE, SOL_IP,
+    SOL_SOCKET, SOL_TCP, TCP_NODELAY, socklen_t,
+};
+
+use crate::file::{FileLike, Socket};
 use crate::ptr::UserPtr;
+use crate::time::TimeValueLike;
 
 pub fn sys_getsockopt(
     fd: i32,
     level: u32,
     optname: u32,
     optval: UserPtr<u8>,
-    optlen: socklen_t,
+    optlen: UserPtr<socklen_t>,
 ) -> LinuxResult<isize> {
+    let optlen_ref = optlen.get_as_mut()?;
+    let input_len = *optlen_ref;
     debug!(
-        "sys_getsockopt <= fd: {}, level: {}, optname: {}, optval: {:?}, optlen: {}",
+        "sys_getsockopt <= fd: {}, level: {}, optname: {}, optval: {:?}, optlen_ptr: {:?}, input_len: {}",
         fd,
         level,
         optname,
         optval.address(),
-        optlen
+        optlen.address(),
+        input_len
     );
 
-    *optval.cast::<u32>().get_as_mut()? = 0;
+    let value = match (level, optname) {
+        // 中文注释：当前先补齐 `SO_REUSEADDR`，让 iperf/netperf 这类
+        // 会显式设置复用标志的服务端按 Linux 语义走下去。
+        (SOL_SOCKET, SO_REUSEADDR) => Socket::from_fd(fd)?.reuse_addr() as u32,
+        (SOL_SOCKET, SO_TYPE) => Socket::from_fd(fd)?.socket_type(),
+        (SOL_SOCKET, SO_ERROR) => 0,
+        (SOL_SOCKET, SO_BROADCAST) => 0,
+        (SOL_SOCKET, SO_SNDBUF | SO_SNDBUFFORCE) => Socket::from_fd(fd)?.send_buf_size() as u32,
+        (SOL_SOCKET, SO_RCVBUF | SO_RCVBUFFORCE) => Socket::from_fd(fd)?.recv_buf_size() as u32,
+        (SOL_IP, IP_TTL) => 64,
+        _ => 0,
+    };
+    let bytes = value.to_ne_bytes();
+    let full_len = size_of::<u32>() as socklen_t;
+    let copy_len = (input_len as usize).min(bytes.len());
+    // 中文注释：`getsockopt()` 需要把真实结果长度回写给用户态，
+    // 同时只向调用者声明可容纳的那部分缓冲区拷贝数据。
+    if copy_len > 0 {
+        optval.write_bytes(&bytes[..copy_len])?;
+    }
+    optlen.write_bytes(&full_len.to_ne_bytes())?;
     Ok(0)
 }
 
@@ -38,6 +69,35 @@ pub fn sys_setsockopt(
         optval.address(),
         optlen
     );
-
+    match (level as u32, optname as u32) {
+        (SOL_SOCKET, SO_REUSEADDR) => {
+            let reuse_addr = *optval.cast::<u32>().get_as_mut()? != 0;
+            Socket::from_fd(fd)?.set_reuse_addr(reuse_addr);
+        }
+        (SOL_SOCKET, SO_SNDBUF | SO_SNDBUFFORCE) => {
+            let size = *optval.cast::<u32>().get_as_mut()? as usize;
+            Socket::from_fd(fd)?.set_send_buf_size(size);
+        }
+        (SOL_SOCKET, SO_RCVBUF | SO_RCVBUFFORCE) => {
+            let size = *optval.cast::<u32>().get_as_mut()? as usize;
+            Socket::from_fd(fd)?.set_recv_buf_size(size);
+        }
+        (SOL_SOCKET, opt)
+            if opt == SO_RCVTIMEO || opt == SO_RCVTIMEO_OLD || opt == SO_RCVTIMEO_NEW =>
+        {
+            let timeout = *optval
+                .cast::<linux_raw_sys::general::__kernel_sock_timeval>()
+                .get_as_mut()?;
+            let timeout = timeout.try_into_time_value()?;
+            Socket::from_fd(fd)?.set_recv_timeout_ns(timeout.as_nanos() as u64);
+        }
+        (SOL_SOCKET, SO_BROADCAST | SO_BINDTODEVICE) => {}
+        (SOL_IP, IP_TTL) => {
+            let ttl = *optval.cast::<u32>().get_as_mut()? as u8;
+            Socket::from_fd(fd)?.set_ip_ttl(ttl);
+        }
+        (SOL_TCP, TCP_NODELAY) => {}
+        _ => {}
+    }
     Ok(0)
 }
