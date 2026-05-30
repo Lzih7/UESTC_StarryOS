@@ -213,6 +213,32 @@ impl SignalInfo {
     pub fn set_code(&mut self, code: i32) {
         self.0.__bindgen_anon_1.__bindgen_anon_1.si_code = code;
     }
+
+    pub fn set_sender_pid(&mut self, pid: u32) {
+        // 中文注释：`kill/tkill/tgkill` 投递到用户态 handler 的 `siginfo_t`
+        // 需要带上发送者 pid，glibc 的线程取消 handler 会用它校验信号来源。
+        unsafe {
+            self.0
+                .__bindgen_anon_1
+                .__bindgen_anon_1
+                ._sifields
+                ._kill
+                ._pid = pid as _;
+        }
+    }
+
+    pub fn set_sender_uid(&mut self, uid: u32) {
+        // 中文注释：和 pid 一样，把发送者 uid 写进 `siginfo_t`，
+        // 避免用户态把这次信号当成来源不可信的请求而忽略。
+        unsafe {
+            self.0
+                .__bindgen_anon_1
+                .__bindgen_anon_1
+                ._sifields
+                ._kill
+                ._uid = uid as _;
+        }
+    }
 }
 
 unsafe impl Send for SignalInfo {}

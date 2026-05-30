@@ -39,7 +39,7 @@ log = "0.4"
 strum_macros = "0.27.1"
 
 [dependencies.axhal]
-git = "https://github.com/oscomp/arceos.git"
+path = "../../arceos/modules/axhal"
 features = ["uspace"]
 
 [dependencies.derive_more]
