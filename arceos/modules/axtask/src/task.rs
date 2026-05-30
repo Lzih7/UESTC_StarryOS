@@ -159,7 +159,10 @@ impl TaskInner {
 
     /// Get a combined string of the task ID and name.
     pub fn id_name(&self) -> alloc::string::String {
-        alloc::format!("Task({}, {:?})", self.id.as_u64(), self.name())
+        // 中文注释：批量回归里曾出现任务退出后在 `core::fmt` 再次 panic 的情况，
+        // 怀疑任务名字符串元数据已被前序现场破坏。这里先只打印稳定的 task id，
+        // 避免日志格式化再次访问可能损坏的名字，把真正的首个异常现场保留下来。
+        alloc::format!("Task({})", self.id.as_u64())
     }
 
     /// Wait for the task to exit, and return the exit code.
@@ -450,9 +453,9 @@ impl TaskInner {
 
 impl fmt::Debug for TaskInner {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        // 中文注释：同样避免 `Debug` 路径去读取任务名，减少退出/销毁阶段的二次 panic。
         f.debug_struct("TaskInner")
             .field("id", &self.id)
-            .field("name", &self.name)
             .field("state", &self.state())
             .finish()
     }

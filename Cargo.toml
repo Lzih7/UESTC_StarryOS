@@ -89,6 +89,7 @@ axprocess.workspace = true
 axsignal.workspace = true
 
 axerrno.workspace = true
+axfs-ng-vfs.workspace = true
 linkme.workspace = true
 linux-raw-sys.workspace = true
 
@@ -104,6 +105,9 @@ axhal = { path = "arceos/modules/axhal" }
 
 [patch.'https://github.com/Starry-Mix-THU/lwext4_rust']
 lwext4_rust = { path = "vendor/lwext4_rust" }
+
+[patch.'https://github.com/Starry-Mix-THU/axsignal.git']
+axsignal = { path = "vendor/axsignal" }
 
 [patch.crates-io]
 # 使用本地 vendor 副本，避免修改后的 vendored crate 继续触发 checksum 校验。

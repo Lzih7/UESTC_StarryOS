@@ -1,7 +1,4 @@
-use core::{
-    ffi::c_int,
-    net::{Ipv4Addr, SocketAddr},
-};
+use core::{ffi::c_int, net::SocketAddr};
 
 use alloc::sync::Arc;
 use axerrno::{LinuxError, LinuxResult};
@@ -43,9 +40,11 @@ impl Socket {
             // diff: must bind before sendto
             Socket::Udp(udpsocket) => {
                 let inner = udpsocket.lock();
-                inner
-                    .bind(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0))
-                    .ok();
+                // 中文注释：UDP `sendto()` 在 Linux 上允许未显式 `bind()` 的 socket
+                // 直接发送，此时内核只需要分配一个临时本地端口，不应强行绑定到
+                // `127.0.0.1`。写死 loopback 会让非回环目的地址落到错误的本地地址，
+                // 最终把 `sendto()` 推到 `ENOTCONN`/路由异常路径。
+                inner.bind(SocketAddr::from(([0, 0, 0, 0], 0))).ok();
                 Ok(inner.send_to(buf, addr)?)
             }
             Socket::Tcp(_) => Err(LinuxError::EISCONN),

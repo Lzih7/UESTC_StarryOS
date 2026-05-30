@@ -11,7 +11,10 @@ use starry_core::{
     task::StarryTaskExt,
 };
 
-use crate::ptr::{UserConstPtr, nullable};
+use crate::{
+    file::{FD_CLOEXEC_TABLE, close_file_like},
+    ptr::{UserConstPtr, nullable},
+};
 
 fn check_exec_permission(mode: NodePermission, uid: u32, gid: u32, euid: u32, egid: u32) -> LinuxResult<()> {
     let mode_bits = mode.bits();
@@ -121,7 +124,16 @@ pub fn sys_execve(
     curr.set_name(name);
     *ext.process_data().exe_path.write() = path;
 
-    // TODO: fd close-on-exec
+    // 中文注释：`execve()` 成功后要关闭所有带 `FD_CLOEXEC` 的 fd。
+    // 否则像 pipe 这类仅靠“对端全部关闭”才能结束的场景，会把旧程序持有的端点泄漏到新程序里。
+    let cloexec_fds = FD_CLOEXEC_TABLE
+        .read()
+        .iter()
+        .copied()
+        .collect::<Vec<_>>();
+    for fd in cloexec_fds {
+        close_file_like(fd)?;
+    }
 
     tf.set_ip(entry_point.as_usize());
     tf.set_sp(user_stack_base.as_usize());

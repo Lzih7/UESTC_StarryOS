@@ -129,7 +129,14 @@ fn make_siginfo(signo: u32, code: i32) -> LinuxResult<Option<SignalInfo>> {
         return Ok(None);
     }
     let signo = parse_signo(signo)?;
-    Ok(Some(SignalInfo::new(signo, code)))
+    let mut sig = SignalInfo::new(signo, code);
+    if matches!(code, x if x == SI_USER as i32 || x == SI_TKILL) {
+        let curr = current();
+        let ext = StarryTaskExt::of(&curr);
+        sig.set_sender_pid(ext.thread.process().pid());
+        sig.set_sender_uid(ext.process_data().euid.load(Ordering::SeqCst));
+    }
+    Ok(Some(sig))
 }
 
 pub fn sys_kill(pid: i32, signo: u32) -> LinuxResult<isize> {

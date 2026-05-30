@@ -12,8 +12,10 @@ family = "loongarch64-qemu-virt"
 
 # Base address of the whole physical memory.
 phys-memory-base = 0x8000_0000        # uint
-# Size of the whole physical memory. (16G?)
-phys-memory-size = 0x4000_0000        # uint
+# 中文注释：QEMU loongarch64 virt 在 0x8000_0000 开始的是 highmem。
+# 当运行参数是 `-m 1G` 时，前 256MiB 是 lowmem，其余 768MiB 才映射到 highmem，
+# 所以这里不能按完整 1GiB 计算，否则分配器会错误地把 0xb000_0000 以上当成可用 RAM。
+phys-memory-size = 0x3000_0000        # uint
 # Base physical address of the kernel image.
 kernel-base-paddr = 0x8000_0000       # uint
 

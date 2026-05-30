@@ -1,6 +1,8 @@
 DOCKER ?= zhouzhouyi/os-contest:20260510
 RV_IMG_URL = https://github.com/oscomp/testsuits-for-oskernel/releases/download/pre-20250615/sdcard-rv.img.xz
 LA_IMG_URL = https://github.com/oscomp/testsuits-for-oskernel/releases/download/pre-20250615/sdcard-la.img.xz
+RV_LIBGCC_S_SO = /usr/riscv64-linux-gnu/lib/libgcc_s.so.1
+LA_LIBGCC_S_SO = /opt/gcc-13.2.0-loongarch64-linux-gnu/loongarch64-linux-gnu/lib64/libgcc_s.so.1
 
 
 ARCH ?= riscv64
@@ -21,16 +23,18 @@ DIR := $(notdir $(CURDIR))
 
 ifeq ($(ARCH), riscv64)
 	TEST_DISK := $(TEST_DISK_RV)
+	LIBGCC_S_SO := $(RV_LIBGCC_S_SO)
 	QEMU_ARGS := BUS=mmio
 else ifeq ($(ARCH), loongarch64)
 	TEST_DISK := $(TEST_DISK_LA)
+	LIBGCC_S_SO := $(LA_LIBGCC_S_SO)
 	QEMU_ARGS :=
 else
 	$(error Unsupported ARCH=$(ARCH), expected riscv64 or loongarch64)
 endif
 
 all: kernel
-	# make all 产出两种架构对应的内核文件：kernel-rv 和 kernel-la
+	# make all 仅产出两种架构对应的内核文件：kernel-rv 和 kernel-la。
 
 prepare:
 	@if [ -f cargo_config.toml ]; then \

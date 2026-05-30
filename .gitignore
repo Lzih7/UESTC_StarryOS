@@ -33,3 +33,5 @@ auto-test/*
 !auto-test/analyze_logs.py
 /My_Learning/
 /.idea/
+os_serial_out_la.txt
+os_serial_out_rv.txt

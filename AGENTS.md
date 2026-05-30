@@ -27,7 +27,7 @@ docker run --rm --platform linux/amd64 \
   -v /Users/liubin/work/uestc/oscomp/qinghua_os_project:/code \
   -w /code \
   --privileged \
-  zhouzhouyi/os-contest:20260104 \
+  zhouzhouyi/os-contest:20260510 \
   make rv CASES="bind05 getpeername01" LOG=debug
 ```
 
@@ -39,30 +39,30 @@ After any code change for a specific testcase, validate in Docker in this order:
 - Only after `rv` passes, continue to run `la`.
 
 ```bash
-if [ -n "$(docker ps -q --filter ancestor=zhouzhouyi/os-contest:20260104)" ]; then
-  docker stop $(docker ps -q --filter ancestor=zhouzhouyi/os-contest:20260104)
+if [ -n "$(docker ps -q --filter ancestor=zhouzhouyi/os-contest:20260510)" ]; then
+  docker stop $(docker ps -q --filter ancestor=zhouzhouyi/os-contest:20260510)
 fi
 
 docker run --rm --platform linux/amd64 \
   -v /Users/liubin/work/uestc/qinghua_os_project:/code \
   -w /code \
   --privileged \
-  zhouzhouyi/os-contest:20260104 \
+  zhouzhouyi/os-contest:20260510 \
   make rv CASES="accept01"
 
-if [ -n "$(docker ps -q --filter ancestor=zhouzhouyi/os-contest:20260104)" ]; then
-  docker stop $(docker ps -q --filter ancestor=zhouzhouyi/os-contest:20260104)
+if [ -n "$(docker ps -q --filter ancestor=zhouzhouyi/os-contest:20260510)" ]; then
+  docker stop $(docker ps -q --filter ancestor=zhouzhouyi/os-contest:20260510)
 fi
 
 docker run --rm --platform linux/amd64 \
   -v /Users/liubin/work/uestc/qinghua_os_project:/code \
   -w /code \
   --privileged \
-  zhouzhouyi/os-contest:20260104 \
+  zhouzhouyi/os-contest:20260510 \
   make la CASES="accept01"
 ```
 
-Before each Docker run, check whether there are leftover running `zhouzhouyi/os-contest:20260104` containers and stop them first.
+Before each Docker run, check whether there are leftover running `zhouzhouyi/os-contest:20260510` containers and stop them first.
 
 The testcase must pass on both `riscv64` and `loongarch64` before considering the change acceptable.
 
@@ -73,7 +73,7 @@ docker run --rm --platform linux/amd64 \
   -v /Users/liubin/work/uestc/oscomp/qinghua_os_project:/code \
   -w /code \
   --privileged \
-  zhouzhouyi/os-contest:20260104 \
+  zhouzhouyi/os-contest:20260510 \
   bash -c "make rv_build && make la_build && ls -lh kernel-*"
 ```
 

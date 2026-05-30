@@ -18,7 +18,7 @@ use starry_core::{
 use crate::{
     apply_wipe_on_fork_ranges,
     clone_process_file_mappings,
-    file::FD_TABLE,
+    file::{FD_CLOEXEC_TABLE, FD_TABLE},
     imp::ipc::inherit_proc_shm,
     ptr::UserPtr,
 };
@@ -237,11 +237,20 @@ pub fn sys_clone(
             let mut scope = process_data.scope.write();
             if flags.contains(CloneFlags::FILES) {
                 FD_TABLE.scope_mut(&mut scope).clone_from(&FD_TABLE);
+                FD_CLOEXEC_TABLE
+                    .scope_mut(&mut scope)
+                    .clone_from(&FD_CLOEXEC_TABLE);
             } else {
                 FD_TABLE
                     .scope_mut(&mut scope)
                     .write()
                     .clone_from(&FD_TABLE.read());
+                // 中文注释：`fork()` 后子进程需要继承父进程当前的 cloexec 标记，
+                // 否则后续 `execve()` 无法正确关闭这些 fd，会把 pipe/socket 意外泄漏给新程序。
+                FD_CLOEXEC_TABLE
+                    .scope_mut(&mut scope)
+                    .write()
+                    .clone_from(&FD_CLOEXEC_TABLE.read());
             }
 
             if flags.contains(CloneFlags::FS) {
