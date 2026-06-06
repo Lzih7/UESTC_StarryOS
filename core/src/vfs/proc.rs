@@ -15,7 +15,9 @@ use axtask::current;
 use spin::RwLock;
 
 use crate::{
-    task::{StarryTaskExt, TaskStat, ThreadData, core_pattern, get_thread, processes, set_core_pattern},
+    task::{
+        core_pattern, get_thread, processes, set_core_pattern, StarryTaskExt, TaskStat, ThreadData,
+    },
     vfs::simple::{
         DirMaker, DirMapping, NodeOpsMux, RwFile, SimpleDir, SimpleDirOps, SimpleFile,
         SimpleFileOperation, SimpleFs,
@@ -91,6 +93,13 @@ static SYSVIPC_SHM_SNAPSHOT: RwLock<Vec<u8>> = RwLock::new(Vec::new());
 static SHM_SYSCTL_SHMMAX: RwLock<usize> = RwLock::new(SHM_SYSCTL_SHMMAX_DEFAULT);
 static SHM_SYSCTL_SHMMNI: RwLock<usize> = RwLock::new(SHM_SYSCTL_SHMMNI_DEFAULT);
 static SHM_SYSCTL_SHMALL: RwLock<usize> = RwLock::new(SHM_SYSCTL_SHMALL_DEFAULT);
+
+/// `/proc/sys/fs/pipe-max-size` 默认值，与 Linux PIPE_DEF_BUFFERS(16) × PAGE_SIZE 一致。
+const PIPE_MAX_SIZE_DEFAULT: usize = 65536;
+static PIPE_MAX_SIZE: RwLock<usize> = RwLock::new(PIPE_MAX_SIZE_DEFAULT);
+
+/// `/proc/sys/kernel/domainname` 默认值。
+static DOMAINNAME: RwLock<Vec<u8>> = RwLock::new(Vec::new());
 
 fn proc_sysvipc_shm_snapshot() -> Vec<u8> {
     let snapshot = SYSVIPC_SHM_SNAPSHOT.read();
@@ -238,9 +247,17 @@ struct ThreadDir {
 impl SimpleDirOps<RawMutex> for ThreadDir {
     fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
         Box::new(
-            ["stat", "status", "oom_score_adj", "task", "maps", "mounts", "coredump_filter"]
-                .into_iter()
-                .map(Cow::Borrowed),
+            [
+                "stat",
+                "status",
+                "oom_score_adj",
+                "task",
+                "maps",
+                "mounts",
+                "coredump_filter",
+            ]
+            .into_iter()
+            .map(Cow::Borrowed),
         )
     }
 
@@ -310,7 +327,8 @@ impl SimpleDirOps<RawMutex> for ThreadDir {
             "coredump_filter" => SimpleFile::new(
                 fs,
                 RwFile::new(move |req| {
-                    let Some(proc_data) = thread.process().data::<crate::task::ProcessData>() else {
+                    let Some(proc_data) = thread.process().data::<crate::task::ProcessData>()
+                    else {
                         return Err(VfsError::EBADF);
                     };
                     match req {
@@ -472,7 +490,9 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
                 SimpleFile::new(
                     fs.clone(),
                     RwFile::new(|req| match req {
-                        SimpleFileOperation::Read => Ok(Some(format!("{}\n", core_pattern()).into_bytes())),
+                        SimpleFileOperation::Read => {
+                            Ok(Some(format!("{}\n", core_pattern()).into_bytes()))
+                        }
                         SimpleFileOperation::Write(data) => {
                             let value = str::from_utf8(data)
                                 .ok()
@@ -484,8 +504,61 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
                     }),
                 ),
             );
+            // 中文注释：LTP splice06 会通过 splice() 读写 /proc/sys/kernel/domainname，
+            // 需要一个可读写的字符串 sysctl 伪文件。
+            kernel.add(
+                "domainname",
+                SimpleFile::new(
+                    fs.clone(),
+                    RwFile::new(|req| match req {
+                        SimpleFileOperation::Read => {
+                            let val = DOMAINNAME.read();
+                            if val.is_empty() {
+                                Ok(Some("(none)\n".into()))
+                            } else {
+                                Ok(Some(val.clone()))
+                            }
+                        }
+                        SimpleFileOperation::Write(data) => {
+                            *DOMAINNAME.write() = data.to_vec();
+                            Ok(None)
+                        }
+                    }),
+                ),
+            );
 
             SimpleDir::new_maker(fs.clone(), Arc::new(kernel))
+        });
+
+        // 中文注释：LTP splice06 需要 /proc/sys/fs/pipe-max-size 来测试 splice 读写
+        // proc 文件的能力。提供一个可读写的整数 sysctl 节点。
+        sys.add("fs", {
+            let mut fs_dir = DirMapping::new();
+            fs_dir.add(
+                "pipe-max-size",
+                SimpleFile::new(
+                    fs.clone(),
+                    RwFile::new(|req| match req {
+                        SimpleFileOperation::Read => {
+                            Ok(Some(format!("{}\n", *PIPE_MAX_SIZE.read()).into_bytes()))
+                        }
+                        SimpleFileOperation::Write(data) => {
+                            let text = str::from_utf8(data)
+                                .map_err(|_| VfsError::EINVAL)?
+                                .trim_end();
+                            if text.is_empty() {
+                                return Ok(None);
+                            }
+                            let parsed = text.parse::<usize>().map_err(|_| VfsError::EINVAL)?;
+                            if parsed > 0 {
+                                *PIPE_MAX_SIZE.write() = parsed;
+                            }
+                            Ok(None)
+                        }
+                    }),
+                ),
+            );
+            SimpleDir::new_maker(fs.clone(), Arc::new(fs_dir))
         });
 
         SimpleDir::new_maker(fs.clone(), Arc::new(sys))

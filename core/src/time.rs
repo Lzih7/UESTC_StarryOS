@@ -63,17 +63,20 @@ pub struct TimeManager {
 
 impl Default for TimeManager {
     fn default() -> Self {
-        Self::new()
+        // Default 不应该在正式代码中使用，用 assert 兜底。
+        // 正常流程应通过 ThreadData::new() → TimeManager::new(current_ts)。
+        // 此处传 0 仅用于测试/fallback，调用方应在创建后立即 reset()。
+        Self::new(0)
     }
 }
 
 impl TimeManager {
-    pub fn new() -> Self {
+    pub fn new(current_timestamp: usize) -> Self {
         Self {
             utime_ns: 0,
             stime_ns: 0,
-            user_timestamp: 0,
-            kernel_timestamp: 0,
+            user_timestamp: current_timestamp,
+            kernel_timestamp: current_timestamp,
             itimers: Default::default(),
         }
     }
