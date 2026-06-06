@@ -27,8 +27,8 @@ pub fn sys_sysconf(name: c_int) -> c_long {
         match name as u32 {
             // Page size
             ctypes::_SC_PAGE_SIZE => Ok(PAGE_SIZE_4K),
-            // Number of processors in use
-            ctypes::_SC_NPROCESSORS_ONLN => Ok(axconfig::SMP),
+            // Number of processors configured and in use
+            ctypes::_SC_NPROCESSORS_CONF | ctypes::_SC_NPROCESSORS_ONLN => Ok(axconfig::SMP),
             // Total physical pages
             ctypes::_SC_PHYS_PAGES => Ok(phys_pages),
             // Avaliable physical pages

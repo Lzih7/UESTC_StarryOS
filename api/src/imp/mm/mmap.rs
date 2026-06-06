@@ -17,6 +17,7 @@ use spin::RwLock;
 use starry_core::{task::StarryTaskExt, vfs::dev::append_kmsg_line};
 
 use crate::file::{File, FileLike};
+use crate::ptr::{UserPtr, nullable};
 
 type KernelFileHandle = Arc<Mutex<axfs_ng::File<RawMutex>>>;
 
@@ -911,5 +912,23 @@ pub fn sys_msync(addr: usize, length: usize, flags: u32) -> LinuxResult<isize> {
     }
 
     sync_process_file_mappings(&aspace, ext.thread.process().pid(), addr, end, flags)?;
+    Ok(0)
+}
+
+pub fn sys_get_mempolicy(
+    mode: UserPtr<i32>,
+    nodemask: UserPtr<usize>,
+    maxnode: usize,
+    _addr: usize,
+    _flags: usize,
+) -> LinuxResult<isize> {
+    if let Some(m) = nullable!(mode.get_as_mut())? {
+        *m = 0; // MPOL_DEFAULT
+    }
+    if let Some(mask) = nullable!(nodemask.get_as_mut())? {
+        if maxnode > 0 {
+            *mask = 1; // node 0
+        }
+    }
     Ok(0)
 }

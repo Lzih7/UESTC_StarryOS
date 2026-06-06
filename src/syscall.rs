@@ -279,6 +279,15 @@ fn handle_syscall_impl(tf: &mut TrapFrame, sysno: Sysno) -> LinuxResult<isize> {
         Sysno::munlock => sys_munlock(tf.arg0(), tf.arg1() as _),
         Sysno::madvise => sys_madvise(tf.arg0(), tf.arg1() as _, tf.arg2() as _),
         Sysno::msync => sys_msync(tf.arg0(), tf.arg1() as _, tf.arg2() as _),
+        Sysno::get_mempolicy => sys_get_mempolicy(
+            tf.arg0().into(),
+            tf.arg1().into(),
+            tf.arg2() as _,
+            tf.arg3() as _,
+            tf.arg4() as _,
+        ),
+        Sysno::set_mempolicy => Ok(0),
+        Sysno::mbind => Ok(0),
 
         // task info
         Sysno::getpid => sys_getpid(),
@@ -301,6 +310,13 @@ fn handle_syscall_impl(tf: &mut TrapFrame, sysno: Sysno) -> LinuxResult<isize> {
         Sysno::sched_setaffinity => {
             sys_sched_setaffinity(tf.arg0() as _, tf.arg1() as _, tf.arg2().into())
         }
+        Sysno::sched_getscheduler => sys_sched_getscheduler(tf.arg0() as _),
+        Sysno::sched_setscheduler => sys_sched_setscheduler(
+            tf.arg0() as _,
+            tf.arg1() as _,
+            tf.arg2().into(),
+        ),
+        Sysno::sched_getparam => sys_sched_getparam(tf.arg0() as _, tf.arg1().into()),
         Sysno::getpriority => sys_getpriority(tf.arg0() as _, tf.arg1() as _),
 
         // task ops

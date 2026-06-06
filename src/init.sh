@@ -486,7 +486,7 @@ run_ltp() {
 
 is_supported_other_selector() {
     case "$1" in
-        other|glibc-pthread_cancel|cyclictest-glibc|cyclictest-musl|iozone-glibc|iozone-musl|iperf-glibc|iperf-musl|lmbench-glibc|lmbench-musl|netperf-glibc|netperf-musl)
+        other|glibc-pthread_cancel|cyclictest|cyclictest-glibc|cyclictest-musl|iozone-glibc|iozone-musl|iperf-glibc|iperf-musl|lmbench-glibc|lmbench-musl|netperf-glibc|netperf-musl)
             return 0
             ;;
         *)
@@ -546,6 +546,14 @@ run_selected_other_tests() {
         if [[ "$selector" == "glibc-pthread_cancel" ]]; then
             cd /glibc
             timeout 60 ./entry-static.exe pthread_cancel
+            continue
+        fi
+
+        if [[ "$selector" == "cyclictest" ]]; then
+            # 中文注释：plain `cyclictest` 视为一次把 musl/glibc 两套都跑掉，
+            # 避免后面的 `${selector##*-}` 把 runtime 误解析成 `cyclictest`。
+            run_one_other_suite musl cyclictest
+            run_one_other_suite glibc cyclictest
             continue
         fi
 
@@ -627,24 +635,10 @@ run_other_tests() {
     cd /musl
     timeout 60 ./libctest_testcode.sh
     timeout 60 ./libcbench_testcode.sh
-    # 中文注释：这几类之前没有放进总入口，先直接接入现有评测流程。
-    timeout 120 ./cyclictest_testcode.sh
-    cleanup_background_test_processes
-    timeout 180 ./iperf_testcode.sh
-    cleanup_background_test_processes
-    timeout 180 ./netperf_testcode.sh
-    cleanup_background_test_processes
 
     cd /glibc
     timeout 60 ./libctest_testcode.sh
     timeout 60 ./libcbench_testcode.sh
-    # 中文注释：glibc 侧和 musl 保持一致，避免判题只看到一边结果。
-    timeout 120 ./cyclictest_testcode.sh
-    cleanup_background_test_processes
-    timeout 180 ./iperf_testcode.sh
-    cleanup_background_test_processes
-    timeout 180 ./netperf_testcode.sh
-    cleanup_background_test_processes
 
     cd /tmp
     ln -v -s /musl/busybox busybox
@@ -661,6 +655,22 @@ run_other_tests() {
     cd /glibc
     prepare_lmbench_hello /glibc
     timeout 300 ./lmbench_testcode.sh
+
+    cd /musl
+    timeout 120 ./cyclictest_testcode.sh
+    cleanup_background_test_processes
+    timeout 180 ./iperf_testcode.sh
+    cleanup_background_test_processes
+    timeout 180 ./netperf_testcode.sh
+    cleanup_background_test_processes
+
+    cd /glibc
+    timeout 120 ./cyclictest_testcode.sh
+    cleanup_background_test_processes
+    timeout 180 ./iperf_testcode.sh
+    cleanup_background_test_processes
+    timeout 180 ./netperf_testcode.sh
+    cleanup_background_test_processes
 }
 
 # 中文注释：支持把 non-LTP 记分项按名字单独跑，避免 `CASES=other`

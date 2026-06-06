@@ -1,6 +1,7 @@
 use axerrno::{LinuxError, LinuxResult};
 use axhal::time::TimeValue;
 use axtask::{AxCpuMask, current};
+use core::ffi::c_int;
 use linux_raw_sys::general::{
     __kernel_clockid_t, CLOCK_MONOTONIC, CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME,
     CLOCK_THREAD_CPUTIME_ID, PRIO_PGRP, PRIO_PROCESS, PRIO_USER, TIMER_ABSTIME, timespec,
@@ -116,7 +117,10 @@ pub fn sys_sched_getaffinity(
         .get_as_mut_slice(mask_bytes.len())?
         .copy_from_slice(mask_bytes);
 
-    Ok(0)
+    // 中文注释：Linux 成功返回的是“实际写回的 cpumask 字节数”，不是 0。
+    // 一些用户态程序会据此判断 affinity mask 是否有效；返回 0 会把“成功”
+    // 误读成“没有可用 CPU”，进而在后续解析 CPU 号时直接报 EINVAL。
+    Ok(mask_bytes.len() as isize)
 }
 
 pub fn sys_sched_setaffinity(
@@ -138,8 +142,52 @@ pub fn sys_sched_setaffinity(
     if pid != 0 {
         return Err(LinuxError::EPERM);
     }
-    axtask::set_current_affinity(cpu_mask);
+    if !axtask::set_current_affinity(cpu_mask) {
+        // 中文注释：空 mask 或当前实现无法接受的 affinity，按 Linux 语义返回 EINVAL。
+        return Err(LinuxError::EINVAL);
+    }
 
+    Ok(0)
+}
+
+#[repr(C)]
+pub struct sched_param {
+    sched_priority: c_int,
+}
+
+pub fn sys_sched_getscheduler(pid: i32) -> LinuxResult<isize> {
+    // Only current task is supported
+    if pid != 0 {
+        return Err(LinuxError::EPERM);
+    }
+    Ok(0) // SCHED_OTHER
+}
+
+pub fn sys_sched_setscheduler(
+    pid: i32,
+    policy: i32,
+    param: UserConstPtr<sched_param>,
+) -> LinuxResult<isize> {
+    if pid != 0 {
+        return Err(LinuxError::EPERM);
+    }
+    match policy {
+        1 | 2 | 0 => {} // SCHED_FIFO, SCHED_RR, SCHED_OTHER
+        _ => return Err(LinuxError::EINVAL),
+    }
+    let _param = param.get_as_ref()?;
+    Ok(0)
+}
+
+pub fn sys_sched_getparam(
+    pid: i32,
+    param: UserPtr<sched_param>,
+) -> LinuxResult<isize> {
+    if pid != 0 {
+        return Err(LinuxError::EPERM);
+    }
+    let p = param.get_as_mut()?;
+    p.sched_priority = 0;
     Ok(0)
 }
 
