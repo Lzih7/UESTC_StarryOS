@@ -223,9 +223,7 @@ impl ThreadData {
             signal: ThreadSignalManager::new(proc.signal.clone()),
             current_handler_signo: AtomicU32::new(0),
 
-            time: AssumeSync(RefCell::new(TimeManager::new(
-                monotonic_time_nanos() as usize,
-            ))),
+            time: AssumeSync(RefCell::new(TimeManager::new())),
 
             futex_bitset: AtomicU32::new(0),
 

@@ -63,20 +63,17 @@ pub struct TimeManager {
 
 impl Default for TimeManager {
     fn default() -> Self {
-        // Default 不应该在正式代码中使用，用 assert 兜底。
-        // 正常流程应通过 ThreadData::new() → TimeManager::new(current_ts)。
-        // 此处传 0 仅用于测试/fallback，调用方应在创建后立即 reset()。
-        Self::new(0)
+        Self::new()
     }
 }
 
 impl TimeManager {
-    pub fn new(current_timestamp: usize) -> Self {
+    pub fn new() -> Self {
         Self {
             utime_ns: 0,
             stime_ns: 0,
-            user_timestamp: current_timestamp,
-            kernel_timestamp: current_timestamp,
+            user_timestamp: 0,
+            kernel_timestamp: 0,
             itimers: Default::default(),
         }
     }
@@ -97,6 +94,12 @@ impl TimeManager {
 
     pub fn switch_into_kernel_mode(&mut self, current_timestamp: usize, emitter: impl Fn(Signo)) {
         let now_time_ns = current_timestamp;
+        // 线程首次切换：user_timestamp 尚未初始化，跳过 delta 累计，
+        // 仅将 kernel_timestamp 设置为当前时间，避免把系统启动时间误算为 utime。
+        if self.user_timestamp == 0 {
+            self.kernel_timestamp = now_time_ns;
+            return;
+        }
         // 从用户态陷入内核态时，应统计自上次进入用户态后的用户态运行时间。
         // 这里如果继续减 kernel_timestamp，会把之前的内核态时间重复扣进定时器，
         // 导致 alarm()/setitimer() 的剩余时间偏小。
@@ -110,6 +113,12 @@ impl TimeManager {
 
     pub fn switch_into_user_mode(&mut self, current_timestamp: usize, emitter: impl Fn(Signo)) {
         let now_time_ns = current_timestamp;
+        // 线程首次切换：kernel_timestamp 尚未初始化，跳过 delta 累计，
+        // 仅将 user_timestamp 设置为当前时间，避免把系统启动时间误算为 stime。
+        if self.kernel_timestamp == 0 {
+            self.user_timestamp = now_time_ns;
+            return;
+        }
         let delta = now_time_ns - self.kernel_timestamp;
         self.stime_ns += delta;
         self.user_timestamp = now_time_ns;
@@ -120,6 +129,10 @@ impl TimeManager {
     // TODO: why nobody calls this?
     pub fn switch_from_old_task(&mut self, current_timestamp: usize, emitter: impl Fn(Signo)) {
         let now_time_ns = current_timestamp;
+        if self.kernel_timestamp == 0 {
+            self.kernel_timestamp = now_time_ns;
+            return;
+        }
         let delta = now_time_ns - self.kernel_timestamp;
         self.stime_ns += delta;
         self.kernel_timestamp = now_time_ns;
@@ -130,6 +143,10 @@ impl TimeManager {
     // TODO: why nobody calls this?
     pub fn switch_to_new_task(&mut self, current_timestamp: usize, emitter: impl Fn(Signo)) {
         let now_time_ns = current_timestamp;
+        if self.kernel_timestamp == 0 {
+            self.kernel_timestamp = now_time_ns;
+            return;
+        }
         let delta = now_time_ns - self.kernel_timestamp;
         self.kernel_timestamp = now_time_ns;
         self.update_itimer(ITimerType::Real, delta, &emitter);
