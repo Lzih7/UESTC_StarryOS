@@ -88,6 +88,7 @@ run_ltp() {
 
     all_testcases="
     splice01
+    splice02
     splice03
     splice05
     splice06
