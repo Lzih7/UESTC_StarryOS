@@ -561,6 +561,28 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
             SimpleDir::new_maker(fs.clone(), Arc::new(fs_dir))
         });
 
+        // /proc/sys/vm/drop_caches — 释放可回收内存（init.sh 调用）
+        sys.add("vm", {
+            let mut vm_dir = DirMapping::new();
+            vm_dir.add(
+                "drop_caches",
+                SimpleFile::new(
+                    fs.clone(),
+                    RwFile::new(|req| match req {
+                        SimpleFileOperation::Write(data) => {
+                            // 写 1 释放 page cache，写 2 释放 dentry，写 3 全部释放
+                            // 当前内核主要依赖 init.sh 的 rm -f 做用户态清理；
+                            // 此处接受写入作为兼容接口，未来可扩展内核侧内存回收。
+                            let _ = data;
+                            Ok(None)
+                        }
+                        SimpleFileOperation::Read => Ok(Some(b"0\n".to_vec())),
+                    }),
+                ),
+            );
+            SimpleDir::new_maker(fs.clone(), Arc::new(vm_dir))
+        });
+
         SimpleDir::new_maker(fs.clone(), Arc::new(sys))
     });
 

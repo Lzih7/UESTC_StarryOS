@@ -657,6 +657,12 @@ run_other_tests() {
     prepare_lmbench_hello /glibc
     timeout 300 ./lmbench_testcode.sh
 
+    # 释放 lmbench/iozone 消耗的 tmpfs 内存，为 cyclictest hackbench 预留空间
+    cleanup_background_test_processes
+    rm -f /var/tmp/XXX /var/tmp/lmbench /tmp/hello /tmp/iozone* 2>/dev/null
+    echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
+    sync
+
     cd /musl
     timeout 120 ./cyclictest_testcode.sh
     cleanup_background_test_processes
