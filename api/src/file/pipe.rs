@@ -25,7 +25,7 @@ enum RingBufferStatus {
     Normal,
 }
 
-const RING_BUFFER_SIZE: usize = 32768; // 32 KiB (safe middle ground, avoids splice deadlock)
+const RING_BUFFER_SIZE: usize = 65536; // 64 KiB (must be >= PIPE_MAX to prevent pipe-to-pipe splice deadlock)
 const PIPE_WAIT_SLICE: Duration = Duration::from_millis(100);
 
 struct PipeRingBuffer {
