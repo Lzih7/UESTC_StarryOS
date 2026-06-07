@@ -217,3 +217,34 @@ pub fn sys_getpriority(which: u32, who: u32) -> LinuxResult<isize> {
         _ => Err(LinuxError::EINVAL),
     }
 }
+
+/// LoongArch 版 cyclictest 使用 sched_getattr（而非 sched_getparam）获取调度参数。
+/// 提供最小桩实现，返回 SCHED_OTHER / priority=0。
+pub fn sys_sched_getattr(
+    pid: i32,
+    attr: UserPtr<u8>,
+    size: u32,
+    _flags: u32,
+) -> LinuxResult<isize> {
+    if pid != 0 {
+        return Err(LinuxError::EPERM);
+    }
+    // sched_attr: size(4) + policy(4) + flags(8) + nice(4) + priority(4) + runtime(8) + deadline(8) + period(8) = 48 bytes
+    if size < 48 {
+        return Err(LinuxError::EINVAL);
+    }
+    let zeros = [0u8; 48];
+    attr.write_bytes(&zeros)?;
+    Ok(0)
+}
+
+pub fn sys_sched_setattr(
+    pid: i32,
+    _attr: UserConstPtr<u8>,
+    _flags: u32,
+) -> LinuxResult<isize> {
+    if pid != 0 {
+        return Err(LinuxError::EPERM);
+    }
+    Ok(0)
+}
