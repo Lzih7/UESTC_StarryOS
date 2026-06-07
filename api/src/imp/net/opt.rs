@@ -46,10 +46,10 @@ pub fn sys_getsockopt(
     let full_len = size_of::<u32>() as socklen_t;
     let copy_len = (input_len as usize).min(bytes.len());
     // 对于部分支持的选项（如 TCP_INFO），调用者可能传入大于实际返回值的缓冲区。
-    // 为防止未初始化内存泄漏（如 iperf3 glibc 读取 tcp_info 时出现 Retr=774909488），
-    // 先清零整个用户缓冲区再写入真实值。
+    // 清零整个缓冲区以防止未初始化内存（iperf3 glibc 的 Retr=774909488 即源于此）。
     if input_len as usize > bytes.len() {
-        let _ = optval.write_bytes(&vec![0u8; input_len as usize]);
+        let zero_buf = alloc::vec![0u8; input_len as usize];
+        let _ = optval.write_bytes(&zero_buf);
     }
     if copy_len > 0 {
         optval.write_bytes(&bytes[..copy_len])?;
