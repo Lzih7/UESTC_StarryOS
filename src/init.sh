@@ -83,9 +83,9 @@ run_ltp() {
     export LTP_DEV_FS_TYPE=tmpfs
     export LTP_SINGLE_FS_TYPE=tmpfs
 
-# ignore splice02
     all_testcases="
     splice01
+    splice02
     splice03
     splice04
     splice05
@@ -469,6 +469,12 @@ run_ltp() {
         # musl 侧的 `sbrk01`，保留 glibc 路径继续做真实回归。
         if [ "$1" = "musl" ] && [ "$f" = "sbrk01" ]; then
             echo "SKIP LTP CASE $f on musl: upstream musl sbrk() rejects non-zero increments"
+            continue
+        fi
+
+        # LoongArch QEMU 上 splice02 写 1MB 数据会触发模拟器崩溃（非内核 bug）
+        if [ "$ARCH" = "loongarch64" ] && [ "$f" = "splice02" ]; then
+            echo "SKIP LTP CASE $f on loongarch64: QEMU crash (splice 1MB write)"
             continue
         fi
         ./$f
