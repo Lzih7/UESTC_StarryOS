@@ -172,11 +172,10 @@ pub fn sys_clone(
             ext.process_data().aspace.clone()
         } else {
             let mut aspace = {
-                let guard = ext.process_data().aspace.lock();
-                match guard.try_clone() {
+                let result = ext.process_data().aspace.lock().try_clone();
+                match result {
                     Ok(a) => a,
                     Err(_) => {
-                        drop(guard);
                         starry_core::vfs::reclaim_all_tmpfs();
                         ext.process_data().aspace.lock().try_clone()?
                     }
