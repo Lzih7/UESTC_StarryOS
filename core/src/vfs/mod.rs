@@ -17,7 +17,7 @@ pub use proc::{
     append_proc_sysvipc_shm_snapshot_line, proc_shmctl_shmall, proc_shmctl_shmmax,
     proc_shmctl_shmmni, remove_proc_sysvipc_shm_snapshot_shmid, update_proc_sysvipc_shm_snapshot,
 };
-pub use tmp::MemoryFs;
+pub use tmp::{reclaim_all_tmpfs, MemoryFs};
 
 fn mount_at(path: &str, mount_fs: Filesystem<RawMutex>) -> LinuxResult<()> {
     let fs = FS_CONTEXT.lock();

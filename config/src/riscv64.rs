@@ -1,8 +1,5 @@
 /// The size of the kernel stack.
-/// Kept at 0x20000 (128KB) as a safe middle ground between
-/// the original 256KB and the aggressive 64KB (which caused
-/// stack overflows in deep call chains like splice+network).
-pub const KERNEL_STACK_SIZE: usize = 0x20000;
+pub const KERNEL_STACK_SIZE: usize = 0x40000;
 
 /// The base address of the user space.
 pub const USER_SPACE_BASE: usize = 0x1000;

@@ -1,7 +1,8 @@
 use core::{any::Any, borrow::Borrow, cmp::Ordering, time::Duration};
 
 use alloc::{
-    borrow::ToOwned, collections::btree_map::BTreeMap, string::String, sync::Arc, vec::Vec,
+    borrow::ToOwned, collections::btree_map::BTreeMap, string::String, sync::{Arc, Weak},
+    vec::Vec,
 };
 use axfs_ng_vfs::{
     DeviceId, DirEntry, DirEntrySink, DirNode, DirNodeOps, FileNode, FileNodeOps, Filesystem,
@@ -52,6 +53,10 @@ pub struct MemoryFs {
     inodes: Mutex<Slab<Arc<Inode>>>,
     root: Mutex<Option<DirEntry<RawMutex>>>,
 }
+
+/// 全局可回收 tmpfs 实例，供 OOM 时自动释放内存。
+static RECLAIMABLE_FS: Mutex<Vec<Weak<MemoryFs>>> = Mutex::new(Vec::new());
+
 impl MemoryFs {
     /// Creates a new empty memory filesystem.
     #[allow(clippy::new_ret_no_self)]
@@ -60,6 +65,8 @@ impl MemoryFs {
             inodes: Mutex::new(Slab::new()),
             root: Mutex::default(),
         });
+        // 注册到全局回收列表
+        RECLAIMABLE_FS.lock().push(Arc::downgrade(&fs));
         let root_ino = Inode::new(
             &fs,
             None,
@@ -75,6 +82,29 @@ impl MemoryFs {
 
     fn get(&self, ino: u64) -> Arc<Inode> {
         self.inodes.lock()[ino as usize - 1].clone()
+    }
+
+    /// 截断所有普通文件以释放内存。
+    /// 在 OOM 压力下调用可快速回收 tmpfs 占用的空间。
+    pub fn truncate_all_files(&self) {
+        for (_, inode) in self.inodes.lock().iter() {
+            if let NodeContent::File(content) = &inode.content {
+                content.content.lock().set_len(0);
+            }
+        }
+    }
+}
+
+/// 遍历所有注册的 tmpfs 实例，截断普通文件以释放内存。
+/// 可在 OOM 时调用或通过 /proc/sys/vm/drop_caches 触发。
+pub fn reclaim_all_tmpfs() {
+    let mut guard = RECLAIMABLE_FS.lock();
+    // 清理已释放的弱引用
+    guard.retain(|w| w.strong_count() > 0);
+    for weak in guard.iter() {
+        if let Some(fs) = weak.upgrade() {
+            fs.truncate_all_files();
+        }
     }
 }
 impl FilesystemOps<RawMutex> for MemoryFs {
