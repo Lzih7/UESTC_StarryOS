@@ -86,6 +86,10 @@ bitflags! {
     }
 }
 
+/// 每隔 N 次 fork 主动回收一次 tmpfs 内存，防止 fork 风暴时 OOM。
+static FORK_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+const FORK_RECLAIM_INTERVAL: usize = 50;
+
 pub fn sys_clone(
     tf: &TrapFrame,
     flags: u32,
@@ -95,6 +99,12 @@ pub fn sys_clone(
     tls: usize,
     #[cfg(not(any(target_arch = "x86_64", target_arch = "loongarch64")))] child_tid: usize,
 ) -> LinuxResult<isize> {
+    // 预判式回收：fork 频繁时主动释放 tmpfs 避免 OOM
+    let n = FORK_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    if n % FORK_RECLAIM_INTERVAL == 0 {
+        starry_core::vfs::reclaim_all_tmpfs();
+    }
+
     const FLAG_MASK: u32 = 0xff;
     const NAMESPACE_FLAGS: CloneFlags = CloneFlags::NEWNS
         .union(CloneFlags::NEWUTS)
