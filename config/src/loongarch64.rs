@@ -1,7 +1,8 @@
 /// The size of the kernel stack.
-/// Reduced from 0x40000 to 0x10000 (64KB) to save memory under heavy fork load
-/// (e.g. hackbench spawning 800 processes). Still 4x larger than Linux's 16KB default.
-pub const KERNEL_STACK_SIZE: usize = 0x10000;
+/// Kept at 0x20000 (128KB) as a safe middle ground between
+/// the original 256KB and the aggressive 64KB (which caused
+/// stack overflows in deep call chains like splice+network).
+pub const KERNEL_STACK_SIZE: usize = 0x20000;
 
 /// The base address of the user space.
 pub const USER_SPACE_BASE: usize = 0x1000;

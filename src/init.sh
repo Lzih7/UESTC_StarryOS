@@ -83,13 +83,11 @@ run_ltp() {
     export LTP_DEV_FS_TYPE=tmpfs
     export LTP_SINGLE_FS_TYPE=tmpfs
 
-# Ignore
-# splice02
-
     all_testcases="
     splice01
     splice02
     splice03
+    splice04
     splice05
     splice06
     splice07
