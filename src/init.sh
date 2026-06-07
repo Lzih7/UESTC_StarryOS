@@ -635,6 +635,10 @@ run_other_tests() {
     timeout 60 ./libctest_testcode.sh
     timeout 60 ./libcbench_testcode.sh
 
+    # libctest/libcbench 消耗大量内存，glibc 侧运行前清理
+    cleanup_background_test_processes
+    rm -f /var/tmp/XXX /var/tmp/lmbench /tmp/hello /tmp/iozone* 2>/dev/null
+
     cd /glibc
     timeout 60 ./libctest_testcode.sh
     timeout 60 ./libcbench_testcode.sh
