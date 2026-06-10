@@ -523,6 +523,10 @@ run_ltp_subdir_cases() {
         case "$d" in
             # 跳过已知的非测试子目录
             lost+found|*.stale*|tmp) continue ;;
+            # datafiles/ 是测试数据文件目录 (.jmb/.lg/.in/.out 等)，不是可执行测例
+            datafiles) continue ;;
+            # ftrace_stress 依赖 debugfs ftrace，当前内核不支持
+            ftrace_stress) continue ;;
         esac
         [ -d "$d" ] && subdirs="$subdirs $d"
     done
@@ -569,6 +573,9 @@ run_one_subdir_case() {
     case "$filename" in
         Makefile|*.o|*.a|*.la|*.mk|*.txt|*.cmd|*.conf|*.config)
             return 0 ;;
+        # LTP 测试数据文件扩展名，不是可执行测例
+        *.jmb|*.lg|*.med|*.sm|*.in|*.out|*.dat|*.bin|*.csv|*.xml)
+            return 0 ;;
         fs_bind_lib.sh|tst_test.sh|tst_ansi_color.sh|tst_security.sh|*.inc|*.py)
             # 这些是库/基础设施，不是独立测例
             return 0 ;;
@@ -581,6 +588,18 @@ run_one_subdir_case() {
             *)     return 0 ;;  # 不可执行的非脚本文件，跳过
         esac
     fi
+
+    # 内容检查：跳过既不是 ELF 也没有 shebang 的文件
+    # ELF 的前 4 字节是 \x7fELF，shebang 是 #!
+    local magic
+    magic=$(dd if="$filepath" bs=4 count=1 2>/dev/null | od -A n -t x1z | head -1)
+    case "$magic" in
+        *"7f 45 4c 46"*) ;;       # ELF 二进制
+        *"23 21"*)       ;;       # shebang 脚本 (#!)
+        *)
+            # 不是 ELF 也不是脚本，跳过
+            return 0 ;;
+    esac
 
     echo "RUN LTP CASE ${filepath}"
 
