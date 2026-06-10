@@ -485,134 +485,67 @@ run_ltp() {
         echo "FAIL LTP CASE $f : $ret"
     done
 
-    # 递归扫描 testcases/bin 的子目录，执行被 flat-scan 跳过的测例
-    # （如 fs_bind bind/move/rbind/cloneNS 等 shell 脚本测试组）
-    run_ltp_subdir_cases
+    # 扫描 testcases/bin 目录下被硬编码列表遗漏的 .sh 测例
+    # （如 fs_bind01~24、rbind01~39、racer 等通过 flat-install 进来的脚本）
+    run_ltp_extra_sh_cases
 
     cd ../../..
 
     echo "#### OS COMP TEST GROUP END ltp-$1 ####"
 }
 
-# 递归扫描 ltp/testcases/bin 的子目录，执行被 flat-scan 跳过的测例。
-# 当前主要覆盖 fs_bind（bind/move/rbind/cloneNS 共 94 个 .sh 脚本）
-# 以及 acl/binfmt_misc/fs_readonly/iso9660/linktest/quota_remount/racer 等。
+# 扫描 ltp/testcases/bin 中未被硬编码列表覆盖的 shell 脚本测例。
 #
-# 很多 shell 测试脚本依赖同一目录下的 fs_bind_lib.sh 和 tst_test.sh，
-# 这里在扫描前先把公共库复制到各子目录中，使 `. fs_bind_lib.sh` 能正确找到。
-run_ltp_subdir_cases() {
-    # LTP shell 测试框架依赖 /bin/sh，确认已安装
+# LTP 的 INSTALL_TARGETS 使用 patsubst 剥掉了源码子目录前缀（如 bind/fs_bind01.sh
+# → fs_bind01.sh），导致 fs_bind、acl、racer 等 .sh 脚本被 flat-install 到
+# testcases/bin/ 平级目录，和 360 个 ELF 混在一起。
+#
+# 本函数找出当前目录下所有 *.sh 文件（排除已知的库/基础设施/已跑过的），
+# 依次执行并输出 RUN/FAIL 标记，让评测机能够解析到它们的 passed/failed 计数。
+run_ltp_extra_sh_cases() {
     if [ ! -x /bin/sh ]; then
-        echo "SKIP subdir cases: /bin/sh not found"
+        echo "SKIP extra sh cases: /bin/sh not found"
         return 0
     fi
 
-    # 将 LTP shell 测试框架的公共库复制到各子目录中。
-    # fs_bind_lib.sh 需要 tst_test.sh，而 tst_test.sh 又 source tst_ansi_color.sh
-    # 和 tst_security.sh。把它们全部复制进去，使 `. fs_bind_lib.sh` 链式加载成功。
-    local lib_files=""
-    for f in fs_bind_lib.sh tst_test.sh tst_ansi_color.sh tst_security.sh; do
-        if [ -f "$f" ]; then
-            lib_files="$lib_files $f"
-        fi
-    done
-
-    local subdirs=""
-    for d in */; do
-        d="${d%/}"
-        case "$d" in
-            # 跳过已知的非测试子目录
-            lost+found|*.stale*|tmp) continue ;;
-            # datafiles/ 是测试数据文件目录 (.jmb/.lg/.in/.out 等)，不是可执行测例
-            datafiles) continue ;;
-            # ftrace_stress 依赖 debugfs ftrace，当前内核不支持
-            ftrace_stress) continue ;;
+    local extra=""
+    for f in *.sh; do
+        [ -f "$f" ] || continue
+        case "$f" in
+            # 已在硬编码列表中跑过的
+            pathconf02|sbrk01) continue ;;
+            # 库/基础设施，不是独立测例
+            fs_bind_lib.sh|tst_test.sh|tst_ansi_color.sh|tst_security.sh|tst_net.sh) continue ;;
+            # *_testcode.sh 是测试调度脚本，已由 run_other_tests 处理
+            *_testcode.sh) continue ;;
         esac
-        [ -d "$d" ] && subdirs="$subdirs $d"
+
+        # 跳过没有 shebang 的纯数据文件
+        if [ -r "$f" ]; then
+            local first_line
+            read -r first_line < "$f" 2>/dev/null || true
+            case "$first_line" in
+                "#!"*) ;;  # 有 shebang，是脚本
+                *) continue ;;  # 没有 shebang，跳过
+            esac
+        fi
+
+        [ -x "$f" ] || chmod +x "$f" 2>/dev/null || true
+        extra="$extra $f"
     done
 
-    if [ -z "$subdirs" ]; then
+    if [ -z "$extra" ]; then
         return 0
     fi
 
-    echo "==== LTP subdir scan: $subdirs ===="
+    echo "==== LTP extra sh scan: $extra ===="
 
-    # 把公共库文件复制进每个子目录
-    for d in $subdirs; do
-        for lib in $lib_files; do
-            if [ -f "$lib" ] && [ ! -f "$d/$lib" ]; then
-                cp "$lib" "$d/$lib" 2>/dev/null || true
-            fi
-        done
+    for f in $extra; do
+        echo "RUN LTP CASE $f"
+        ./"$f"
+        local ret=$?
+        echo "FAIL LTP CASE $f : $ret"
     done
-
-    # 递归遍历子目录，执行所有可执行文件
-    for d in $subdirs; do
-        # 使用 find 递归发现所有普通文件
-        if command -v find >/dev/null 2>&1; then
-            find "$d" -type f 2>/dev/null | sort | while read -r filepath; do
-                run_one_subdir_case "$filepath"
-            done
-        else
-            # 没有 find 命令时的退化方案：仅扫描一层
-            for filepath in "$d"/*; do
-                if [ -f "$filepath" ]; then
-                    run_one_subdir_case "$filepath"
-                fi
-            done
-        fi
-    done
-}
-
-# 执行单个子目录中的测试文件
-run_one_subdir_case() {
-    local filepath="$1"
-    local filename="${filepath##*/}"
-
-    # 跳过明显不是测试的文件
-    case "$filename" in
-        Makefile|*.o|*.a|*.la|*.mk|*.txt|*.cmd|*.conf|*.config)
-            return 0 ;;
-        # LTP 测试数据文件扩展名，不是可执行测例
-        *.jmb|*.lg|*.med|*.sm|*.in|*.out|*.dat|*.bin|*.csv|*.xml)
-            return 0 ;;
-        fs_bind_lib.sh|tst_test.sh|tst_ansi_color.sh|tst_security.sh|*.inc|*.py)
-            # 这些是库/基础设施，不是独立测例
-            return 0 ;;
-    esac
-
-    # 跳过没有任何执行权限的纯文本文件（非脚本，非 ELF）
-    if [ ! -x "$filepath" ]; then
-        case "$filename" in
-            *.sh)  chmod +x "$filepath" 2>/dev/null || true ;;
-            *)     return 0 ;;  # 不可执行的非脚本文件，跳过
-        esac
-    fi
-
-    # 内容检查：跳过既不是 ELF 也没有 shebang 的文件
-    # ELF 的前 4 字节是 \x7fELF，shebang 是 #!
-    local magic
-    magic=$(dd if="$filepath" bs=4 count=1 2>/dev/null | od -A n -t x1z | head -1)
-    case "$magic" in
-        *"7f 45 4c 46"*) ;;       # ELF 二进制
-        *"23 21"*)       ;;       # shebang 脚本 (#!)
-        *)
-            # 不是 ELF 也不是脚本，跳过
-            return 0 ;;
-    esac
-
-    echo "RUN LTP CASE ${filepath}"
-
-    # 切换到文件所在目录执行，确保相对路径引用正确
-    local saved_pwd="$PWD"
-    local filedir="${filepath%/*}"
-    cd "$filedir" 2>/dev/null || { cd "$saved_pwd"; return 1; }
-
-    "./$filename"
-    local ret=$?
-
-    cd "$saved_pwd" 2>/dev/null || true
-    echo "FAIL LTP CASE ${filepath} : $ret"
 }
 
 is_supported_other_selector() {
