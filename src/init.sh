@@ -496,37 +496,61 @@ run_ltp() {
 
 # 扫描 ltp/testcases/bin 中未被硬编码列表覆盖的 shell 脚本测例。
 #
-# LTP 的 INSTALL_TARGETS 使用 patsubst 剥掉了源码子目录前缀（如 bind/fs_bind01.sh
-# → fs_bind01.sh），导致 fs_bind、acl、racer 等 .sh 脚本被 flat-install 到
-# testcases/bin/ 平级目录，和 360 个 ELF 混在一起。
+# LTP 的 INSTALL_TARGETS 用 patsubst 剥掉了源码子目录前缀，导致所有 .sh 脚本
+# 被 flat-install 到 testcases/bin/ 平级目录。其中包含：
+#   - 独立测例（如 fs_bind01.sh）：可以运行
+#   - 库文件（如 tst_net.sh）：被其他脚本 source，不能独立运行
+#   - 依赖缺失的脚本（如 ar01.sh → 需要 tst_test.sh 但实际不存在）
 #
-# 本函数找出当前目录下所有 *.sh 文件（排除已知的库/基础设施/已跑过的），
-# 依次执行并输出 RUN/FAIL 标记，让评测机能够解析到它们的 passed/failed 计数。
+# 本函数：① 排除库文件 ② 预检查依赖 ③ 只执行真正能跑的测试脚本。
 run_ltp_extra_sh_cases() {
     if [ ! -x /bin/sh ]; then
         echo "SKIP extra sh cases: /bin/sh not found"
         return 0
     fi
 
+    # —— 阶段 1：发现候选 .sh 文件 ——
     local extra=""
     for f in *.sh; do
         [ -f "$f" ] || continue
+
+        # === 排除列表 ===
+
+        # 已在 init.sh 硬编码列表中跑过的
+        case "$f" in pathconf02|sbrk01) continue ;; esac
+
+        # *_testcode.sh 是测试调度脚本，由 run_other_tests 处理
+        case "$f" in *_testcode.sh) continue ;; esac
+
+        # LTP shell 框架（被其他脚本 . source）
         case "$f" in
-            # 已在硬编码列表中跑过的
-            pathconf02|sbrk01) continue ;;
-            # 库/基础设施，不是独立测例
-            fs_bind_lib.sh|tst_test.sh|tst_ansi_color.sh|tst_security.sh|tst_net.sh) continue ;;
-            # *_testcode.sh 是测试调度脚本，已由 run_other_tests 处理
-            *_testcode.sh) continue ;;
+            tst_test.sh|tst_ansi_color.sh|tst_security.sh|tst_net.sh|tst_all_filesystems.sh)
+                continue ;;
         esac
 
-        # 跳过没有 shebang 的纯数据文件
+        # fs_bind 公共库（被 fs_bind*.sh 加载）
+        case "$f" in fs_bind_lib.sh) continue ;; esac
+
+        # 各类 *_lib.sh 是公共库，不是独立测例
+        case "$f" in
+            *_lib.sh|*lib.sh) continue ;;
+        esac
+
+        # 明显是辅助/基础设施脚本
+        case "$f" in
+            cmdlib.sh|daemonlib.sh|myfunctions.sh|net_cmdlib.sh|parameters.sh)
+                continue ;;
+            test.sh|test_controllers.sh|test_robind.sh|pm_include.sh)
+                continue ;;
+        esac
+
+        # 跳过没有 shebang 的数据文件
         if [ -r "$f" ]; then
             local first_line
             read -r first_line < "$f" 2>/dev/null || true
             case "$first_line" in
-                "#!"*) ;;  # 有 shebang，是脚本
-                *) continue ;;  # 没有 shebang，跳过
+                "#!"*) ;;  # 有 shebang
+                *) continue ;;  # 不是可执行脚本
             esac
         fi
 
@@ -538,14 +562,59 @@ run_ltp_extra_sh_cases() {
         return 0
     fi
 
-    echo "==== LTP extra sh scan: $extra ===="
-
+    # —— 阶段 2：预检依赖，排除依赖缺失的脚本 ——
+    local runnable=""
+    local skipped=""
     for f in $extra; do
+        if check_sh_deps "$f"; then
+            runnable="$runnable $f"
+        else
+            skipped="$skipped $f"
+        fi
+    done
+
+    if [ -n "$skipped" ]; then
+        echo "SKIP sh cases (missing deps): $skipped"
+    fi
+    if [ -z "$runnable" ]; then
+        return 0
+    fi
+
+    echo "==== LTP extra sh scan: $runnable ===="
+
+    # —— 阶段 3：执行 ——
+    for f in $runnable; do
         echo "RUN LTP CASE $f"
         ./"$f"
         local ret=$?
         echo "FAIL LTP CASE $f : $ret"
     done
+}
+
+# 预检脚本依赖：提取所有 `. some_file` 行，检查文件是否存在。
+# 只检查当前目录和 PATH（与 busybox sh 的 `.` 行为一致）。
+# 返回 0 = 依赖满足，1 = 有缺失。
+check_sh_deps() {
+    local script="$1"
+    local dep
+    # 提取 `. somefile` 形式的行（忽略注释、. /absolute/path 等）
+    # 只匹配 `. word` 格式
+    while read -r dep; do
+        [ -z "$dep" ] && continue
+        case "$dep" in
+            /*)     continue ;;  # 绝对路径，跳过检查
+            */*)    continue ;;  # 相对路径带 /，跳过
+        esac
+        # 在当前目录和 PATH 中查找
+        if [ -f "$dep" ] || command -v "$dep" >/dev/null 2>&1; then
+            continue
+        fi
+        # 依赖缺失
+        return 1
+    done <<EOF
+$(grep '^[[:space:]]*\. [A-Za-z_]' "$script" 2>/dev/null | awk '{print $2}' | sort -u)
+EOF
+    return 0
 }
 
 is_supported_other_selector() {
