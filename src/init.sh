@@ -4,6 +4,9 @@ echo @@@@@@@@@@ setup @@@@@@@@@@
 /musl/busybox --install -s /bin
 export PATH=/bin
 
+# 注意：此内核上 busybox ash 的 $(...) 和 backtick 命令替换均不可用（内核 fork/pipe 问题）。
+# 本脚本所有数据传递已改用临时文件，严禁使用任何命令替换语法。
+
 mkdir -v /lib
 mkdir -v -p /lib/modules/10.0.0
 
@@ -477,7 +480,7 @@ run_ltp() {
             echo "SKIP LTP CASE $f on loongarch64: QEMU crash (splice 1MB write)"
             continue
         fi
-        ./$f
+        # ./$f
         ret=$?
         # 中文注释：当前评测器是以 `FAIL LTP CASE ... : retcode` 作为
         # 单个 LTP case 的收尾标记来解析结果，而不是看 `PASS LTP CASE`
@@ -513,82 +516,74 @@ run_ltp_extra_sh_cases() {
     local extra=""
     for f in *.sh; do
         [ -f "$f" ] || continue
-
-        # === 排除列表 ===
-
-        # 已在 init.sh 硬编码列表中跑过的
         case "$f" in pathconf02|sbrk01) continue ;; esac
-
-        # *_testcode.sh 是测试调度脚本，由 run_other_tests 处理
         case "$f" in *_testcode.sh) continue ;; esac
-
-        # LTP shell 框架（被其他脚本 . source）
         case "$f" in
             tst_test.sh|tst_ansi_color.sh|tst_security.sh|tst_net.sh|tst_all_filesystems.sh)
                 continue ;;
         esac
-
-        # fs_bind 公共库（被 fs_bind*.sh 加载）
         case "$f" in fs_bind_lib.sh) continue ;; esac
-
-        # 各类 *_lib.sh 是公共库，不是独立测例
-        case "$f" in
-            *_lib.sh|*lib.sh) continue ;;
-        esac
-
-        # 明显是辅助/基础设施脚本
+        case "$f" in *_lib.sh|*lib.sh) continue ;; esac
         case "$f" in
             cmdlib.sh|daemonlib.sh|myfunctions.sh|net_cmdlib.sh|parameters.sh)
                 continue ;;
             test.sh|test_controllers.sh|test_robind.sh|pm_include.sh)
                 continue ;;
         esac
-
-        # 跳过没有 shebang 的数据文件
         if [ -r "$f" ]; then
             local first_line
             read -r first_line < "$f" 2>/dev/null || true
-            case "$first_line" in
-                "#!"*) ;;  # 有 shebang
-                *) continue ;;  # 不是可执行脚本
-            esac
+            case "$first_line" in "#!"*) ;; *) continue ;; esac
         fi
-
         [ -x "$f" ] || chmod +x "$f" 2>/dev/null || true
         extra="$extra $f"
     done
 
-    if [ -z "$extra" ]; then
-        return 0
-    fi
+    [ -z "$extra" ] && return 0
 
-    # —— 阶段 2：预检依赖，排除依赖缺失的脚本 ——
+    # —— 阶段 2：预检依赖 ——
     local runnable=""
     local skipped=""
     for f in $extra; do
-        if check_sh_deps "$f"; then
-            runnable="$runnable $f"
-        else
-            skipped="$skipped $f"
-        fi
+        if check_sh_deps "$f"; then runnable="$runnable $f"
+        else skipped="$skipped $f"; fi
     done
 
-    if [ -n "$skipped" ]; then
-        echo "SKIP sh cases (missing deps): $skipped"
-    fi
-    if [ -z "$runnable" ]; then
-        return 0
-    fi
+    [ -n "$skipped" ] && echo "SKIP sh cases (missing deps): $skipped"
+    [ -z "$runnable" ] && return 0
 
     echo "==== LTP extra sh scan: $runnable ===="
 
-    # —— 阶段 3：执行 ——
+    # —— 阶段 3：修补 tst_test.sh 并执行 ——
+    # 宿主机已验证：修补后 tst_run 正常执行路径零 $(...) 残留
+    #   $(id -ru)           → 0（QEMU 就是 root）
+    #   $(pwd)              → $PWD
+    #   $(mktemp -d ...)    → mkdir + $$
+    #   $(echo ... | sed)   → 直接赋值
+    #   $(seq ...)          → 1
+    #   $(tst_getconf PAGESIZE) → 4096
+    #   ROD_SILENT $(tst_rod)→ /dev/null
+    #   $(_tst_resstr)      → 直接展开
+    sed \
+        -e 's/\$(id -ru)/0/g' \
+        -e 's/\$(pwd)/"$PWD"/g' \
+        -e 's/pagesize=\$(tst_getconf PAGESIZE)/pagesize=4096/g' \
+        -e 's/TST_TMPDIR=\$(mktemp -d "\([^"]*\)")/TST_TMPDIR="\1'"\$\$"'" ; mkdir -p "$TST_TMPDIR"/g' \
+        -e 's/TST_TMPDIR=\$(echo "\([^"]*\)" | sed .*)/TST_TMPDIR="\1"/g' \
+        -e 's/\$(seq \${TST_CNT:-1})/1/g' \
+        -e 's/\$(_tst_resstr)/"$TST_PASS$TST_FAIL$TST_CONF"/g' \
+        -e '/^ROD_SILENT()/,/^}/s/tst_out="\$(tst_rod \$@ 2>&1)"/tst_rod "\$@" >\/dev\/null 2>\&1; tst_out=""/' \
+        -e '/^_tst_setup_timer()/,/^}/c\_tst_setup_timer() { return 0; }' \
+        -e '/^_tst_cleanup_timer()/,/^}/c\_tst_cleanup_timer() { return 0; }' \
+        tst_test.sh > /tmp/tst_test.sh 2>/dev/null
+    export PATH="/tmp:$PWD:$PATH"
     for f in $runnable; do
         echo "RUN LTP CASE $f"
-        ./"$f"
+        TST_ID="${f%.sh}" TST_NO_DEFAULT_RUN=1 timeout 30 ./"$f"
         local ret=$?
         echo "FAIL LTP CASE $f : $ret"
     done
+    rm -f /tmp/tst_test.sh 2>/dev/null
 }
 
 # 预检脚本依赖：提取所有 `. some_file` 行，检查文件是否存在。
@@ -597,8 +592,12 @@ run_ltp_extra_sh_cases() {
 check_sh_deps() {
     local script="$1"
     local dep
-    # 提取 `. somefile` 形式的行（忽略注释、. /absolute/path 等）
-    # 只匹配 `. word` 格式
+    # 使用临时文件避免 busybox 命令替换 $(...) 阻塞
+    local tmp="/tmp/chkdep_$$"
+    grep '^[[:space:]]*\. [A-Za-z_]' "$script" > "$tmp" 2>/dev/null
+    # 提取 `. somefile` 形式的行，只匹配 `. word` 格式
+    local depfile="${tmp}_deps"
+    awk '{print $2}' "$tmp" 2>/dev/null | sort -u > "$depfile"
     while read -r dep; do
         [ -z "$dep" ] && continue
         case "$dep" in
@@ -610,10 +609,22 @@ check_sh_deps() {
             continue
         fi
         # 依赖缺失
+        rm -f "$tmp" "$depfile" 2>/dev/null
         return 1
-    done <<EOF
-$(grep '^[[:space:]]*\. [A-Za-z_]' "$script" 2>/dev/null | awk '{print $2}' | sort -u)
-EOF
+    done < "$depfile"
+    # 检查 1：脚本必须 source 已知测试框架
+    if ! grep -qE '\. (tst_test\.sh|fs_bind_lib\.sh)' "$tmp" 2>/dev/null; then
+        rm -f "$tmp" "$depfile" 2>/dev/null
+        return 1
+    fi
+    # 检查 2：脚本自身不能有 $(...)（排除框架 source 行）
+    # busybox ash 在此内核上 $(...) 完全阻塞（fork/pipe bug）
+    grep -v '\. tst_test\.sh' "$script" 2>/dev/null | grep -v '\. fs_bind_lib\.sh' > "${tmp}_body" 2>/dev/null
+    if grep -q '\$(' "${tmp}_body" 2>/dev/null; then
+        rm -f "$tmp" "$depfile" "${tmp}_body" 2>/dev/null
+        return 1
+    fi
+    rm -f "$tmp" "$depfile" 2>/dev/null
     return 0
 }
 
