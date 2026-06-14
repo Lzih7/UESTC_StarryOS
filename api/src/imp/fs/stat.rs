@@ -88,7 +88,12 @@ pub fn sys_stat(path: UserConstPtr<c_char>, statbuf: UserPtr<stat>) -> LinuxResu
 ///
 /// Return 0 if success.
 pub fn sys_fstat(fd: i32, statbuf: UserPtr<stat>) -> LinuxResult<isize> {
-    sys_fstatat(fd, 0.into(), statbuf, AT_EMPTY_PATH)
+    let statbuf = statbuf.get_as_mut()?;
+    // 中文注释：`fstat(fd)` 不需要再走 `fstatat(fd, NULL, AT_EMPTY_PATH)` 的
+    // 通用路径解析逻辑。这里直接复用 `FileLike::stat()`，能避开 nullable path
+    // 和 `resolve_at(..., AT_EMPTY_PATH)` 这一层包装，适合 lmbench 的热路径。
+    *statbuf = get_file_like(fd)?.stat()?.into();
+    Ok(0)
 }
 
 /// Get the metadata of the symbolic link and write into `buf`.
@@ -117,7 +122,8 @@ pub fn sys_fstatat(
         check_parent_search_perm_stat(dirfd, path)?;
     }
 
-    *statbuf = resolve_at(dirfd, path, flags)?.stat()?.into();
+    let resolved = resolve_at(dirfd, path, flags)?;
+    *statbuf = resolved.stat()?.into();
 
     Ok(0)
 }

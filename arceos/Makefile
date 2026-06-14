@@ -48,6 +48,11 @@ A ?= examples/helloworld
 APP ?= $(A)
 FEATURES ?=
 APP_FEATURES ?=
+TASK_DIAG ?= n
+
+ifeq ($(TASK_DIAG),y)
+  APP_FEATURES += axtask/task_diag starry-api/task_diag
+endif
 
 # QEMU options
 BLK ?= n

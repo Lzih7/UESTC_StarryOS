@@ -3,9 +3,11 @@
 use core::ffi::CStr;
 
 use alloc::{
-    borrow::ToOwned, collections::btree_map::BTreeMap, string::String, sync::Arc, vec::Vec,
+    borrow::ToOwned, boxed::Box, collections::btree_map::BTreeMap, string::String, sync::Arc,
+    vec::Vec,
 };
 use axerrno::{AxError, AxResult, LinuxError, LinuxResult};
+use axsync::Mutex;
 use axfs_ng::FS_CONTEXT;
 use axhal::{
     mem::virt_to_phys,
@@ -95,13 +97,28 @@ fn map_elf<'a>(uspace: &mut AddrSpace, base: usize, elf: &'a ElfFile) -> AxResul
 }
 
 static CACHED_ELF: RwLock<BTreeMap<usize, Arc<ElfFile>>> = RwLock::new(BTreeMap::new());
+static CACHED_ELF_DATA: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+/// Clears the cached ELF files and frees the underlying file data.
+pub fn clear_elf_cache() {
+    CACHED_ELF.write().clear();
+    for (ptr, len) in CACHED_ELF_DATA.lock().drain(..) {
+        let slice = unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(ptr as *mut u8, len)) };
+        drop(slice);
+    }
+}
 
 /// Inserts an ELF file into the cache.
 pub fn insert_elf_cache(path: &str) -> LinuxResult<()> {
     let fs = FS_CONTEXT.lock();
     let loc = fs.resolve(path)?;
-    let file_data = fs.read(path)?.leak();
-    let elf = ElfFile::new(file_data).map_err(|_| LinuxError::ENOEXEC)?;
+    let file_data: Box<[u8]> = fs.read(path)?.into_boxed_slice();
+    let len = file_data.len();
+    let ptr = Box::into_raw(file_data);
+    CACHED_ELF_DATA.lock().push((ptr as *mut u8 as usize, len));
+    let leaked: &'static [u8] =
+        unsafe { &*core::ptr::slice_from_raw_parts(ptr as *const u8, len) };
+    let elf = ElfFile::new(leaked).map_err(|_| LinuxError::ENOEXEC)?;
     CACHED_ELF
         .write()
         .insert(loc.entry().as_ptr(), Arc::new(elf));

@@ -533,11 +533,14 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
     }
 
     fn dealloc_tree(&self, table_entry: &PTE, level: usize) {
-        // don't free the entries in last level, they are not array.
-        if level < M::LEVELS - 1 {
+        if level < M::LEVELS {
             if let Ok(table) = self.next_table(table_entry) {
-                for entry in table {
-                    self.dealloc_tree(entry, level + 1);
+                // 中文注释：叶子层（level == M::LEVELS - 1）的 entry 是实际页表项，
+                // 不是数组指针，不需要递归遍历；但叶子页表本身仍然需要释放。
+                if level < M::LEVELS - 1 {
+                    for entry in table {
+                        self.dealloc_tree(entry, level + 1);
+                    }
                 }
                 H::dealloc_frame(table_entry.paddr());
             }
@@ -557,5 +560,9 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> Drop for PageTable64<
             self.dealloc_tree(entry, 1);
         }
         H::dealloc_frame(self.root_paddr());
+        // 中文注释：释放整棵页表后，必须做一次全 TLB 刷新，清除硬件 walker
+        // 可能缓存的中间级页表条目。否则已释放的 P1 叶子表物理页被复用后，
+        // 旧 TLB 条目会指向垃圾数据，导致 IllegalInstruction 或 PageFault。
+        M::flush_tlb(None);
     }
 }

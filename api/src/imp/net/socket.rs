@@ -4,15 +4,19 @@ use core::{
 };
 
 use axerrno::{LinuxError, LinuxResult};
+use axhal::time::monotonic_time_nanos;
 use axnet::{TcpSocket, UdpSocket};
+use axsignal::SignalInfo;
 use axsync::Mutex;
+use axtask::current;
 use linux_raw_sys::{
-    general::{O_CLOEXEC, O_NONBLOCK},
+    general::{O_CLOEXEC, O_NONBLOCK, SI_KERNEL},
     net::{
         __kernel_sa_family_t, AF_INET, AF_INET6, AF_UNIX, IPPROTO_TCP, IPPROTO_UDP, SOCK_DGRAM,
         SOCK_RAW, SOCK_STREAM, sockaddr, socklen_t,
     },
 };
+use starry_core::task::StarryTaskExt;
 use crate::{
     file::{FileLike, Socket, UnixSocket, set_fd_cloexec},
     ptr::{UserConstPtr, UserPtr, nullable},
@@ -48,6 +52,25 @@ fn sockaddr_family(addr: UserConstPtr<sockaddr>, addrlen: socklen_t) -> LinuxRes
             .__bindgen_anon_1
             .ss_family as u32
     })
+}
+
+fn has_unblocked_pending_signals() -> bool {
+    let curr = current();
+    let signal = &StarryTaskExt::of(&curr).thread_data().signal;
+    let pending = signal.pending();
+    let blocked = signal.blocked();
+    !(pending & !blocked).is_empty()
+}
+
+fn advance_current_kernel_itimer() {
+    let curr = current();
+    let thread = StarryTaskExt::of(&curr).thread_data();
+    thread
+        .time
+        .borrow_mut()
+        .switch_to_new_task(monotonic_time_nanos() as usize, |signo| {
+            thread.signal.send_signal(SignalInfo::new(signo, SI_KERNEL as _));
+        });
 }
 
 pub fn sys_socket(domain: u32, raw_ty: u32, proto: u32) -> LinuxResult<isize> {
@@ -218,6 +241,19 @@ pub fn sys_connect(fd: i32, addr: UserConstPtr<sockaddr>, addrlen: u32) -> Linux
     }
 }
 
+/// `shutdown(sockfd, how)` — 关闭 socket 的读/写半边。
+/// 复用 `TcpSocket::shutdown()`，对 LISTENING socket 同样会 unlisten。
+/// `how`: 0=SHUT_RD, 1=SHUT_WR, 2=SHUT_RDWR。
+pub fn sys_shutdown(fd: i32, how: i32) -> LinuxResult<isize> {
+    match how {
+        0 | 1 | 2 => {}
+        _ => return Err(LinuxError::EINVAL),
+    }
+    debug!("sys_shutdown <= fd: {}, how: {}", fd, how);
+    Socket::from_fd(fd)?.shutdown().map_err(|_| LinuxError::EIO)?;
+    Ok(0)
+}
+
 pub fn sys_listen(fd: i32, backlog: i32) -> LinuxResult<isize> {
     debug!("sys_listen <= fd: {}, backlog: {}", fd, backlog);
 
@@ -236,7 +272,37 @@ pub fn sys_accept(
     addrlen: UserPtr<socklen_t>,
 ) -> LinuxResult<isize> {
     let socket = Socket::from_fd(fd)?;
-    let socket = socket.accept()?;
+    let was_nonblocking = socket.is_nonblocking();
+    if !was_nonblocking {
+        // 中文注释：`netperf TCP_CRR` 的服务端会在最后一次短连接后再次阻塞
+        // `accept()` 等下一轮连接，并依赖 `SIGALRM` 把这次等待打断后回写控制响应。
+        // 底层 `TcpSocket::accept()` 之前一直在内核里死循环 `WouldBlock`，导致
+        // worker 永远回不到用户态。这里临时切到 nonblocking，自行轮询并补上
+        // `EINTR` 语义，避免改动更深层的 smoltcp 路径。
+        socket.set_nonblocking(true)?;
+    }
+    let accept_result = loop {
+        match socket.accept() {
+            Ok(socket) => break Ok(socket),
+            Err(LinuxError::EAGAIN) if !was_nonblocking => {
+                    // 中文注释：`setitimer(ITIMER_REAL)` 目前主要靠用户态/内核态切换推进。
+                    // `TCP_CRR` 的 worker 会长时间困在内核里的 `accept()` 轮询里，
+                    // 如果这里不手动补一次“内核态时间前进”，该线程的 `SIGALRM`
+                    // 就永远不会变成 pending，自然也不可能返回 `EINTR`。
+                    advance_current_kernel_itimer();
+                if has_unblocked_pending_signals() {
+                    break Err(LinuxError::EINTR);
+                }
+                axnet::poll_interfaces();
+                axtask::yield_now();
+            }
+            Err(err) => break Err(err),
+        }
+    };
+    if !was_nonblocking {
+        socket.set_nonblocking(false)?;
+    }
+    let socket = accept_result?;
 
     // 中文注释：`accept()` 需要把新连接的对端地址返回给用户态，
     // 这里之前误用了本地地址，导致用户态看到的客户端地址总是服务端自己。

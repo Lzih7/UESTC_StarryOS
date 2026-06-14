@@ -502,15 +502,41 @@ pub struct CurrentTask(ManuallyDrop<AxTaskRef>);
 impl CurrentTask {
     pub(crate) fn try_get() -> Option<Self> {
         let ptr: *const super::AxTask = axhal::cpu::current_task_ptr();
-        if !ptr.is_null() {
-            Some(Self(unsafe { ManuallyDrop::new(AxTaskRef::from_raw(ptr)) }))
+        if !ptr.is_null() && ptr as usize != usize::MAX {
+            // 中文注释：指针必须满足 8 字节对齐，不满足说明内存已损坏
+            if (ptr as usize) & 0x7 != 0 {
+                #[cfg(feature = "task_diag")]
+                warn!("current_task_ptr is misaligned: {:#x}", ptr as usize);
+                return None;
+            }
+            let raw = unsafe { AxTaskRef::from_raw(ptr) };
+            let refcount = Arc::strong_count(&raw);
+            if refcount > 100_000 {
+                #[cfg(feature = "task_diag")]
+                warn!(
+                    "current_task_ptr points to freed memory: ptr={:#x} refcount={}",
+                    ptr as usize, refcount
+                );
+                drop(raw);
+                return None;
+            }
+            Some(Self(ManuallyDrop::new(raw)))
         } else {
             None
         }
     }
 
     pub(crate) fn get() -> Self {
-        Self::try_get().expect("current task is uninitialized")
+        match Self::try_get() {
+            Some(s) => s,
+            None => {
+                let ptr = axhal::cpu::current_task_ptr() as *const u8;
+                panic!(
+                    "current task is uninitialized: current_task_ptr={:#x}",
+                    ptr as usize
+                );
+            }
+        }
     }
 
     /// Converts [`CurrentTask`] to [`AxTaskRef`].
@@ -519,6 +545,25 @@ impl CurrentTask {
     }
 
     pub(crate) fn clone(&self) -> AxTaskRef {
+        let refcount = Arc::strong_count(&self.0);
+        // 中文注释：正常 task 的 refcount 在 1~20 之间（run_queue + 少量引用）。
+        // 如果超过 1000 且是 2^n 的倍数，大概率是某处 clone 后忘了 drop。
+        if refcount >= 1000 && refcount % 1000 == 0 {
+            #[cfg(feature = "task_diag")]
+            warn!(
+                "Arc<TaskInner> high refcount: refcount={}, task={}",
+                refcount,
+                self.id_name()
+            );
+        }
+        if refcount >= (isize::MAX - 100_000) as usize {
+            panic!(
+                "Arc<TaskInner> reference count overflow: refcount={}, task={}, \
+                 This indicates an Arc leak. Check wait_queue, timer list, or process table.",
+                refcount,
+                self.id_name()
+            );
+        }
         self.0.deref().clone()
     }
 

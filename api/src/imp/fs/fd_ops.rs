@@ -6,9 +6,10 @@ use axfs_ng_vfs::{MetadataUpdate, NodePermission, NodeType, path::Path};
 use axsync::RawMutex;
 use linux_raw_sys::general::{
     __kernel_mode_t, flock, AT_FDCWD, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_GETLK,
-    F_GETPIPE_SZ, F_SETFD, F_SETFL, F_SETLEASE, F_SETPIPE_SZ, F_UNLCK, FD_CLOEXEC, O_APPEND,
-    O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOATIME, O_NOFOLLOW, O_NONBLOCK,
-    O_PATH, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
+    F_GETPIPE_SZ, F_OFD_GETLK, F_OFD_SETLK, F_OFD_SETLKW, F_SETFD, F_SETFL, F_SETLEASE,
+    F_SETLK, F_SETLKW, F_SETPIPE_SZ, F_UNLCK, FD_CLOEXEC, O_APPEND, O_CLOEXEC, O_CREAT,
+    O_DIRECTORY, O_EXCL, O_LARGEFILE, O_NOATIME, O_NOCTTY, O_NOFOLLOW, O_NONBLOCK, O_PATH,
+    O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
 };
 use starry_core::task::{StarryTaskExt, current, current_umask};
 
@@ -137,6 +138,22 @@ pub fn sys_openat(
     let options = flags_to_options(flags, mode, (euid, egid));
     with_fs(dirfd, |fs| {
         let mut created_owner = None;
+
+        // 中文注释：`lmbench` 的 `Simple open/close` 是对已存在普通文件做
+        // `open(path, O_RDONLY)`。这类场景不涉及创建、截断、目录强约束等特殊语义，
+        // 先直接 `open`，再对打开到的节点做只读权限检查，可以避开额外的一次
+        // `fs.resolve(path)` 全路径解析。
+        let readonly_fast_flags = O_RDONLY | O_LARGEFILE | O_NOCTTY | O_CLOEXEC;
+        if flags_u32 & !readonly_fast_flags == 0 {
+            let result = options.open(fs, path)?;
+            let inner = match &result {
+                OpenResult::File(file) => file.inner(),
+                OpenResult::Dir(dir) => dir,
+            };
+            let meta = inner.metadata()?;
+            check_open_mode_bits(meta.mode, meta.uid, meta.gid, euid, egid, flags_u32)?;
+            return Ok(result);
+        }
 
         let resolved = if flags_u32 & O_NOFOLLOW != 0 {
             fs.resolve_no_follow(path)
@@ -300,7 +317,14 @@ pub fn sys_fcntl(fd: c_int, cmd: c_int, arg: usize) -> LinuxResult<isize> {
         F_DUPFD => dup_fd_from(fd, arg as c_int),
         F_DUPFD_CLOEXEC => dup_fd_from_cloexec(fd, arg as c_int),
         F_SETFL => {
-            get_file_like(fd)?.set_nonblocking(arg & (O_NONBLOCK as usize) > 0)?;
+            let file_like = get_file_like(fd)?;
+            file_like.set_nonblocking(arg & (O_NONBLOCK as usize) > 0)?;
+            if let Ok(file) = file_like.clone().into_any().downcast::<File>() {
+                // 中文注释：`fdopen(fd, "a")` 这类场景会依赖 `F_SETFL` 把
+                // `O_APPEND` 语义同步到 fd；如果这里忽略它，后续 `ftello`
+                // 等 append stream 行为就会和 Linux 明显不一致。
+                file.set_append(arg & (O_APPEND as usize) > 0);
+            }
             Ok(0)
         }
         F_SETPIPE_SZ => {
@@ -322,14 +346,20 @@ pub fn sys_fcntl(fd: c_int, cmd: c_int, arg: usize) -> LinuxResult<isize> {
             if f.is_nonblocking() {
                 ret |= O_NONBLOCK;
             }
-
-            let perm = NodePermission::from_bits_truncate(f.stat()?.mode as _);
-            if perm.contains(NodePermission::OWNER_WRITE) {
-                if perm.contains(NodePermission::OWNER_READ) {
-                    ret |= O_RDWR;
-                } else {
+            if let Ok(file) = f.clone().into_any().downcast::<File>() {
+                if file.readable() {
+                    if file.writable() {
+                        ret |= O_RDWR;
+                    } else {
+                        ret |= O_RDONLY;
+                    }
+                } else if file.writable() {
                     ret |= O_WRONLY;
                 }
+                if file.is_append() {
+                    ret |= O_APPEND;
+                }
+                return Ok(ret as _);
             }
 
             Ok(ret as _)
@@ -339,13 +369,23 @@ pub fn sys_fcntl(fd: c_int, cmd: c_int, arg: usize) -> LinuxResult<isize> {
             debug!("fcntl F_GETFD: fd {} cloexec {}", fd, cloexec);
             Ok(if cloexec { FD_CLOEXEC as _ } else { 0 })
         }
-        F_GETLK => {
+        F_GETLK | F_OFD_GETLK => {
             get_file_like(fd)?;
 
             let lock = UserPtr::<flock>::from(arg).get_as_mut()?;
-            // 中文注释：当前还没有实现真正的 POSIX record lock 管理，
+            // 中文注释：当前还没有实现真正的 POSIX/OFD record lock 管理，
             // 先按“没有冲突锁”返回，保持其余字段不变，仅把 `l_type` 改成 `F_UNLCK`。
             lock.l_type = F_UNLCK as _;
+            Ok(0)
+        }
+        F_SETLK | F_SETLKW | F_OFD_SETLK | F_OFD_SETLKW => {
+            get_file_like(fd)?;
+
+            let _lock = UserPtr::<flock>::from(arg).get_as_mut()?;
+            // 中文注释：`fcntl34` 会高频调用 OFD lock 相关命令。
+            // 这里如果落到默认分支持续 `warn!`，会把整轮 LTP 严重拖慢甚至看起来像卡死。
+            // 在真正补齐锁管理前，先把这些加/等锁命令按“接受请求但不建立冲突锁”处理，
+            // 至少保证 `la` 可以继续往后跑，不再被日志风暴卡住。
             Ok(0)
         }
         F_SETFD => {

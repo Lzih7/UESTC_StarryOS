@@ -9,7 +9,7 @@ use axsync::Mutex;
 use spin::RwLock;
 
 use smoltcp::iface::SocketHandle;
-use smoltcp::socket::udp::{self, BindError, SendError};
+use smoltcp::socket::udp::{self, BindError, RecvError, SendError};
 use smoltcp::wire::{IpEndpoint, IpListenEndpoint};
 
 use super::addr::{UNSPECIFIED_ENDPOINT, from_core_sockaddr, into_core_sockaddr, is_unspecified};
@@ -189,10 +189,7 @@ impl UdpSocket {
     /// Receives a single datagram message on the socket. On success, returns
     /// the number of bytes read and the origin.
     pub fn recv_from(&self, buf: &mut [u8]) -> AxResult<(usize, SocketAddr)> {
-        self.recv_impl(|socket| match socket.recv_slice(buf) {
-            Ok((len, meta)) => Ok((len, into_core_sockaddr(meta.endpoint))),
-            Err(_) => ax_err!(BadState, "socket recv_from() failed"),
-        })
+        self.recv_impl(|socket| recv_with_truncation(socket, buf))
     }
 
     /// Receives data from the socket, stores it in the given buffer.
@@ -210,10 +207,7 @@ impl UdpSocket {
                 if !socket.is_open() {
                     ax_err!(NotConnected, "socket recv() failed")
                 } else if socket.can_recv() {
-                    socket
-                        .recv_slice(buf)
-                        .map(|(len, meta)| (len, into_core_sockaddr(meta.endpoint)))
-                        .map_err(|_| ax_err_type!(BadState, "socket recv_from() failed"))
+                    recv_with_truncation(socket, buf)
                 } else {
                     Err(AxError::WouldBlock)
                 }
@@ -225,10 +219,7 @@ impl UdpSocket {
                     if !socket.is_open() {
                         ax_err!(NotConnected, "socket recv() failed")
                     } else if socket.can_recv() {
-                        socket
-                            .recv_slice(buf)
-                            .map(|(len, meta)| (len, into_core_sockaddr(meta.endpoint)))
-                            .map_err(|_| ax_err_type!(BadState, "socket recv_from() failed"))
+                        recv_with_truncation(socket, buf)
                     } else if wall_time() >= deadline {
                         // 中文注释：旧实现把超时判断放在 `recv_slice()` 失败之后，
                         // 队列一直为空时永远走不到这里，导致阻塞接收不会超时返回。
@@ -249,10 +240,7 @@ impl UdpSocket {
     /// Receives a single datagram message on the socket, without removing it from
     /// the queue. On success, returns the number of bytes read and the origin.
     pub fn peek_from(&self, buf: &mut [u8]) -> AxResult<(usize, SocketAddr)> {
-        self.recv_impl(|socket| match socket.peek_slice(buf) {
-            Ok((len, meta)) => Ok((len, into_core_sockaddr(meta.endpoint))),
-            Err(_) => ax_err!(BadState, "socket recv_from() failed"),
-        })
+        self.recv_impl(|socket| peek_with_truncation(socket, buf))
     }
 
     /// Connects this UDP socket to a remote address, allowing the `send` and
@@ -453,12 +441,57 @@ fn get_ephemeral_port() -> AxResult<u16> {
     const PORT_END: u16 = 0xffff;
     static CURR: Mutex<u16> = Mutex::new(PORT_START);
     let mut curr = CURR.lock();
+    let mut tries = 0;
 
-    let port = *curr;
-    if *curr == PORT_END {
-        *curr = PORT_START;
-    } else {
-        *curr += 1;
+    while tries <= PORT_END - PORT_START {
+        let port = *curr;
+        if *curr == PORT_END {
+            *curr = PORT_START;
+        } else {
+            *curr += 1;
+        }
+        // 中文注释：UDP 的临时端口也要跳过当前已经绑定的端口，避免后续
+        // `bind_check()` 再把 `bind(...:0)` 打回 `EADDRINUSE`。
+        if SOCKET_SET
+            .bind_check(false, UNSPECIFIED_ENDPOINT.addr, port)
+            .is_ok()
+        {
+            return Ok(port);
+        }
+        tries += 1;
     }
-    Ok(port)
+    ax_err!(AddrInUse, "no available ports!")
+}
+
+fn recv_with_truncation(
+    socket: &mut udp::Socket,
+    buf: &mut [u8],
+) -> AxResult<(usize, SocketAddr)> {
+    match socket.recv() {
+        Ok((payload, meta)) => {
+            // 中文注释：Linux 的 UDP `read/recv` 在缓冲区偏小时会截断报文并返回
+            // 已拷贝长度，而不是把它升级成致命错误。`iperf3 PARALLEL_UDP`
+            // 会走到这种场景，之前被误翻成 `EFAULT` 后直接把服务端打崩。
+            let len = payload.len().min(buf.len());
+            buf[..len].copy_from_slice(&payload[..len]);
+            Ok((len, into_core_sockaddr(meta.endpoint)))
+        }
+        Err(RecvError::Exhausted) => Err(AxError::WouldBlock),
+        Err(_) => ax_err!(BadState, "socket recv_from() failed"),
+    }
+}
+
+fn peek_with_truncation(
+    socket: &mut udp::Socket,
+    buf: &mut [u8],
+) -> AxResult<(usize, SocketAddr)> {
+    match socket.peek() {
+        Ok((payload, meta)) => {
+            let len = payload.len().min(buf.len());
+            buf[..len].copy_from_slice(&payload[..len]);
+            Ok((len, into_core_sockaddr(meta.endpoint)))
+        }
+        Err(RecvError::Exhausted) => Err(AxError::WouldBlock),
+        Err(_) => ax_err!(BadState, "socket recv_from() failed"),
+    }
 }

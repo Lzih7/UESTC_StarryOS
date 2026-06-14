@@ -573,6 +573,7 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
                             // 写 1/2/3 都会触发 tmpfs 文件截断，释放内存
                             if data.first().map_or(false, |&b| b == b'1' || b == b'2' || b == b'3') {
                                 crate::vfs::reclaim_all_tmpfs();
+                                crate::mm::clear_elf_cache();
                             }
                             Ok(None)
                         }

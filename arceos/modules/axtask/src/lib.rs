@@ -46,7 +46,7 @@ cfg_if::cfg_if! {
         mod wait_queue;
 
         #[cfg(feature = "irq")]
-        mod timers;
+        pub mod timers;
 
         #[doc(cfg(feature = "multitask"))]
         pub use self::api::*;

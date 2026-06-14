@@ -240,6 +240,12 @@ impl DenseFile {
             self.content.resize(len as usize, 0);
         } else {
             self.content.truncate(len as usize);
+            // 中文注释：Vec::truncate 只改长度不释放容量。
+            // `drop_caches` 依赖 `set_len(0)` 回收 tmpfs 内存，
+            // 不释放容量的话 16MB 的临时文件被 truncate 后仍然占用全部物理页。
+            if len == 0 {
+                self.content = Vec::new();
+            }
         }
     }
 

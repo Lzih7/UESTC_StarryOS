@@ -1,5 +1,6 @@
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
+use axhal::cpu;
 use core::mem::MaybeUninit;
 
 #[cfg(feature = "smp")]
@@ -585,7 +586,14 @@ fn gc_entry() {
             if let Some(task) = task {
                 if Arc::strong_count(&task) == 1 {
                     // If I'm the last holder of the task, drop it immediately.
+                    let task_ptr = Arc::as_ptr(&task) as usize;
                     drop(task);
+                    // 中文注释：rv 上 GC 释放 TaskInner 后 current_task_ptr
+                    // 可能仍指向已释放的内存。drop 后检查并清零。
+                    #[cfg(target_arch = "riscv64")]
+                    if cpu::current_task_ptr::<()>() as usize == task_ptr {
+                        unsafe { cpu::set_current_task_ptr::<()>(core::ptr::null()); }
+                    }
                 } else {
                     // Otherwise (e.g, `switch_to` is not compeleted, held by the
                     // joiner, etc), push it back and wait for them to drop first.

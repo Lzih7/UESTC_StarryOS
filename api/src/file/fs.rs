@@ -1,5 +1,9 @@
 use alloc::{collections::BTreeMap, sync::Arc};
-use core::{any::Any, ffi::c_int, sync::atomic::AtomicBool};
+use core::{
+    any::Any,
+    ffi::c_int,
+    sync::atomic::AtomicBool,
+};
 
 use axerrno::{LinuxError, LinuxResult};
 use axfs_ng::{FS_CONTEXT, FsContext};
@@ -84,12 +88,12 @@ pub fn resolve_at(dirfd: c_int, path: Option<&str>, flags: u32) -> LinuxResult<R
             // Absolute paths should ignore dirfd
             if path.starts_with('/') {
                 let fs = FS_CONTEXT.lock();
-                if flags & AT_SYMLINK_NOFOLLOW != 0 {
+                let result = if flags & AT_SYMLINK_NOFOLLOW != 0 {
                     fs.resolve_no_follow(path)
                 } else {
                     fs.resolve(path)
-                }
-                .map(ResolveAtResult::File)
+                };
+                result.map(ResolveAtResult::File)
             } else {
                 with_fs(dirfd, |fs| {
                     if flags & AT_SYMLINK_NOFOLLOW != 0 {
@@ -160,6 +164,22 @@ impl File {
 
     pub fn is_path_only(&self) -> bool {
         self.path_only
+    }
+
+    pub fn is_append(&self) -> bool {
+        self.inner().is_append()
+    }
+
+    pub fn set_append(&self, append: bool) {
+        self.inner().set_append(append);
+    }
+
+    pub fn readable(&self) -> bool {
+        self.inner().readable()
+    }
+
+    pub fn writable(&self) -> bool {
+        self.inner().writable()
     }
 }
 

@@ -317,6 +317,8 @@ fn handle_syscall_impl(tf: &mut TrapFrame, sysno: Sysno) -> LinuxResult<isize> {
             tf.arg2().into(),
         ),
         Sysno::sched_getparam => sys_sched_getparam(tf.arg0() as _, tf.arg1().into()),
+        Sysno::sched_get_priority_max => sys_sched_get_priority_max(tf.arg0() as _),
+        Sysno::sched_get_priority_min => sys_sched_get_priority_min(tf.arg0() as _),
         Sysno::sched_getattr => sys_sched_getattr(tf.arg0() as _, tf.arg1().into(), tf.arg2() as _, tf.arg3() as _),
         Sysno::sched_setattr => sys_sched_setattr(tf.arg0() as _, tf.arg1().into(), tf.arg2() as _),
         Sysno::getpriority => sys_getpriority(tf.arg0() as _, tf.arg1() as _),
@@ -502,6 +504,7 @@ fn handle_syscall_impl(tf: &mut TrapFrame, sysno: Sysno) -> LinuxResult<isize> {
             tf.arg3().into(),
             tf.arg4() as _,
         ),
+        Sysno::shutdown => sys_shutdown(tf.arg0() as _, tf.arg1() as _),
 
         _ => {
             warn!("Unimplemented syscall: {}", sysno);

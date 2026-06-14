@@ -4,7 +4,7 @@ use core::{
     time::Duration,
 };
 
-use alloc::sync::Arc;
+use alloc::{sync::Arc, vec, vec::Vec};
 use axerrno::{LinuxError, LinuxResult};
 use axio::PollState;
 use axsync::Mutex;
@@ -25,30 +25,78 @@ enum RingBufferStatus {
     Normal,
 }
 
-const RING_BUFFER_SIZE: usize = 65536; // 64 KiB (must be >= PIPE_MAX to prevent pipe-to-pipe splice deadlock)
-const PIPE_WAIT_SLICE: Duration = Duration::from_millis(100);
+const PIPE_BUF_MIN: usize = 4096;
+const PIPE_BUF_MAX: usize = 65536; // 64 KiB (must be >= PIPE_MAX to prevent pipe-to-pipe splice deadlock)
+/// 中文注释：将 pipe 等待切片从 100ms 降到 10ms，确保 hackbench 等密集
+/// pipe 场景下线程能及时响应 SIGINT/SIGKILL，避免 kill 命令长时间阻塞。
+const PIPE_WAIT_SLICE: Duration = Duration::from_millis(10);
 
 struct PipeRingBuffer {
-    arr: [u8; RING_BUFFER_SIZE],
+    arr: Vec<u8>,
     head: usize,
     tail: usize,
     status: RingBufferStatus,
 }
 
 impl PipeRingBuffer {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
-            arr: [0; RING_BUFFER_SIZE],
+            arr: vec![0; PIPE_BUF_MIN],
             head: 0,
             tail: 0,
             status: RingBufferStatus::Empty,
         }
     }
 
+    /// 中文注释：默认只给 pipe 分配 1 页缓冲；真正写入较多数据时，再按 2 倍扩到
+    /// 当前逻辑容量上限。扩容时把环形队列中的有效数据重排成连续布局，避免 head/tail
+    /// 在底层数组长度变化后失效。
+    fn ensure_storage(&mut self, required: usize, max_capacity: usize) {
+        let required = required.min(max_capacity);
+        if required <= self.arr.len() {
+            return;
+        }
+
+        let old_len = self.arr.len();
+        let used = self.available_read();
+        let mut new_len = old_len.max(PIPE_BUF_MIN);
+        while new_len < required {
+            new_len = (new_len.saturating_mul(2)).min(max_capacity);
+            if new_len == old_len {
+                break;
+            }
+        }
+        if new_len <= old_len {
+            return;
+        }
+
+        let mut new_arr = vec![0; new_len];
+        if used > 0 {
+            if self.head < self.tail {
+                new_arr[..used].copy_from_slice(&self.arr[self.head..self.tail]);
+            } else {
+                let first_part = old_len - self.head;
+                new_arr[..first_part].copy_from_slice(&self.arr[self.head..]);
+                new_arr[first_part..used].copy_from_slice(&self.arr[..self.tail]);
+            }
+        }
+
+        self.arr = new_arr;
+        self.head = 0;
+        self.tail = if used == new_len { 0 } else { used };
+        self.status = if used == 0 {
+            RingBufferStatus::Empty
+        } else if used == new_len {
+            RingBufferStatus::Full
+        } else {
+            RingBufferStatus::Normal
+        };
+    }
+
     fn write_byte(&mut self, byte: u8) {
         self.status = RingBufferStatus::Normal;
         self.arr[self.tail] = byte;
-        self.tail = (self.tail + 1) % RING_BUFFER_SIZE;
+        self.tail = (self.tail + 1) % self.arr.len();
         if self.tail == self.head {
             self.status = RingBufferStatus::Full;
         }
@@ -57,7 +105,7 @@ impl PipeRingBuffer {
     fn read_byte(&mut self) -> u8 {
         self.status = RingBufferStatus::Normal;
         let c = self.arr[self.head];
-        self.head = (self.head + 1) % RING_BUFFER_SIZE;
+        self.head = (self.head + 1) % self.arr.len();
         if self.head == self.tail {
             self.status = RingBufferStatus::Empty;
         }
@@ -65,18 +113,18 @@ impl PipeRingBuffer {
     }
 
     /// Get the length of remaining data in the buffer
-    const fn available_read(&self) -> usize {
+    fn available_read(&self) -> usize {
         if matches!(self.status, RingBufferStatus::Empty) {
             0
         } else if self.tail > self.head {
             self.tail - self.head
         } else {
-            self.tail + RING_BUFFER_SIZE - self.head
+            self.tail + self.arr.len() - self.head
         }
     }
 
     /// Get the length of remaining space in the buffer
-    const fn available_write(&self, capacity: usize) -> usize {
+    fn available_write(&self, capacity: usize) -> usize {
         capacity.saturating_sub(self.available_read())
     }
 }
@@ -92,7 +140,7 @@ pub struct Pipe {
 impl Pipe {
     pub fn new() -> (Pipe, Pipe) {
         let buffer = Arc::new(Mutex::new(PipeRingBuffer::new()));
-        let capacity = Arc::new(AtomicUsize::new(RING_BUFFER_SIZE));
+        let capacity = Arc::new(AtomicUsize::new(PIPE_BUF_MAX));
         let wait_queue = Arc::new(WaitQueue::new());
         let read_end = Pipe {
             readable: true,
@@ -136,6 +184,23 @@ impl Pipe {
         ring_buffer.available_write(self.capacity())
     }
 
+    fn has_readable_data(&self) -> bool {
+        self.buffer
+            .try_lock()
+            .is_some_and(|ring_buffer| ring_buffer.available_read() > 0)
+    }
+
+    fn has_writable_room(&self, remaining: usize, atomic_write: bool) -> bool {
+        self.buffer.try_lock().is_some_and(|ring_buffer| {
+            let available = ring_buffer.available_write(self.capacity());
+            if atomic_write {
+                available >= remaining
+            } else {
+                available > 0
+            }
+        })
+    }
+
     pub fn set_capacity(&self, size: usize) -> LinuxResult<usize> {
         if size > i32::MAX as usize {
             return Err(LinuxError::EINVAL);
@@ -148,7 +213,7 @@ impl Pipe {
         if new_capacity < used {
             return Err(LinuxError::EBUSY);
         }
-        if new_capacity > RING_BUFFER_SIZE {
+        if new_capacity > PIPE_BUF_MAX {
             return Err(LinuxError::EPERM);
         }
 
@@ -162,6 +227,8 @@ impl Pipe {
     pub fn write_available(&self, buf: &[u8]) -> usize {
         let mut ring_buffer = self.buffer.lock();
         let avail = ring_buffer.available_write(self.capacity()).min(buf.len());
+        let target_used = ring_buffer.available_read() + avail;
+        ring_buffer.ensure_storage(target_used, self.capacity());
         for i in 0..avail {
             ring_buffer.write_byte(buf[i]);
         }
@@ -208,7 +275,11 @@ impl FileLike for Pipe {
                     return Err(LinuxError::EINTR);
                 }
                 self.wait_queue.wait_timeout_until(PIPE_WAIT_SLICE, || {
-                    self.closed() || self.available_read_len() > 0
+                    // 中文注释：条件闭包运行时已经持有 wait queue 的内部 guard，
+                    // 这里只能做 `try_lock()` 探测，不能再阻塞拿 pipe buffer 锁。
+                    // `have_signals()` 让阻塞线程在收到信号时立即退出等待，
+                    // 避免 kill 在 hackbench 等密集 pipe 场景下长时间挂起。
+                    self.closed() || self.has_readable_data() || have_signals()
                 });
                 continue;
             }
@@ -264,20 +335,15 @@ impl FileLike for Pipe {
                 }
                 self.wait_queue.wait_timeout_until(PIPE_WAIT_SLICE, || {
                     self.closed()
-                        || if atomic_write {
-                            self.available_write_len() >= remaining
-                        } else {
-                            self.available_write_len() > 0
-                        }
+                        || self.has_writable_room(remaining, atomic_write)
+                        || have_signals()
                 });
                 continue;
             }
-            for _ in 0..loop_write {
-                if write_size == total_len {
-                    drop(ring_buffer);
-                    self.wait_queue.notify_all(false);
-                    return Ok(write_size);
-                }
+            let chunk_write = loop_write.min(remaining);
+            let target_used = ring_buffer.available_read() + chunk_write;
+            ring_buffer.ensure_storage(target_used, self.capacity());
+            for _ in 0..chunk_write {
                 ring_buffer.write_byte(buf[write_size]);
                 write_size += 1;
             }

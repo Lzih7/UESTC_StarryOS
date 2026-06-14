@@ -252,4 +252,45 @@ impl FileLike for Socket {
                 LinuxError::ENOTSOCK
             })
     }
+
+    // 中文注释：`FileLike::close` 默认实现是 no-op。socket 走 `sys_close` 或进程
+    // 退出时如果不主动 unlisten，`LISTEN_TABLE` 里的 entry 会一直占着端口，
+    // 下一轮 `iperf3 -s` / `netserver` 就会在 `listen()` 上撞 `EADDRINUSE`。
+    // 这里在 FD drop 路径上同步 unlisten，并把 smoltcp 的 socket 标记为 closed。
+    fn close(self: Arc<Self>) -> LinuxResult {
+        // 中文注释：这里**不能**直接调 `inner.shutdown()`。
+        // `Arc<dyn FileLike>` 可能被 `dup` / `fork` 出多份（如 netperf 主进程和它
+        // fork 出来的子进程会同时持有控制连接的 Arc），这时关掉一个 fd 不应终结
+        // 底层 socket；只有最后一个 Arc 走 `Drop` 路径时再 unlisten/发 FIN 即可。
+        // 之前在这里 `shutdown()` 会导致 LISTENING 状态的 socket 在子进程 close 监听
+        // fd 时被误 unlisten，把 netserver 的 12865 提前释放掉，后续 netperf 全部
+        // `establish_control could not establish` 失败。
+        // UDP 没有 listen 状态，smoltcp socket 由 SOCKET_SET 管理，同样无需在此操作。
+        Ok(())
+    }
+}
+
+// 中文注释：netserver / iperf3 走 `kill -9` 或被父进程清掉时不会走 `sys_close`，
+// 而是直接被内核从 task 列表里摘掉；这时 `FileLike::close` 不会被调用。
+// 必须再补 `Drop`，让 `Arc<dyn FileLike>` 引用计数归零时仍能 unlisten。
+// 用 `try_lock` 避免和并发 send/recv 互锁。
+impl Drop for Socket {
+    fn drop(&mut self) {
+        match self {
+            Socket::Tcp(tcpsocket) => {
+                warn!("[DBG] Socket::Drop TCP, state={}, is_listening={}", 0, tcpsocket.try_lock().is_some());
+                if let Some(inner) = tcpsocket.try_lock() {
+                    // smoltcp 升级后 `local_addr` 字段已私有化，
+                    // 改走公开的 `local_addr()` 访问器；未 bind 时回退为 0。
+                    // 注意：这里 `SocketAddr` 是 `core::net::SocketAddr`，`port` 是方法。
+                    let port_before = inner.local_addr().map(|a| a.port()).unwrap_or(0);
+                    warn!("[DBG] Socket::Drop TCP port={}, calling shutdown", port_before);
+                    inner.shutdown().ok();
+                }
+            }
+            Socket::Udp(_) => {
+                warn!("[DBG] Socket::Drop UDP");
+            }
+        }
+    }
 }

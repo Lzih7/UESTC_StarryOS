@@ -328,6 +328,14 @@ impl<M: RawMutex> File<M> {
         self.flags.contains(FileFlags::APPEND)
     }
 
+    pub fn set_append(&mut self, append: bool) {
+        if append {
+            self.flags.insert(FileFlags::APPEND);
+        } else {
+            self.flags.remove(FileFlags::APPEND);
+        }
+    }
+
     /// 返回当前文件偏移，不做 seek，因此不会把超过 EOF 的合法偏移裁回文件大小。
     pub fn position(&self) -> u64 {
         self.position

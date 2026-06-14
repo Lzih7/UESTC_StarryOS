@@ -111,6 +111,9 @@ const EMBEDDED_LIBGCC_S_SO: &[u8] = include_bytes!(
 #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
 const EMBEDDED_LIBGCC_S_SO: &[u8] = &[];
 
+const EMBEDDED_RV_LTP_CASES: &str = include_str!("rv_case");
+const EMBEDDED_LA_LTP_CASES: &str = include_str!("la_case");
+
 fn ensure_libgcc_runtime() {
     // 中文注释：评测盘是系统提供的，不能直接修改；
     // 这里把当前架构的 `libgcc_s.so.1` 编进内核，并在 rootfs 挂好后立刻落盘。
@@ -139,6 +142,16 @@ fn ensure_libgcc_runtime() {
         "installed embedded libgcc_s.so.1 ({} bytes)",
         EMBEDDED_LIBGCC_S_SO.len()
     );
+}
+
+fn ensure_ltp_case_lists() {
+    // 中文注释：把两套架构各自验证通过的 LTP 白名单一起写入根文件系统，
+    // 这样 `init.sh` 只需要按 `ARCH` 选文件，不必再内嵌很长的 case 列表。
+    let fs = FS_CONTEXT.lock();
+    fs.write("/rv_case", EMBEDDED_RV_LTP_CASES.as_bytes())
+        .expect("failed to install /rv_case");
+    fs.write("/la_case", EMBEDDED_LA_LTP_CASES.as_bytes())
+        .expect("failed to install /la_case");
 }
 
 // ============================================================================
@@ -173,6 +186,7 @@ fn main() {
     // 如果挂载失败，内核无法继续运行，直接 panic。
     starry_core::vfs::mount_all().expect("Failed to mount vfs");
     ensure_libgcc_runtime();
+    ensure_ltp_case_lists();
 
     // -------------------------------------------------------------------------
     // 步骤 3：设置环境变量

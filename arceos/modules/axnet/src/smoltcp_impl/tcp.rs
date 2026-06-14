@@ -302,13 +302,17 @@ impl TcpSocket {
             let bound_endpoint = self.bound_endpoint()?;
             let handle = unsafe { self.handle.get().read() }
                 .unwrap_or_else(|| SOCKET_SET.add(SocketSetWrapper::new_tcp_socket()));
+
+            if !self.is_reuse_addr() {
+                // 中文注释：必须先做 `bind_check` 再调 `set_bound_endpoint`，
+                // 否则刚被写入 bound_endpoint 的本 socket 会被 `bind_check` 当成
+                // 占用者撞回 `EADDRINUSE`，netperf 这类依赖 ephemeral 端口建连
+                // （bind 0.0.0.0:0）的客户端会直接建连失败。
+                SOCKET_SET.bind_check(true, local_endpoint.addr, local_endpoint.port)?;
+            }
             SOCKET_SET.with_socket_mut::<tcp::Socket, _, _>(handle, |socket| {
                 socket.set_bound_endpoint(bound_endpoint);
             });
-
-            if !self.is_reuse_addr() {
-                SOCKET_SET.bind_check(true, local_endpoint.addr, local_endpoint.port)?;
-            }
             Ok(())
         })
         .unwrap_or_else(|_| ax_err!(InvalidInput, "socket bind() failed: already bound"))
@@ -353,34 +357,38 @@ impl TcpSocket {
 
     /// Close the connection.
     pub fn shutdown(&self) -> AxResult {
-        // stream
-        self.update_state(STATE_CONNECTED, STATE_CLOSED, || {
+        // 中文注释：Linux `shutdown(SHUT_WR)` 是半关闭——发 FIN 后本端 `recv`
+        // 仍能读到对端残余数据（典型场景：netperf 发完 SHUTDOWN 命令后
+        // `shutdown(SHUT_WR)` 控制连接，再 `recv` 等 netserver 的 "OK" 响应）。
+        // 如果直接把 wrapper state 推到 CLOSED，`TcpSocket::recv` 第一行的
+        // `is_connected()` 检查会立刻返回 NotConnected，排在 smoltcp `recv_queue`
+        // 里的对端数据会被直接吞掉。
+        // 正确做法：只调用 smoltcp 的 `socket.close()`（内部转 FinWait1/2，
+        // `may_recv()` 在对端 FIN 时变 false 让 `recv` 自然返回 0/EOF），
+        // wrapper state 保持 CONNECTED。后续 fd 关闭时，Drop 路径上的
+        // `update_state(CONNECTED→CLOSED)` 仍能跑。
+        if self.get_state() == STATE_CONNECTED {
             // SAFETY: `self.handle` should be initialized in a connected socket, and
             // no other threads can read or write it.
             let handle = unsafe { self.handle.get().read().unwrap() };
             SOCKET_SET.with_socket_mut::<tcp::Socket, _, _>(handle, |socket| {
-                debug!("TCP socket {}: shutting down", handle);
+                debug!("TCP socket {}: half-close (SHUT_WR)", handle);
                 socket.close();
             });
-            unsafe { self.local_addr.get().write(UNSPECIFIED_ENDPOINT) }; // clear bound address
             SOCKET_SET.poll_interfaces();
-            Ok(())
-        })
-        .unwrap_or(Ok(()))?;
+        }
 
-        // listener
-        self.update_state(STATE_LISTENING, STATE_CLOSED, || {
+        // 监听 socket 没有半关闭语义，shutdown = unlisten + 关闭
+        if self.get_state() == STATE_LISTENING {
             // SAFETY: `self.local_addr` should be initialized in a listening socket,
             // and no other threads can read or write it.
             let local_port = unsafe { self.local_addr.get().read().port };
             unsafe { self.local_addr.get().write(UNSPECIFIED_ENDPOINT) }; // clear bound address
             LISTEN_TABLE.unlisten(local_port);
             SOCKET_SET.poll_interfaces();
-            Ok(())
-        })
-        .unwrap_or(Ok(()))?;
+        }
 
-        // ignore for other states
+        // 其它状态（CLOSED / BUSY / CONNECTING）一律忽略
         Ok(())
     }
 
@@ -419,12 +427,14 @@ impl TcpSocket {
                         .recv_slice(buf)
                         .map_err(|_| ax_err_type!(BadState, "socket recv() failed"))?;
                     Ok(len)
-                } else if !socket.is_active() {
-                    // not open
-                    ax_err!(ConnectionRefused, "socket recv() failed")
                 } else if !socket.may_recv() {
                     // connection closed
                     Ok(0)
+                } else if !socket.is_active() {
+                    // 中文注释：对端正常发完 FIN 后，smoltcp 可能已经不再 active，
+                    // 但这时语义上应该先返回 EOF(0)，而不是把正常关连误报成
+                    // `ECONNREFUSED`。`netperf TCP_CRR` 会频繁走这条收尾路径。
+                    ax_err!(ConnectionRefused, "socket recv() failed")
                 } else {
                     // no more data
                     Err(AxError::WouldBlock)
@@ -453,10 +463,10 @@ impl TcpSocket {
                         .recv_slice(buf)
                         .map_err(|_| ax_err_type!(BadState, "socket recv() failed"))?;
                     Ok(len)
-                } else if !socket.is_active() {
-                    ax_err!(ConnectionRefused, "socket recv() failed")
                 } else if !socket.may_recv() {
                     Ok(0)
+                } else if !socket.is_active() {
+                    ax_err!(ConnectionRefused, "socket recv() failed")
                 } else {
                     Err(AxError::WouldBlock)
                 }
@@ -470,10 +480,10 @@ impl TcpSocket {
                             .recv_slice(buf)
                             .map_err(|_| ax_err_type!(BadState, "socket recv() failed"))?;
                         Ok(len)
-                    } else if !socket.is_active() {
-                        ax_err!(ConnectionRefused, "socket recv() failed")
                     } else if !socket.may_recv() {
                         Ok(0)
+                    } else if !socket.is_active() {
+                        ax_err!(ConnectionRefused, "socket recv() failed")
                     } else if wall_time() >= deadline {
                         // 中文注释：这里要在“当前无数据”分支直接检查截止时间，
                         // 否则阻塞接收会一直循环 `WouldBlock`，永远不会超时。
@@ -598,7 +608,7 @@ impl TcpSocket {
 /// Private methods
 impl TcpSocket {
     #[inline]
-    fn get_state(&self) -> u8 {
+    pub fn get_state(&self) -> u8 {
         self.state.load(Ordering::Acquire)
     }
 
@@ -790,7 +800,14 @@ fn get_ephemeral_port() -> AxResult<u16> {
         } else {
             *curr += 1;
         }
-        if LISTEN_TABLE.can_listen(port) {
+        // 中文注释：`bind(0.0.0.0:0)` 不能只避开监听表，还要避开已经绑定但尚未
+        // 进入 listen 状态的 TCP 端口；否则用户态会在后续 `bind_check()` 上撞出
+        // `EADDRINUSE`，netperf 的 control socket 就会直接建连失败。
+        if LISTEN_TABLE.can_listen(port)
+            && SOCKET_SET
+                .bind_check(true, UNSPECIFIED_ENDPOINT.addr, port)
+                .is_ok()
+        {
             return Ok(port);
         }
         tries += 1;

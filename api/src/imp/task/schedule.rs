@@ -1,7 +1,7 @@
 use axerrno::{LinuxError, LinuxResult};
 use axhal::time::TimeValue;
 use axtask::{AxCpuMask, current};
-use core::ffi::c_int;
+use core::{ffi::c_int, time::Duration};
 use linux_raw_sys::general::{
     __kernel_clockid_t, CLOCK_MONOTONIC, CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME,
     CLOCK_THREAD_CPUTIME_ID, PRIO_PGRP, PRIO_PROCESS, PRIO_USER, TIMER_ABSTIME, timespec,
@@ -19,15 +19,25 @@ pub fn sys_sched_yield() -> LinuxResult<isize> {
     Ok(0)
 }
 
+const MAX_SLEEP_SLICE: Duration = Duration::from_millis(50);
+
 fn sleep_impl(clock: impl Fn() -> TimeValue, dur: TimeValue) -> TimeValue {
     debug!("sleep_impl <= {:?}", dur);
     let start = clock();
+    let deadline = start + dur;
 
-    while clock() < start + dur {
+    while let Some(remaining) = deadline.checked_sub(clock()) {
+        if remaining.is_zero() {
+            break;
+        }
         if have_signals() {
             break;
         }
-        axtask::yield_now();
+        // 中文注释：axtask 的底层定时器使用 realtime/wall clock deadline，
+        // 这里先把"还剩多久"折算成相对时长，再挂到 wall clock 上，避免把
+        // CLOCK_MONOTONIC 的绝对时间直接喂给另一个时钟域。
+        let sleep_for = remaining.min(MAX_SLEEP_SLICE);
+        axtask::sleep_until(axhal::time::wall_time() + sleep_for);
     }
 
     clock() - start
@@ -117,9 +127,9 @@ pub fn sys_sched_getaffinity(
         .get_as_mut_slice(mask_bytes.len())?
         .copy_from_slice(mask_bytes);
 
-    // 中文注释：Linux 成功返回的是“实际写回的 cpumask 字节数”，不是 0。
-    // 一些用户态程序会据此判断 affinity mask 是否有效；返回 0 会把“成功”
-    // 误读成“没有可用 CPU”，进而在后续解析 CPU 号时直接报 EINVAL。
+    // 中文注释：Linux 成功返回的是"实际写回的 cpumask 字节数"，不是 0。
+    // 一些用户态程序会据此判断 affinity mask 是否有效；返回 0 会把"成功"
+    // 误读成"没有可用 CPU"，进而在后续解析 CPU 号时直接报 EINVAL。
     Ok(mask_bytes.len() as isize)
 }
 
@@ -191,6 +201,24 @@ pub fn sys_sched_getparam(
     Ok(0)
 }
 
+pub fn sys_sched_get_priority_max(policy: i32) -> LinuxResult<isize> {
+    match policy {
+        1 => Ok(99),  // SCHED_FIFO
+        2 => Ok(99),  // SCHED_RR
+        0 => Ok(0),   // SCHED_OTHER
+        _ => Err(LinuxError::EINVAL),
+    }
+}
+
+pub fn sys_sched_get_priority_min(policy: i32) -> LinuxResult<isize> {
+    match policy {
+        1 => Ok(1),   // SCHED_FIFO
+        2 => Ok(1),   // SCHED_RR
+        0 => Ok(0),   // SCHED_OTHER
+        _ => Err(LinuxError::EINVAL),
+    }
+}
+
 pub fn sys_getpriority(which: u32, who: u32) -> LinuxResult<isize> {
     debug!("sys_getpriority <= which: {}, who: {}", which, who);
 
@@ -230,11 +258,16 @@ pub fn sys_sched_getattr(
         return Err(LinuxError::EPERM);
     }
     // sched_attr: size(4) + policy(4) + flags(8) + nice(4) + priority(4) + runtime(8) + deadline(8) + period(8) = 48 bytes
-    if size < 48 {
+    // Linux 不同版本 `struct sched_attr` 的大小不同。musl 的
+    // `sched_getparam()` 在 LoongArch 上可能内部转调 `sched_getattr`
+    // 并传入 `sizeof(struct sched_param) = 4`。这里只拒绝明显非法的
+    // size，其余全部接受并填充零值。
+    if size < 4 {
         return Err(LinuxError::EINVAL);
     }
+    let fill_len = 48.min(size as usize);
     let zeros = [0u8; 48];
-    attr.write_bytes(&zeros)?;
+    attr.write_bytes(&zeros[..fill_len])?;
     Ok(0)
 }
 

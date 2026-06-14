@@ -1,8 +1,13 @@
+use core::sync::atomic::{AtomicUsize, Ordering};
+
 use crate::page_iter_wrapper::{PAGE_SIZE_4K, PageIterWrapper};
 use axalloc::{UsageKind, global_allocator};
 use axhal::mem::{phys_to_virt, virt_to_phys};
 use axhal::paging::{MappingFlags, PageSize, PageTable};
 use memory_addr::{PhysAddr, VirtAddr};
+
+static TLB_FLUSH_BATCH: AtomicUsize = AtomicUsize::new(0);
+const TLB_BATCH_SIZE: usize = 1024;
 
 #[cfg(feature = "cow")]
 use crate::frameinfo::frame_table;
@@ -131,8 +136,16 @@ impl Backend {
                 if let Ok((frame, _page_size, tlb)) = pt.unmap(addr) {
                     // Deallocate the physical frame if there is a mapping in the
                     // page table.
-                    tlb.flush();
                     dealloc_frame(frame, align);
+                    // QEMU 上逐页 TLB 冲刷极慢，批量处理
+                    if cfg!(any(target_arch = "riscv64", target_arch = "loongarch64")) {
+                        let n = TLB_FLUSH_BATCH.fetch_add(1, Ordering::Relaxed) + 1;
+                        if n % TLB_BATCH_SIZE == 0 {
+                            tlb.flush();
+                        }
+                    } else {
+                        tlb.flush();
+                    }
                 } else {
                     // Deallocation is needn't if the page is not mapped.
                 }

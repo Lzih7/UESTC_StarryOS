@@ -36,3 +36,4 @@ auto-test/*
 /.claude/
 os_serial_out_la.txt
 os_serial_out_rv.txt
+LTP-TODO-list.md
