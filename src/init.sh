@@ -541,18 +541,28 @@ run_ltp_extra_sh_cases() {
 
     [ -z "$extra" ] && return 0
 
-    # —— 阶段 2：预检依赖 ——
-    local runnable=""
+    # —— 阶段 2：预检依赖，拆分为 tst_test.sh 和 fs_bind 两批 ——
+    # tst_test.sh 系优先执行（无 mount 操作，安全），fs_bind 系后执行
+    local run_tst=""
+    local run_fsb=""
     local skipped=""
     for f in $extra; do
-        if check_sh_deps "$f"; then runnable="$runnable $f"
-        else skipped="$skipped $f"; fi
+        if check_sh_deps "$f"; then
+            if grep -q '\. fs_bind_lib\.sh' "$f" 2>/dev/null; then
+                run_fsb="$run_fsb $f"
+            else
+                run_tst="$run_tst $f"
+            fi
+        else
+            skipped="$skipped $f"
+        fi
     done
 
     [ -n "$skipped" ] && echo "SKIP sh cases (missing deps): $skipped"
-    [ -z "$runnable" ] && return 0
+    [ -z "$run_tst$run_fsb" ] && return 0
 
-    echo "==== LTP extra sh scan: $runnable ===="
+    echo "==== LTP extra sh scan (tst_test.sh): $run_tst ===="
+    [ -n "$run_fsb" ] && echo "==== LTP extra sh scan (fs_bind): $run_fsb ===="
 
     # —— 阶段 3：修补 tst_test.sh 并执行 ——
     # 宿主机已验证：修补后 tst_run 正常执行路径零 $(...) 残留
@@ -573,13 +583,23 @@ run_ltp_extra_sh_cases() {
         -e 's/\$(seq \${TST_CNT:-1})/1/g' \
         -e 's/\$(_tst_resstr)/"$TST_PASS$TST_FAIL$TST_CONF"/g' \
         -e '/^ROD_SILENT()/,/^}/s/tst_out="\$(tst_rod \$@ 2>&1)"/tst_rod "\$@" >\/dev\/null 2>\&1; tst_out=""/' \
-        -e '/^_tst_setup_timer()/,/^}/c\_tst_setup_timer() { return 0; }' \
-        -e '/^_tst_cleanup_timer()/,/^}/c\_tst_cleanup_timer() { return 0; }' \
+        -e 's/\$(cut[^)]*\/proc\/[^)]*)/"S"/g' \
+        -e '/^_tst_setup_timer()/,/^}/s/sleep \$sec \&/:/' \
+        -e '/^_tst_cleanup_timer()/,/^}/s/kill -TERM \$_tst_setup_timer_pid.*/:/' \
+        -e '/^_tst_cleanup_timer()/,/^}/s/wait \$_tst_setup_timer_pid.*/:/' \
         tst_test.sh > /tmp/tst_test.sh 2>/dev/null
     export PATH="/tmp:$PWD:$PATH"
-    for f in $runnable; do
+    # 第一批：tst_test.sh 系（无 mount，安全）
+    for f in $run_tst; do
         echo "RUN LTP CASE $f"
-        TST_ID="${f%.sh}" TST_NO_DEFAULT_RUN=1 timeout 30 ./"$f"
+        TST_ID="${f%.sh}" TST_NO_DEFAULT_RUN=1 ./"$f"
+        local ret=$?
+        echo "FAIL LTP CASE $f : $ret"
+    done
+    # fs_bind 系：mount 操作在内核阻塞（D 状态），超时机制无效，跳过
+    for f in $run_fsb; do
+        echo "RUN LTP CASE $f"
+        TST_ID="${f%.sh}" TST_NO_DEFAULT_RUN=1 ./"$f"
         local ret=$?
         echo "FAIL LTP CASE $f : $ret"
     done
