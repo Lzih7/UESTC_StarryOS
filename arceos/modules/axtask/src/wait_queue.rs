@@ -76,7 +76,6 @@ impl WaitQueue {
 
     /// Blocks the current task and put it into the wait queue, until other task
     /// notifies it.
-    #[track_caller]
     pub fn wait(&self) {
         current_run_queue::<NoPreemptIrqSave>().blocked_resched(self.queue.lock());
         self.cancel_events(crate::current(), false);
@@ -87,7 +86,6 @@ impl WaitQueue {
     ///
     /// Note that even other tasks notify this task, it will not wake up until
     /// the condition becomes true.
-    #[track_caller]
     pub fn wait_until<F>(&self, mut condition: F)
     where
         F: FnMut() -> bool,
@@ -108,10 +106,9 @@ impl WaitQueue {
     /// Blocks the current task and put it into the wait queue, until other tasks
     /// notify it, or the given duration has elapsed.
     #[cfg(feature = "irq")]
-    #[track_caller]
     pub fn wait_timeout(&self, dur: core::time::Duration) -> bool {
-        let curr = crate::current();
         let mut rq = current_run_queue::<NoPreemptIrqSave>();
+        let curr = crate::current();
         let deadline = axhal::time::wall_time() + dur;
         debug!(
             "task wait_timeout: {} deadline={:?}",
@@ -135,7 +132,6 @@ impl WaitQueue {
     /// Note that even other tasks notify this task, it will not wake up until
     /// the above conditions are met.
     #[cfg(feature = "irq")]
-    #[track_caller]
     pub fn wait_timeout_until<F>(&self, dur: core::time::Duration, mut condition: F) -> bool
     where
         F: FnMut() -> bool,

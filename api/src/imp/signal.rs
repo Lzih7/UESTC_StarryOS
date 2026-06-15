@@ -18,7 +18,8 @@ use starry_core::{
 use crate::{
     ptr::{UserConstPtr, UserPtr, nullable},
     signal::{
-        check_signals, send_signal_process, send_signal_process_group, send_signal_thread,
+        BLOCK_NEXT_SIGNAL_CHECK, check_signals, send_signal_process, send_signal_process_group,
+        send_signal_thread,
     },
     time::TimeValueLike,
 };
@@ -263,7 +264,7 @@ pub fn sys_rt_sigreturn(tf: &mut TrapFrame) -> LinuxResult<isize> {
     // 导致 `setitimer01` 这样的场景卡在 handler 风暴里。
     // 如果 pending 的是别的信号，则不跳过，让 `sigpending02` 这类
     // “不同信号应连续递送”的语义继续成立。
-    ext.thread_data().block_next_signal_check.store(
+    BLOCK_NEXT_SIGNAL_CHECK.store(
         returning_signo.is_some_and(|signo| pending_after.has(signo)),
         Ordering::SeqCst,
     );

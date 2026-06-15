@@ -11,7 +11,6 @@ documentation = "https://arceos-org.github.io/arceos/axtask/index.html"
 
 [features]
 default = []
-task_diag = []
 
 multitask = [
     "dep:axconfig",

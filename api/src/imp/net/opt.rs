@@ -30,21 +30,15 @@ pub fn sys_getsockopt(
         input_len
     );
 
-    // 中文注释：先统一校验 `fd` 仍然是一个有效 socket。
-    // 否则像 netperf 的 TCP_CRR 路径里，数据 socket 已经 `close(fd)` 之后，
-    // `getsockopt(fd, SO_ERROR)` 还会错误地返回成功，接着把后续
-    // `shutdown/recvfrom` 的状态机一起带偏。
-    let socket = Socket::from_fd(fd)?;
-
     let value = match (level, optname) {
         // 中文注释：当前先补齐 `SO_REUSEADDR`，让 iperf/netperf 这类
         // 会显式设置复用标志的服务端按 Linux 语义走下去。
-        (SOL_SOCKET, SO_REUSEADDR) => socket.reuse_addr() as u32,
-        (SOL_SOCKET, SO_TYPE) => socket.socket_type(),
+        (SOL_SOCKET, SO_REUSEADDR) => Socket::from_fd(fd)?.reuse_addr() as u32,
+        (SOL_SOCKET, SO_TYPE) => Socket::from_fd(fd)?.socket_type(),
         (SOL_SOCKET, SO_ERROR) => 0,
         (SOL_SOCKET, SO_BROADCAST) => 0,
-        (SOL_SOCKET, SO_SNDBUF | SO_SNDBUFFORCE) => socket.send_buf_size() as u32,
-        (SOL_SOCKET, SO_RCVBUF | SO_RCVBUFFORCE) => socket.recv_buf_size() as u32,
+        (SOL_SOCKET, SO_SNDBUF | SO_SNDBUFFORCE) => Socket::from_fd(fd)?.send_buf_size() as u32,
+        (SOL_SOCKET, SO_RCVBUF | SO_RCVBUFFORCE) => Socket::from_fd(fd)?.recv_buf_size() as u32,
         (SOL_IP, IP_TTL) => 64,
         _ => 0,
     };
@@ -79,21 +73,18 @@ pub fn sys_setsockopt(
         optval.address(),
         optlen
     );
-    // 中文注释：和 `getsockopt()` 一样，先确认 `fd` 还有效，避免对
-    // 已关闭 socket 的 `setsockopt()` 误报成功。
-    let socket = Socket::from_fd(fd)?;
     match (level as u32, optname as u32) {
         (SOL_SOCKET, SO_REUSEADDR) => {
             let reuse_addr = *optval.cast::<u32>().get_as_mut()? != 0;
-            socket.set_reuse_addr(reuse_addr);
+            Socket::from_fd(fd)?.set_reuse_addr(reuse_addr);
         }
         (SOL_SOCKET, SO_SNDBUF | SO_SNDBUFFORCE) => {
             let size = *optval.cast::<u32>().get_as_mut()? as usize;
-            socket.set_send_buf_size(size);
+            Socket::from_fd(fd)?.set_send_buf_size(size);
         }
         (SOL_SOCKET, SO_RCVBUF | SO_RCVBUFFORCE) => {
             let size = *optval.cast::<u32>().get_as_mut()? as usize;
-            socket.set_recv_buf_size(size);
+            Socket::from_fd(fd)?.set_recv_buf_size(size);
         }
         (SOL_SOCKET, opt)
             if opt == SO_RCVTIMEO || opt == SO_RCVTIMEO_OLD || opt == SO_RCVTIMEO_NEW =>
@@ -102,12 +93,12 @@ pub fn sys_setsockopt(
                 .cast::<linux_raw_sys::general::__kernel_sock_timeval>()
                 .get_as_mut()?;
             let timeout = timeout.try_into_time_value()?;
-            socket.set_recv_timeout_ns(timeout.as_nanos() as u64);
+            Socket::from_fd(fd)?.set_recv_timeout_ns(timeout.as_nanos() as u64);
         }
         (SOL_SOCKET, SO_BROADCAST | SO_BINDTODEVICE) => {}
         (SOL_IP, IP_TTL) => {
             let ttl = *optval.cast::<u32>().get_as_mut()? as u8;
-            socket.set_ip_ttl(ttl);
+            Socket::from_fd(fd)?.set_ip_ttl(ttl);
         }
         (SOL_TCP, TCP_NODELAY) => {}
         _ => {}

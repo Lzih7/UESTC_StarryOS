@@ -156,6 +156,18 @@ pub(crate) fn clear_process_file_mappings(pid: Pid) {
     SHARED_FILE_MAPPINGS.write().remove(&pid);
 }
 
+fn read_file_range(file: &mut axfs_ng::File<RawMutex>, offset: u64, buf: &mut [u8]) -> LinuxResult<usize> {
+    let mut done = 0;
+    while done < buf.len() {
+        let read = file.read_at(&mut buf[done..], offset + done as u64)?;
+        if read == 0 {
+            break;
+        }
+        done += read;
+    }
+    Ok(done)
+}
+
 fn write_file_range(file: &mut axfs_ng::File<RawMutex>, offset: u64, buf: &[u8]) -> LinuxResult<()> {
     let mut done = 0;
     while done < buf.len() {
@@ -165,6 +177,28 @@ fn write_file_range(file: &mut axfs_ng::File<RawMutex>, offset: u64, buf: &[u8])
         }
         done += written;
     }
+    Ok(())
+}
+
+fn sync_mapping_from_file(
+    aspace: &axmm::AddrSpace,
+    mapping: &SharedFileMapping,
+    sync_start: usize,
+    sync_end: usize,
+) -> LinuxResult<()> {
+    let mut buf = vec![0u8; sync_end - sync_start];
+    let file_offset = mapping.file_offset + (sync_start - mapping.start) as u64;
+    {
+        let mut file = mapping.file.lock();
+        let file_len = file.inner().len()? as u64;
+        if file_offset < file_len {
+            let available = ((file_len - file_offset) as usize).min(buf.len());
+            read_file_range(&mut file, file_offset, &mut buf[..available])?;
+        }
+    }
+    aspace
+        .write(VirtAddr::from(sync_start), mapping.page_size, &buf)
+        .map_err(|_| LinuxError::ENOMEM)?;
     Ok(())
 }
 
@@ -263,22 +297,7 @@ fn sync_process_file_mappings(
     let invalidate = flags & MS_INVALIDATE != 0;
     for_each_mapping_overlap(&mappings, start, end, |mapping, overlap_start, overlap_end| {
         if invalidate {
-            // Linux 的 MS_INVALIDATE 语义是“让其它映射失效/下次重新观察文件内容”，
-            // 不是把文件内容主动重新灌回当前映射。
-            //
-            // 之前这里反向执行 `file -> mapping`，会在持有地址空间锁时大范围改写
-            // 共享文件映射；`lmbench` 的 `lat_pagefault` 正是高频走
-            // `mmap(MAP_SHARED) + msync(MS_INVALIDATE)`，在 loongarch64 + glibc
-            // 上容易把这条路径放大成卡死。
-            //
-            // 当前内核还没有完整的页缓存失效机制，因此这里退化成：
-            // - 如请求了 MS_SYNC，先把脏页刷回文件；
-            // - 然后把 INVALIDATE 当成 no-op，而不是反向回填映射。
-            if do_sync {
-                sync_mapping_to_file(aspace, mapping, overlap_start, overlap_end, true)
-            } else {
-                Ok(())
-            }
+            sync_mapping_from_file(aspace, mapping, overlap_start, overlap_end)
         } else {
             sync_mapping_to_file(aspace, mapping, overlap_start, overlap_end, do_sync)
         }

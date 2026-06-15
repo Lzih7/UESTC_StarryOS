@@ -50,9 +50,9 @@ mkdir -p "$WORK_DIR"
 cd "$WORK_DIR"
 
 echo "=== Step 3: Clone repository ==="
-git clone https://gitlab.eduxiji.net/T202610614999585/T202510003996120-1441.git
-cd T202510003996120-1441
-git checkout main
+git clone https://codeup.aliyun.com/68d14676f3eec50950f5181e/uestc-starry-os.git
+cd uestc-starry-os
+git checkout master
 
 echo "=== Step 4: Copy sdcard-rv.img (4GB, please wait...) ==="
 echo "Source: $BASE_DIR/sdcard-rv.img"

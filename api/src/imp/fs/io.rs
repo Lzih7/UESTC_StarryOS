@@ -78,16 +78,6 @@ pub fn sys_read(fd: i32, buf: UserPtr<u8>, len: usize) -> LinuxResult<isize> {
 
     // 中文注释：loongarch64/aarch64 这类架构下，内核不能把用户虚拟地址
     // 直接当成普通 `&mut [u8]` 去写；先读到内核临时缓冲，再统一回写用户态。
-    // 但 `lmbench` 的 `Simple read` 是 1 字节循环读，如果每次都 `Vec` 分配，
-    // 分配器成本会被极度放大。这里先给小读一个栈上快路径，大读仍保留原逻辑。
-    const SMALL_READ_BUF_SIZE: usize = 256;
-    if len <= SMALL_READ_BUF_SIZE {
-        let mut small_buf = [0u8; SMALL_READ_BUF_SIZE];
-        let read = get_read_file_like(fd)?.read(&mut small_buf[..len])?;
-        write_user_buf(buf, &small_buf[..read])?;
-        return Ok(read as _);
-    }
-
     let mut kernel_buf = vec![0; len];
     let read = get_read_file_like(fd)?.read(&mut kernel_buf)?;
     write_user_buf(buf, &kernel_buf[..read])?;

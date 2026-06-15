@@ -938,16 +938,7 @@ pub fn sys_utimensat(
     times: UserConstPtr<timespec>,
     flags: u32,
 ) -> LinuxResult<isize> {
-    // 中文注释：`futimens(fd, ...)` 会走到 `utimensat(fd, NULL, ...)`。
-    // 这里如果一看到 `path == NULL` 就直接按 `EFAULT` 处理，会把所有
-    // 基于 fd 的更新时间操作都误杀掉，`libctest` 的 `utime` 也会连带失败。
-    // 因此只在“既没有路径、也没有有效 fd 目标”的场景下继续报错。
-    let effective_flags = if path.is_null() && dirfd != AT_FDCWD {
-        flags | AT_EMPTY_PATH
-    } else {
-        flags
-    };
-    if path.is_null() && effective_flags & AT_EMPTY_PATH == 0 {
+    if path.is_null() && flags & AT_EMPTY_PATH == 0 {
         return Err(LinuxError::EFAULT);
     }
     fn utime_to_duration(time: &timespec) -> Option<LinuxResult<Duration>> {
@@ -976,7 +967,7 @@ pub fn sys_utimensat(
         path,
         atime,
         mtime,
-        effective_flags,
+        flags,
         use_current_time_permission,
     )?;
     Ok(0)

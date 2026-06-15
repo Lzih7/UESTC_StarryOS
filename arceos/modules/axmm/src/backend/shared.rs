@@ -67,11 +67,7 @@ impl Backend {
                 if page_size.is_huge() {
                     return false;
                 }
-                if cfg!(any(target_arch = "riscv64", target_arch = "loongarch64")) {
-                    tlb.ignore();
-                } else {
-                    tlb.flush();
-                }
+                tlb.flush();
             } else {
                 // Deallocation is needn't if the page is not mapped.
             }
