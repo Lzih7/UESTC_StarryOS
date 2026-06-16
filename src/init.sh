@@ -581,9 +581,9 @@ run_other_tests() {
     cleanup_background_test_processes
     rm -f /var/tmp/XXX /var/tmp/lmbench /tmp/hello /tmp/iozone* 2>/dev/null
 
-    # cd /glibc
+    cd /glibc
     # timeout 60 ./libctest_testcode.sh
-    # timeout 60 ./libcbench_testcode.sh
+    timeout 60 ./libcbench_testcode.sh
 
     cd /tmp
     ln -v -s /musl/busybox busybox
