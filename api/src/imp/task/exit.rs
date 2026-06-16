@@ -26,24 +26,6 @@ pub fn do_exit(exit_code: i32, group_exit: bool) -> ! {
 
     let thread = &ext.thread;
     let process = thread.process();
-    let debug_exit = group_exit || exit_code >= 128;
-    if debug_exit {
-        #[cfg(feature = "task_diag")]
-        {
-            let exe_path = process
-                .data::<ProcessData>()
-                .map(|data| data.exe_path.read().clone())
-                .unwrap_or_default();
-            warn!(
-                "[DEBUG] do_exit entry pid={} tid={} group_exit={} exit_code={} exe={}",
-                process.pid(),
-                thread.tid(),
-                group_exit,
-                exit_code,
-                exe_path
-            );
-        }
-    }
 
     let clear_child_tid = UserPtr::<Pid>::from(ext.thread_data().clear_child_tid());
     let clear_child_tid_addr = clear_child_tid.address().as_usize();
@@ -84,17 +66,6 @@ pub fn do_exit(exit_code: i32, group_exit: bool) -> ! {
             }
             files
         };
-        if debug_exit {
-            #[cfg(feature = "task_diag")]
-            {
-                warn!(
-                    "[DEBUG] do_exit closing_fds pid={} tid={} fd_count={}",
-                    process.pid(),
-                    thread.tid(),
-                    files_to_close.len()
-                );
-            }
-        }
         FD_CLOEXEC_TABLE.write().clear();
         for file in files_to_close {
             if let Err(err) = file.close() {

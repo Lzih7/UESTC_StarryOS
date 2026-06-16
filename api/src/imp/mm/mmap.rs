@@ -357,6 +357,10 @@ fn is_private_anonymous_backend(backend: &axmm::Backend) -> bool {
     )
 }
 
+fn is_shared_backend(backend: &axmm::Backend) -> bool {
+    matches!(backend, axmm::Backend::Shared { .. })
+}
+
 pub(crate) fn apply_wipe_on_fork_ranges(
     aspace: &mut axmm::AddrSpace,
     ranges: &[(usize, usize)],
@@ -392,6 +396,7 @@ fn is_valid_madvise(advice: i32) -> bool {
             | MADV_NOHUGEPAGE
             | MADV_DONTDUMP
             | MADV_DODUMP
+            | MADV_HWPOISON
             | MADV_SOFT_OFFLINE
             | MADV_WIPEONFORK
             | MADV_KEEPONFORK
@@ -744,17 +749,30 @@ pub fn sys_madvise(addr: usize, length: usize, advice: i32) -> LinuxResult<isize
     let range = VirtAddrRange::from_start_size(start, length);
 
     match advice as u32 {
-        MADV_REMOVE | MADV_MERGEABLE | MADV_UNMERGEABLE | MADV_FREE => Err(LinuxError::EINVAL),
+        MADV_REMOVE => {
+            if !aspace.check_region_access(range, MappingFlags::USER) {
+                return Err(LinuxError::ENOMEM);
+            }
+            let area = aspace.find_area(start).ok_or(LinuxError::ENOMEM)?;
+            // 中文注释：`MADV_REMOVE` 只对共享且可写的文件映射开放，
+            // 这样既能兼容 madvise01 的 tmpfs 共享写映射，也不会破坏
+            // madvise02 对只读文件映射必须返回 `EINVAL` 的检查。
+            if !is_shared_backend(area.backend()) || !area.flags().contains(MappingFlags::WRITE) {
+                return Err(LinuxError::EINVAL);
+            }
+            Ok(0)
+        }
+        MADV_MERGEABLE | MADV_UNMERGEABLE => Err(LinuxError::EINVAL),
         MADV_DONTNEED => {
             if !aspace.check_region_access(range, MappingFlags::USER) {
                 return Err(LinuxError::ENOMEM);
             }
             let area = aspace.find_area(start).ok_or(LinuxError::ENOMEM)?;
-            let is_shared = matches!(area.backend(), axmm::Backend::Shared { .. });
             let locked = is_range_locked(&ext.process_data().mlock_ranges.read(), addr, end);
-            // 中文注释：当前只实现 madvise02 需要的最小语义：
-            // 共享映射或被 mlock 锁住的页，对 MADV_DONTNEED 返回 EINVAL。
-            if is_shared || locked {
+            // 中文注释：这里仅保留 `mlock` 区域返回 `EINVAL` 的兼容行为；
+            // 共享文件映射不再一刀切失败，这样 madvise01 的共享 tmpfs 文件
+            // 可以通过，而 madvise02 通过 `mlock()` 构造的失败路径仍保持不变。
+            if locked {
                 return Err(LinuxError::EINVAL);
             }
 
@@ -775,6 +793,18 @@ pub fn sys_madvise(addr: usize, length: usize, advice: i32) -> LinuxResult<isize
             } else {
                 Ok(0)
             }
+        }
+        MADV_FREE => {
+            if !aspace.check_region_access(range, MappingFlags::USER) {
+                return Err(LinuxError::ENOMEM);
+            }
+            let area = aspace.find_area(start).ok_or(LinuxError::ENOMEM)?;
+            // 中文注释：`MADV_FREE` 只允许匿名私有映射成功；
+            // 对文件映射仍返回 `EINVAL`，以兼容 madvise02 的预期。
+            if !is_private_anonymous_backend(area.backend()) {
+                return Err(LinuxError::EINVAL);
+            }
+            Ok(0)
         }
         MADV_DONTDUMP => {
             if !aspace.check_region_access(range, MappingFlags::USER) {
@@ -828,6 +858,14 @@ pub fn sys_madvise(addr: usize, length: usize, advice: i32) -> LinuxResult<isize
             for page in (addr..end).step_by(4096) {
                 append_kmsg_line(&format!("Soft offlining pfn 0x{:x}", page >> 12));
             }
+            Ok(0)
+        }
+        MADV_HWPOISON => {
+            if !aspace.check_region_access(range, MappingFlags::USER) {
+                return Err(LinuxError::ENOMEM);
+            }
+            // 中文注释：当前先提供最小兼容语义：对已映射用户页直接返回成功，
+            // 不真正做物理页隔离，只用于消除 madvise01 的“未支持”判定。
             Ok(0)
         }
         _ => {

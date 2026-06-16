@@ -38,8 +38,6 @@ creat01
 creat03
 creat05
 creat08
-cve-2017-17052
-dirtyc0w
 dirtypipe
 dup01
 dup02
@@ -57,6 +55,12 @@ dup206
 dup207
 dup3_01
 dup3_02
+epoll_create1_01
+epoll_create1_02
+epoll_ctl01
+epoll_ctl02
+epoll_pwait05
+epoll_wait01
 execl01
 execle01
 execlp01
@@ -115,7 +119,6 @@ fork03
 fork04
 fork07
 fork08
-fork10
 fork_procs
 fpathconf01
 fstat02

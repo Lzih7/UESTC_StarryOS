@@ -505,18 +505,11 @@ impl CurrentTask {
         if !ptr.is_null() && ptr as usize != usize::MAX {
             // 中文注释：指针必须满足 8 字节对齐，不满足说明内存已损坏
             if (ptr as usize) & 0x7 != 0 {
-                #[cfg(feature = "task_diag")]
-                warn!("current_task_ptr is misaligned: {:#x}", ptr as usize);
                 return None;
             }
             let raw = unsafe { AxTaskRef::from_raw(ptr) };
             let refcount = Arc::strong_count(&raw);
             if refcount > 100_000 {
-                #[cfg(feature = "task_diag")]
-                warn!(
-                    "current_task_ptr points to freed memory: ptr={:#x} refcount={}",
-                    ptr as usize, refcount
-                );
                 drop(raw);
                 return None;
             }
@@ -548,14 +541,6 @@ impl CurrentTask {
         let refcount = Arc::strong_count(&self.0);
         // 中文注释：正常 task 的 refcount 在 1~20 之间（run_queue + 少量引用）。
         // 如果超过 1000 且是 2^n 的倍数，大概率是某处 clone 后忘了 drop。
-        if refcount >= 1000 && refcount % 1000 == 0 {
-            #[cfg(feature = "task_diag")]
-            warn!(
-                "Arc<TaskInner> high refcount: refcount={}, task={}",
-                refcount,
-                self.id_name()
-            );
-        }
         if refcount >= (isize::MAX - 100_000) as usize {
             panic!(
                 "Arc<TaskInner> reference count overflow: refcount={}, task={}, \
