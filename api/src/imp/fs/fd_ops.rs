@@ -14,8 +14,8 @@ use starry_core::task::{StarryTaskExt, current, current_umask};
 
 use crate::{
     file::{
-        Directory, FD_CLOEXEC_TABLE, FD_TABLE, File, FileLike, Pipe, add_file_like,
-        add_file_like_from, close_file_like, get_file_like, get_fd_cloexec,
+        Directory, FD_CLOEXEC_TABLE, FD_TABLE, File, FileLike, Pipe, Socket, Stdin, Stdout,
+        UnixSocket, add_file_like, add_file_like_from, close_file_like, get_file_like, get_fd_cloexec,
         set_fd_cloexec, with_fs,
     },
     ptr::{UserConstPtr, UserPtr},
@@ -317,18 +317,47 @@ pub fn sys_fcntl(fd: c_int, cmd: c_int, arg: usize) -> LinuxResult<isize> {
         }
         F_GETFL => {
             let f = get_file_like(fd)?;
-
             let mut ret = 0;
             if f.is_nonblocking() {
                 ret |= O_NONBLOCK;
             }
+            let any = f.clone().into_any();
 
-            let perm = NodePermission::from_bits_truncate(f.stat()?.mode as _);
-            if perm.contains(NodePermission::OWNER_WRITE) {
-                if perm.contains(NodePermission::OWNER_READ) {
-                    ret |= O_RDWR;
+            // 中文注释：`F_GETFL` 需要返回“这个 fd 实际是如何打开的”，
+            // 不能从 inode 权限位反推。否则像 `open(O_WRONLY)` 这种普通文件，
+            // 只要再走到 `stat()`，就会因为缺少读权限把 `fdopen("a")` 一类
+            // 合法路径误判成 `EBADF`。
+            if let Some(file) = any.downcast_ref::<File>() {
+                let inner = file.inner();
+                ret |= if inner.readable() && inner.writable() {
+                    O_RDWR
+                } else if inner.writable() {
+                    O_WRONLY
                 } else {
-                    ret |= O_WRONLY;
+                    O_RDONLY
+                };
+                if inner.is_append() {
+                    ret |= O_APPEND;
+                }
+                if file.is_path_only() {
+                    ret |= O_PATH;
+                }
+            } else if let Some(pipe) = any.downcast_ref::<Pipe>() {
+                ret |= if pipe.readable() { O_RDONLY } else { O_WRONLY };
+            } else if any.is::<Directory>() || any.is::<Stdin>() {
+                ret |= O_RDONLY;
+            } else if any.is::<Stdout>() {
+                ret |= O_WRONLY;
+            } else if any.is::<Socket>() || any.is::<UnixSocket>() {
+                ret |= O_RDWR;
+            } else {
+                let perm = NodePermission::from_bits_truncate(f.stat()?.mode as _);
+                if perm.contains(NodePermission::OWNER_WRITE) {
+                    if perm.contains(NodePermission::OWNER_READ) {
+                        ret |= O_RDWR;
+                    } else {
+                        ret |= O_WRONLY;
+                    }
                 }
             }
 

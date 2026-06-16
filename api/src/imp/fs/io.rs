@@ -327,7 +327,7 @@ pub fn sys_lseek(fd: c_int, offset: __kernel_off_t, whence: c_int) -> LinuxResul
 
     // 中文注释：FIFO 在 VFS 里也是“文件节点”，但按 Linux 语义对 FIFO/pipe 做 lseek
     // 必须返回 ESPIPE，不能像普通文件一样允许 seek。
-    if inner.metadata()?.node_type == NodeType::Fifo {
+    if inner.inner().node_type() == NodeType::Fifo {
         return Err(LinuxError::ESPIPE);
     }
 

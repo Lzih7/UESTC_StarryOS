@@ -234,6 +234,14 @@ impl FileLike for Socket {
         Ok(())
     }
 
+    fn close(self: Arc<Self>) -> LinuxResult {
+        // 中文注释：fd 被 `close()` 或进程退出回收时，需要立刻把底层
+        // socket 的绑定/监听状态释放掉。否则即使 fd 表里已经删掉，
+        // 只要 `Arc<dyn FileLike>` 还没马上 drop，后续测试就可能在
+        // `bind()` 阶段撞到残留的 `EADDRINUSE`。
+        self.shutdown()
+    }
+
     fn from_fd(fd: c_int) -> LinuxResult<Arc<Self>>
     where
         Self: Sized + 'static,

@@ -300,15 +300,14 @@ impl TcpSocket {
             }
             let local_endpoint = from_core_sockaddr(local_addr);
             let bound_endpoint = self.bound_endpoint()?;
+            if !self.is_reuse_addr() {
+                SOCKET_SET.bind_check(true, local_endpoint.addr, local_endpoint.port)?;
+            }
             let handle = unsafe { self.handle.get().read() }
                 .unwrap_or_else(|| SOCKET_SET.add(SocketSetWrapper::new_tcp_socket()));
             SOCKET_SET.with_socket_mut::<tcp::Socket, _, _>(handle, |socket| {
                 socket.set_bound_endpoint(bound_endpoint);
             });
-
-            if !self.is_reuse_addr() {
-                SOCKET_SET.bind_check(true, local_endpoint.addr, local_endpoint.port)?;
-            }
             Ok(())
         })
         .unwrap_or_else(|_| ax_err!(InvalidInput, "socket bind() failed: already bound"))

@@ -938,7 +938,15 @@ pub fn sys_utimensat(
     times: UserConstPtr<timespec>,
     flags: u32,
 ) -> LinuxResult<isize> {
-    if path.is_null() && flags & AT_EMPTY_PATH == 0 {
+    // 中文注释：musl 的 `futimens(fd, ...)` 会复用 `utimensat(fd, NULL, ...)`
+    // 这条内核入口。对真实文件 fd 来说，NULL path 应当退化成“直接作用于 fd
+    // 本体”，而不是一上来就报 `EFAULT`。
+    let effective_flags = if path.is_null() && dirfd != AT_FDCWD {
+        flags | AT_EMPTY_PATH
+    } else {
+        flags
+    };
+    if path.is_null() && effective_flags & AT_EMPTY_PATH == 0 {
         return Err(LinuxError::EFAULT);
     }
     fn utime_to_duration(time: &timespec) -> Option<LinuxResult<Duration>> {
@@ -967,7 +975,7 @@ pub fn sys_utimensat(
         path,
         atime,
         mtime,
-        flags,
+        effective_flags,
         use_current_time_permission,
     )?;
     Ok(0)

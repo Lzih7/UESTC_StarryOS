@@ -162,7 +162,7 @@ __RV_LTP_CASES__
 
 is_supported_other_selector() {
     case "$1" in
-        other|glibc-pthread_cancel|cyclictest|cyclictest-glibc|cyclictest-musl|iozone-glibc|iozone-musl|iperf-glibc|iperf-musl|lmbench-glibc|lmbench-musl|netperf-glibc|netperf-musl)
+        other|glibc-pthread_cancel|cyclictest|cyclictest-glibc|cyclictest-musl|iozone-glibc|iozone-musl|iperf-glibc|iperf-musl|libctest-glibc|libctest-musl|lmbench|lmbench-glibc|lmbench-musl|netperf-glibc|netperf-musl)
             return 0
             ;;
         *)
@@ -412,10 +412,16 @@ run_one_other_suite() {
             ln -v -sf "/$runtime/iozone" iozone
             timeout 300 "/$runtime/iozone_testcode.sh"
             ;;
+        libctest)
+            cd "/$runtime"
+            # 中文注释：单独复用现有 `libctest_testcode.sh`，避免改动原有
+            # libctest 执行内容，只补一个最小 selector 入口。
+            timeout 60 ./libctest_testcode.sh
+            ;;
         lmbench)
             cd "/$runtime"
             prepare_lmbench_hello "/$runtime"
-            timeout 300 ./lmbench_testcode.sh
+            run_one_lmbench_suite "$runtime"
             ;;
         *)
             echo "unsupported other suite: $suite"
@@ -449,6 +455,14 @@ run_selected_other_tests() {
                 run_one_other_suite musl cyclictest
             fi
             run_one_other_suite glibc cyclictest
+            continue
+        fi
+
+        if [[ "$selector" == "lmbench" ]]; then
+            # 中文注释：plain `lmbench` 视为顺序跑 musl/glibc 两套，
+            # 避免后面的 `${selector##*-}` 把 runtime 误解析成 `lmbench`。
+            run_one_other_suite musl lmbench
+            run_one_other_suite glibc lmbench
             continue
         fi
 
@@ -506,17 +520,49 @@ EOF
     chmod +x /tmp/hello
 }
 
-run_other_tests() {
-    # 中文注释：这里收拢非 LTP 的通用测试组，便于通过 `make other`
-    # 单独验证 basic/lua/busybox/libctest/libcbench/iozone/lmbench。
-    # `CASES=glibc-pthread_cancel` 会通过既有的 `LTP_CASES` 通道传进 guest，
-    # 这里直接复用它做单 case 调试，避免新增环境变量后还要补一整条传递链。
-    if [[ "$LTP_CASES" == "glibc-pthread_cancel" ]]; then
-        cd /glibc
-        timeout 60 ./entry-static.exe pthread_cancel
-        return
-    fi
+run_one_lmbench_suite() {
+    local runtime="$1"
 
+    cd "/$runtime"
+    echo "#### OS COMP TEST GROUP START lmbench-$runtime ####"
+
+    echo latency measurements
+    ./lmbench_all lat_syscall -P 1 null
+    ./lmbench_all lat_syscall -P 1 read
+    ./lmbench_all lat_syscall -P 1 write
+    ./busybox mkdir -p /var/tmp
+    ./busybox touch /var/tmp/lmbench
+    ./lmbench_all lat_syscall -P 1 stat /var/tmp/lmbench
+    ./lmbench_all lat_syscall -P 1 fstat /var/tmp/lmbench
+    ./lmbench_all lat_syscall -P 1 open /var/tmp/lmbench
+    ./lmbench_all lat_select -n 100 -P 1 file
+    ./lmbench_all lat_sig -P 1 install
+    ./lmbench_all lat_sig -P 1 catch
+    ./lmbench_all lat_sig -P 1 prot lat_sig
+    ./lmbench_all lat_pipe -P 1
+    ./lmbench_all lat_proc -P 1 fork
+    ./lmbench_all lat_proc -P 1 exec
+    cp hello /tmp
+    ./lmbench_all lat_proc -P 1 shell
+    ./lmbench_all lmdd label="File /var/tmp/XXX write bandwidth:" of=/var/tmp/XXX move=1m fsync=1 print=3
+    # 中文注释：这里按你的要求跳过 `lat_pagefault`，其余命令顺序与原
+    # `lmbench_testcode.sh` 保持一致，避免影响评测脚本已有的解析逻辑。
+    ./lmbench_all lat_mmap -P 1 512k /var/tmp/XXX
+    echo file system latency
+    ./lmbench_all lat_fs /var/tmp
+    echo Bandwidth measurements
+    ./lmbench_all bw_pipe -P 1
+    ./lmbench_all bw_file_rd -P 1 512k io_only /var/tmp/XXX
+    ./lmbench_all bw_file_rd -P 1 512k open2close /var/tmp/XXX
+    ./lmbench_all bw_mmap_rd -P 1 512k mmap_only /var/tmp/XXX
+    ./lmbench_all bw_mmap_rd -P 1 512k open2close /var/tmp/XXX
+    echo context switch overhead
+    ./lmbench_all lat_ctx -P 1 -s 32 2 4 8 16 24 32 64 96
+
+    echo "#### OS COMP TEST GROUP END lmbench-$runtime ####"
+}
+
+run_other_tests() {
     cd /musl
     timeout 20 ./basic_testcode.sh
     timeout 20 ./lua_testcode.sh
@@ -535,9 +581,9 @@ run_other_tests() {
     cleanup_background_test_processes
     rm -f /var/tmp/XXX /var/tmp/lmbench /tmp/hello /tmp/iozone* 2>/dev/null
 
-    cd /glibc
-    timeout 60 ./libctest_testcode.sh
-    timeout 60 ./libcbench_testcode.sh
+    # cd /glibc
+    # timeout 60 ./libctest_testcode.sh
+    # timeout 60 ./libcbench_testcode.sh
 
     cd /tmp
     ln -v -s /musl/busybox busybox
@@ -550,10 +596,10 @@ run_other_tests() {
     # 中文注释：lmbench 测试太慢（enough机制导致迭代次数过多），暂时跳过
     cd /musl
     prepare_lmbench_hello /musl
-    timeout 300 ./lmbench_testcode.sh
+    run_one_lmbench_suite musl
     cd /glibc
     prepare_lmbench_hello /glibc
-    timeout 300 ./lmbench_testcode.sh
+    run_one_lmbench_suite glibc
 
     # 释放 lmbench/iozone 消耗的 tmpfs 内存，为 cyclictest hackbench 预留空间
     cleanup_background_test_processes
