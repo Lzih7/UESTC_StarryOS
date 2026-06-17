@@ -453,12 +453,26 @@ fn get_ephemeral_port() -> AxResult<u16> {
     const PORT_END: u16 = 0xffff;
     static CURR: Mutex<u16> = Mutex::new(PORT_START);
     let mut curr = CURR.lock();
+    let mut tries = 0;
 
-    let port = *curr;
-    if *curr == PORT_END {
-        *curr = PORT_START;
-    } else {
-        *curr += 1;
+    while tries <= PORT_END - PORT_START {
+        let port = *curr;
+        if *curr == PORT_END {
+            *curr = PORT_START;
+        } else {
+            *curr += 1;
+        }
+        // 中文注释：netperf/iperf 的 client 和 server 都跑在同一个 guest 里，
+        // UDP 自动分配端口时必须跳过已经被 UDP socket 占住的端口，否则首个
+        // 压测就可能把数据通道撞口，随后控制连接被远端异常断开。
+        if SOCKET_SET
+            .bind_check(false, UNSPECIFIED_ENDPOINT.addr, port)
+            .is_ok()
+        {
+            return Ok(port);
+        }
+        tries += 1;
     }
-    Ok(port)
+
+    ax_err!(AddrInUse, "no avaliable ports!")
 }

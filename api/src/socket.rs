@@ -91,9 +91,7 @@ impl SocketAddrExt for SocketAddr {
     /// copied data, it delegates the actual parsing to [`SocketAddrV4::read_from_user`]
     /// or [`SocketAddrV6::read_from_user`].
     fn read_from_user(addr: UserConstPtr<sockaddr>, addrlen: socklen_t) -> LinuxResult<Self> {
-        if size_of::<__kernel_sa_family_t>() > addrlen as usize
-            || addrlen as usize > size_of::<sockaddr>()
-        {
+        if size_of::<__kernel_sa_family_t>() > addrlen as usize {
             return Err(LinuxError::EINVAL);
         }
         let src_addr = addr.get_as_ref()?;
@@ -104,6 +102,9 @@ impl SocketAddrExt for SocketAddr {
                 .__bindgen_anon_1
                 .ss_family as u32
         };
+        // 中文注释：用户态常用 `sockaddr_storage` 传 IPv4/IPv6 地址，
+        // 其长度会大于 `sizeof(sockaddr)`；这里只需要保证最小头部可读，
+        // 具体家族的完整长度校验留给下面的 V4/V6 分支处理。
         match family {
             AF_INET => SocketAddrV4::read_from_user(addr, addrlen).map(SocketAddr::V4),
             AF_INET6 => SocketAddrV6::read_from_user(addr, addrlen).map(SocketAddr::V6),

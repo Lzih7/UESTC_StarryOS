@@ -162,7 +162,7 @@ __RV_LTP_CASES__
 
 is_supported_other_selector() {
     case "$1" in
-        other|glibc-pthread_cancel|cyclictest|cyclictest-glibc|cyclictest-musl|iozone-glibc|iozone-musl|iperf-glibc|iperf-musl|libctest-glibc|libctest-musl|lmbench|lmbench-glibc|lmbench-musl|netperf-glibc|netperf-musl)
+        other|glibc-pthread_cancel|cyclictest|cyclictest-glibc|cyclictest-musl|iozone-glibc|iozone-musl|iperf-glibc|iperf-musl|libctest-glibc|libctest-musl|lmbench|lmbench-glibc|lmbench-musl|netperf|netperf-glibc|netperf-musl)
             return 0
             ;;
         *)
@@ -466,6 +466,14 @@ run_selected_other_tests() {
             continue
         fi
 
+        if [[ "$selector" == "netperf" ]]; then
+            # 中文注释：plain `netperf` 视为顺序跑 musl/glibc 两套，
+            # 这样 `CASES="netperf"` 就能和 `lmbench` 一样直接单独调整套。
+            run_one_other_suite musl netperf
+            run_one_other_suite glibc netperf
+            continue
+        fi
+
         suite="${selector%-*}"
         runtime="${selector##*-}"
         run_one_other_suite "$runtime" "$suite"
@@ -497,6 +505,22 @@ cleanup_background_test_processes() {
     done
 }
 
+cleanup_lmbench_tmp_artifacts() {
+    # 中文注释：lmbench 会在 `/var/tmp` 和 `/tmp` 下反复创建大文件/包装脚本。
+    # musl 跑完后如果不马上清掉，glibc 很容易直接撞上 `No space left on device`。
+    rm -rf /var/tmp/XXX /var/tmp/lmbench /var/tmp/lmbench-fs /tmp/hello 2>/dev/null || true
+}
+
+print_runtime_storage_and_memory() {
+    local label="$1"
+
+    echo "=== runtime usage: $label ==="
+    echo "--- df ---"
+    df -h 2>/dev/null || true
+    echo "--- meminfo ---"
+    cat /proc/meminfo2 2>/dev/null || cat /proc/meminfo 2>/dev/null || true
+}
+
 prepare_lmbench_hello() {
     local runtime_dir="$1"
     local hello_path="$runtime_dir/hello"
@@ -526,6 +550,9 @@ run_one_lmbench_suite() {
     cd "/$runtime"
     echo "#### OS COMP TEST GROUP START lmbench-$runtime ####"
 
+    # 中文注释：先清掉上一轮可能残留的 lmbench 临时文件，避免把空间问题带进本轮。
+    cleanup_lmbench_tmp_artifacts
+
     echo latency measurements
     ./lmbench_all lat_syscall -P 1 null
     ./lmbench_all lat_syscall -P 1 read
@@ -549,7 +576,11 @@ run_one_lmbench_suite() {
     # `lmbench_testcode.sh` 保持一致，避免影响评测脚本已有的解析逻辑。
     ./lmbench_all lat_mmap -P 1 512k /var/tmp/XXX
     echo file system latency
-    ./lmbench_all lat_fs /var/tmp
+    # 中文注释：`lat_fs` 会在目标目录下制造大量临时目录项；这里收敛到专用
+    # 子目录，避免直接污染整个 `/var/tmp`，也方便每轮测试后整目录清理。
+    rm -rf /var/tmp/lmbench-fs 2>/dev/null || true
+    ./busybox mkdir -p /var/tmp/lmbench-fs
+    ./lmbench_all lat_fs /var/tmp/lmbench-fs
     echo Bandwidth measurements
     ./lmbench_all bw_pipe -P 1
     ./lmbench_all bw_file_rd -P 1 512k io_only /var/tmp/XXX
@@ -597,13 +628,17 @@ run_other_tests() {
     cd /musl
     prepare_lmbench_hello /musl
     run_one_lmbench_suite musl
+    cleanup_background_test_processes
+    cleanup_lmbench_tmp_artifacts
+    print_runtime_storage_and_memory "after lmbench-musl cleanup"
     cd /glibc
     prepare_lmbench_hello /glibc
     run_one_lmbench_suite glibc
 
     # 释放 lmbench/iozone 消耗的 tmpfs 内存，为 cyclictest hackbench 预留空间
     cleanup_background_test_processes
-    rm -f /var/tmp/XXX /var/tmp/lmbench /tmp/hello /tmp/iozone* 2>/dev/null
+    cleanup_lmbench_tmp_artifacts
+    rm -f /tmp/iozone* 2>/dev/null
     echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
     sync
 

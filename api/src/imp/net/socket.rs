@@ -9,8 +9,8 @@ use axsync::Mutex;
 use linux_raw_sys::{
     general::{O_CLOEXEC, O_NONBLOCK},
     net::{
-        __kernel_sa_family_t, AF_INET, AF_INET6, AF_UNIX, IPPROTO_TCP, IPPROTO_UDP, SOCK_DGRAM,
-        SOCK_RAW, SOCK_STREAM, sockaddr, socklen_t,
+        __kernel_sa_family_t, AF_INET, AF_INET6, AF_UNIX, IPPROTO_TCP, IPPROTO_UDP, SHUT_RD,
+        SHUT_RDWR, SHUT_WR, SOCK_DGRAM, SOCK_RAW, SOCK_STREAM, sockaddr, socklen_t,
     },
 };
 use crate::{
@@ -204,13 +204,14 @@ pub fn sys_connect(fd: i32, addr: UserConstPtr<sockaddr>, addrlen: u32) -> Linux
             let addr = SocketAddr::read_from_user(addr, addrlen)?;
             debug!("sys_connect <= fd: {}, addr: {:?}", fd, addr);
 
-            Socket::from_fd(fd)?.connect(addr).map_err(|e| {
+            let result = Socket::from_fd(fd)?.connect(addr).map_err(|e| {
                 if e == LinuxError::EAGAIN {
                     LinuxError::EINPROGRESS
                 } else {
                     e
                 }
-            })?;
+            });
+            result?;
 
             Ok(0)
         }
@@ -252,4 +253,20 @@ pub fn sys_accept(
     }
 
     Ok(fd)
+}
+
+pub fn sys_shutdown(fd: i32, how: i32) -> LinuxResult<isize> {
+    debug!("sys_shutdown <= fd: {}, how: {}", fd, how);
+
+    match how as u32 {
+        SHUT_RD | SHUT_WR | SHUT_RDWR => {}
+        _ => return Err(LinuxError::EINVAL),
+    }
+
+    // 中文注释：优先保留 Linux 的 `how` 语义；
+    // 其中 `SHUT_WR` 会走 TCP 半关闭，减少对 netperf 控制连接的干扰。
+    let result = Socket::from_fd(fd)?.shutdown_how(how);
+    result?;
+
+    Ok(0)
 }

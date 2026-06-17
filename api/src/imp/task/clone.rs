@@ -178,9 +178,13 @@ pub fn sys_clone(
         };
         let builder = parent.fork(tid);
 
-        let aspace = if flags.contains(CloneFlags::VM) {
+        let aspace = if flags.contains(CloneFlags::VM) && !flags.contains(CloneFlags::VFORK) {
             ext.process_data().aspace.clone()
         } else {
+            // 中文注释：`vfork()` 子进程虽然会先阻塞父进程，但子进程后续一旦
+            // `execve()`，新的程序镜像不能把父进程正在等待的旧地址空间一起替换掉。
+            // 这里对 `CLONE_VFORK` 走独立地址空间副本，避免父进程恢复后写回
+            // `waitpid()` 状态时访问到已经被子进程 `execve()` 改写的用户栈。
             let mut aspace = {
                 let result = ext.process_data().aspace.lock().try_clone();
                 match result {

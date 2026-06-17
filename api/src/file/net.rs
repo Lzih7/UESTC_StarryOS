@@ -6,10 +6,13 @@ use axhal::time::nanos_to_ticks;
 use axio::PollState;
 use axnet::{TcpSocket, UdpSocket};
 use axsync::Mutex;
+use axtask::yield_now;
 use linux_raw_sys::general::S_IFSOCK;
-use linux_raw_sys::net::{SOCK_DGRAM, SOCK_STREAM};
+use linux_raw_sys::net::{SHUT_RD, SHUT_RDWR, SHUT_WR, SOCK_DGRAM, SOCK_STREAM};
+use starry_core::task::time_stat_refresh_itimer_real_in_kernel;
 
 use crate::file::get_file_like;
+use crate::signal::have_signals;
 
 use super::{FileLike, Kstat};
 
@@ -104,11 +107,32 @@ impl Socket {
     pub fn accept(&self) -> LinuxResult<Socket> {
         match self {
             Socket::Udp(_) => Err(LinuxError::EOPNOTSUPP),
-            Socket::Tcp(tcpsocket) => tcpsocket
-                .lock()
-                .accept()
-                .map(|socket| Socket::Tcp(Mutex::new(socket)))
-                .map_err(Into::into),
+            Socket::Tcp(tcpsocket) => loop {
+                let guard = tcpsocket.lock();
+                let nonblocking = guard.is_nonblocking();
+                let result = guard.accept_once();
+                drop(guard);
+
+                match result {
+                    Ok(socket) => return Ok(Socket::Tcp(Mutex::new(socket))),
+                    Err(AxError::WouldBlock) => {
+                        if nonblocking {
+                            return Err(LinuxError::EAGAIN);
+                        }
+                        // 中文注释：阻塞 `accept()` 反复在内核态让出 CPU 时，
+                        // 这里补一次 real timer 刷新，确保 `TCP_CRR` 的
+                        // `SIGALRM` 能在监听线程上按实际时间到达。
+                        time_stat_refresh_itimer_real_in_kernel();
+                        // 中文注释：`TCP_CRR` 会用 `SIGALRM` 打断阻塞 `accept()` 结束测试；
+                        // 这里像 pipe 一样先检查待处理信号，避免用户态永久卡在监听循环。
+                        if have_signals() {
+                            return Err(LinuxError::EINTR);
+                        }
+                        yield_now();
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            },
         }
     }
 
@@ -117,8 +141,6 @@ impl Socket {
     impl_socket!(pub fn peer_addr(&self) -> LinuxResult<SocketAddr>);
     impl_socket!(pub fn bind(&self, addr: SocketAddr) -> LinuxResult);
     impl_socket!(pub fn connect(&self, addr: SocketAddr) -> LinuxResult);
-    impl_socket!(pub fn shutdown(&self) -> LinuxResult);
-
     pub fn send(&self, buf: &[u8]) -> LinuxResult<usize> {
         match self {
             Socket::Udp(udpsocket) => Ok(udpsocket.lock().send(buf)?),
@@ -191,6 +213,25 @@ impl Socket {
             Socket::Tcp(_) => {}
         }
     }
+
+    pub fn shutdown_how(&self, how: c_int) -> LinuxResult {
+        match self {
+            Socket::Udp(udpsocket) => Ok(udpsocket.lock().shutdown()?),
+            Socket::Tcp(tcpsocket) => {
+                let socket = tcpsocket.lock();
+                match how as u32 {
+                    // 中文注释：`SHUT_WR` 只关闭发送方向，保留读方向，
+                    // netperf 这类控制连接更依赖这种半关闭语义。
+                    SHUT_WR => {
+                        socket.close();
+                        Ok(())
+                    }
+                    SHUT_RD | SHUT_RDWR => Ok(socket.shutdown()?),
+                    _ => Err(LinuxError::EINVAL),
+                }
+            }
+        }
+    }
 }
 
 impl FileLike for Socket {
@@ -235,11 +276,15 @@ impl FileLike for Socket {
     }
 
     fn close(self: Arc<Self>) -> LinuxResult {
-        // 中文注释：fd 被 `close()` 或进程退出回收时，需要立刻把底层
-        // socket 的绑定/监听状态释放掉。否则即使 fd 表里已经删掉，
-        // 只要 `Arc<dyn FileLike>` 还没马上 drop，后续测试就可能在
-        // `bind()` 阶段撞到残留的 `EADDRINUSE`。
-        self.shutdown()
+        // 中文注释：只有最后一个文件引用关闭时，才真正回收底层 socket。
+        // 这样既保留“最后一次 close 立即释放端口”的行为，也避免像
+        // `netserver -D` 这类 fork/daemon 场景里，父进程先关 fd 就把
+        // 子进程仍在使用的监听 socket 一并 `shutdown()` 掉。
+        if Arc::strong_count(&self) == 1 {
+            self.shutdown_how(SHUT_RDWR as c_int)
+        } else {
+            Ok(())
+        }
     }
 
     fn from_fd(fd: c_int) -> LinuxResult<Arc<Self>>

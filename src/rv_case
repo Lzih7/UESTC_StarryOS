@@ -34,6 +34,8 @@ clone302
 close01
 close02
 confstr01
+copy_file_range01
+copy_file_range02
 creat01
 creat03
 creat05

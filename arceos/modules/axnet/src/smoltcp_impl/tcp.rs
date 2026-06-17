@@ -341,13 +341,29 @@ impl TcpSocket {
             return ax_err!(InvalidInput, "socket accept() failed: not listen");
         }
 
+        self.block_on(|| {
+            self.accept_once()
+        })
+    }
+
+    /// Tries to accept a connection once without sleeping.
+    ///
+    /// This is used by the syscall layer to add Linux-specific `EINTR`
+    /// handling around blocking `accept()`.
+    pub fn accept_once(&self) -> AxResult<TcpSocket> {
+        if !self.is_listening() {
+            return ax_err!(InvalidInput, "socket accept() failed: not listen");
+        }
+
+        // 中文注释：先主动 poll 一次网卡，把已到达的新连接推进到监听队列，
+        // 然后只检查一次队列状态；是否继续等待由上层决定。
+        SOCKET_SET.poll_interfaces();
+
         // SAFETY: `self.local_addr` should be initialized after `bind()`.
         let local_port = unsafe { self.local_addr.get().read().port };
-        self.block_on(|| {
-            let (handle, (local_addr, peer_addr)) = LISTEN_TABLE.accept(local_port)?;
-            debug!("TCP socket accepted a new connection {}", peer_addr);
-            Ok(TcpSocket::new_connected(handle, local_addr, peer_addr))
-        })
+        let (handle, (local_addr, peer_addr)) = LISTEN_TABLE.accept(local_port)?;
+        debug!("TCP socket accepted a new connection {}", peer_addr);
+        Ok(TcpSocket::new_connected(handle, local_addr, peer_addr))
     }
 
     /// Close the connection.
@@ -418,12 +434,13 @@ impl TcpSocket {
                         .recv_slice(buf)
                         .map_err(|_| ax_err_type!(BadState, "socket recv() failed"))?;
                     Ok(len)
+                } else if !socket.may_recv() {
+                    // 中文注释：对端已经正常关闭发送方向时，Linux 更接近返回 EOF(0)，
+                    // 不能因为 smoltcp 此时 `is_active()==false` 就误报 `ECONNREFUSED`。
+                    Ok(0)
                 } else if !socket.is_active() {
                     // not open
                     ax_err!(ConnectionRefused, "socket recv() failed")
-                } else if !socket.may_recv() {
-                    // connection closed
-                    Ok(0)
                 } else {
                     // no more data
                     Err(AxError::WouldBlock)
@@ -452,10 +469,10 @@ impl TcpSocket {
                         .recv_slice(buf)
                         .map_err(|_| ax_err_type!(BadState, "socket recv() failed"))?;
                     Ok(len)
-                } else if !socket.is_active() {
-                    ax_err!(ConnectionRefused, "socket recv() failed")
                 } else if !socket.may_recv() {
                     Ok(0)
+                } else if !socket.is_active() {
+                    ax_err!(ConnectionRefused, "socket recv() failed")
                 } else {
                     Err(AxError::WouldBlock)
                 }
@@ -469,10 +486,10 @@ impl TcpSocket {
                             .recv_slice(buf)
                             .map_err(|_| ax_err_type!(BadState, "socket recv() failed"))?;
                         Ok(len)
-                    } else if !socket.is_active() {
-                        ax_err!(ConnectionRefused, "socket recv() failed")
                     } else if !socket.may_recv() {
                         Ok(0)
+                    } else if !socket.is_active() {
+                        ax_err!(ConnectionRefused, "socket recv() failed")
                     } else if wall_time() >= deadline {
                         // 中文注释：这里要在“当前无数据”分支直接检查截止时间，
                         // 否则阻塞接收会一直循环 `WouldBlock`，永远不会超时。
@@ -781,7 +798,6 @@ fn get_ephemeral_port() -> AxResult<u16> {
 
     let mut curr = CURR.lock();
     let mut tries = 0;
-    // TODO: more robust
     while tries <= PORT_END - PORT_START {
         let port = *curr;
         if *curr == PORT_END {
@@ -789,7 +805,14 @@ fn get_ephemeral_port() -> AxResult<u16> {
         } else {
             *curr += 1;
         }
-        if LISTEN_TABLE.can_listen(port) {
+        // 中文注释：临时 TCP 端口除了避开监听表，还要避开当前 socket 集里
+        // 已经占住的本地端口；否则 client/server 同机回环压测时，端口池回绕后
+        // 会把新的连接撞到仍存活的 TCP socket 上，表现成随机连不上。
+        if LISTEN_TABLE.can_listen(port)
+            && SOCKET_SET
+                .bind_check(true, UNSPECIFIED_ENDPOINT.addr, port)
+                .is_ok()
+        {
             return Ok(port);
         }
         tries += 1;

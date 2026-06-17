@@ -3,7 +3,8 @@ use core::ffi::{c_char, c_int};
 use alloc::{sync::Arc, vec, vec::Vec};
 use axerrno::{LinuxError, LinuxResult};
 use axfs_ng::{FS_CONTEXT, FileFlags, OpenOptions};
-use axfs_ng_vfs::NodeType;
+use axfs_ng_vfs::{MetadataUpdate, NodeType};
+use axhal::time::wall_time;
 use axio::{Seek, SeekFrom};
 use linux_raw_sys::general::{__kernel_off_t, iovec, SEEK_DATA, SEEK_HOLE};
 
@@ -658,6 +659,54 @@ fn validate_splice_destination(fd: c_int) -> LinuxResult {
     file_like.write(&[]).map(|_| ())
 }
 
+fn get_copy_range_file(fd: c_int, need_write: bool) -> LinuxResult<Arc<File>> {
+    let file_like = get_file_like(fd)?;
+    let any = file_like.into_any();
+
+    if any.is::<Directory>() {
+        return Err(LinuxError::EISDIR);
+    }
+
+    let file = any.downcast::<File>().map_err(|_| LinuxError::EINVAL)?;
+    if file.is_path_only() {
+        return Err(LinuxError::EBADF);
+    }
+
+    {
+        let inner = file.inner();
+        if need_write {
+            if !inner.writable() || inner.is_append() {
+                return Err(LinuxError::EBADF);
+            }
+        } else if !inner.readable() {
+            return Err(LinuxError::EBADF);
+        }
+
+        // 中文注释：最小实现只放行“普通文件 -> 普通文件”，其余 fd 类型先按
+        // LTP 主要预期收敛到 `EISDIR` 或 `EINVAL`，避免把实现面扩到 pipe/socket/设备文件。
+        if inner.inner().node_type() != NodeType::RegularFile {
+            return Err(LinuxError::EINVAL);
+        }
+    }
+
+    Ok(file)
+}
+
+fn copy_range_update_pos(file: &File, pos: u64) -> LinuxResult {
+    file.inner().seek(SeekFrom::Start(pos))?;
+    Ok(())
+}
+
+fn touch_copy_range_mtime(file: &File) -> LinuxResult {
+    // 中文注释：Linux 在成功写入后会刷新目标文件的 `mtime`。
+    // `copy_file_range03` 正是在校验这件事，这里只在真正写入了数据后补齐时间戳更新。
+    file.inner().inner().update_metadata(MetadataUpdate {
+        mtime: Some(wall_time()),
+        ..Default::default()
+    })?;
+    Ok(())
+}
+
 pub fn sys_sendfile(
     out_fd: c_int,
     in_fd: c_int,
@@ -685,6 +734,145 @@ pub fn sys_sendfile(
     let dst = SendFile::Direct(get_file_like(out_fd)?);
 
     do_send(src, dst, len).map(|n| n as _)
+}
+
+pub fn sys_copy_file_range(
+    fd_in: c_int,
+    off_in: UserPtr<__kernel_off_t>,
+    fd_out: c_int,
+    off_out: UserPtr<__kernel_off_t>,
+    len: usize,
+    flags: u32,
+) -> LinuxResult<isize> {
+    debug!(
+        "sys_copy_file_range <= fd_in: {}, off_in: {}, fd_out: {}, off_out: {}, len: {}, flags: {}",
+        fd_in,
+        !off_in.is_null(),
+        fd_out,
+        !off_out.is_null(),
+        len,
+        flags
+    );
+
+    if flags != 0 {
+        return Err(LinuxError::EINVAL);
+    }
+    if len == 0 {
+        return Ok(0);
+    }
+    if len as u64 > i64::MAX as u64 {
+        return Err(LinuxError::EOVERFLOW);
+    }
+
+    let src = get_copy_range_file(fd_in, false)?;
+    let dst = get_copy_range_file(fd_out, true)?;
+
+    let mut src_meta = {
+        let inner = src.inner();
+        inner.inner().metadata()?
+    };
+    let dst_meta = {
+        let inner = dst.inner();
+        inner.inner().metadata()?
+    };
+
+    // 中文注释：第一阶段先明确声明“不支持跨文件系统复制”，这样
+    // `copy_file_range01/02` 里的 cross-fs 分支会按 LTP 预期直接跳过。
+    if src_meta.device != dst_meta.device {
+        return Err(LinuxError::EXDEV);
+    }
+
+    let mut off_in = nullable!(off_in.get_as_mut())?;
+    let mut off_out = nullable!(off_out.get_as_mut())?;
+
+    let mut src_pos = match off_in.as_ref() {
+        Some(pos) => {
+            if **pos < 0 {
+                return Err(LinuxError::EINVAL);
+            }
+            **pos as u64
+        }
+        None => src.inner().position(),
+    };
+    let mut dst_pos = match off_out.as_ref() {
+        Some(pos) => {
+            if **pos < 0 {
+                return Err(LinuxError::EINVAL);
+            }
+            **pos as u64
+        }
+        None => dst.inner().position(),
+    };
+
+    if src_meta.inode == dst_meta.inode {
+        let end_in = src_pos
+            .checked_add(len as u64)
+            .ok_or(LinuxError::EINVAL)?;
+        let end_out = dst_pos
+            .checked_add(len as u64)
+            .ok_or(LinuxError::EINVAL)?;
+        if src_pos < end_out && dst_pos < end_in {
+            return Err(LinuxError::EINVAL);
+        }
+    }
+
+    let mut buf = vec![0u8; 0x4000.min(len)];
+    let mut total = 0usize;
+    let mut remaining = len;
+
+    while remaining > 0 {
+        src_meta = {
+            let inner = src.inner();
+            inner.inner().metadata()?
+        };
+        if src_pos >= src_meta.size {
+            break;
+        }
+
+        let to_read = buf.len().min(remaining);
+        let read = {
+            let mut inner = src.inner();
+            inner.read_at(&mut buf[..to_read], src_pos)?
+        };
+        if read == 0 {
+            break;
+        }
+
+        {
+            let mut inner = dst.inner();
+            let end = dst_pos
+                .checked_add(read as u64)
+                .ok_or(LinuxError::EINVAL)?;
+            let file = inner.access(FileFlags::WRITE)?;
+            if end > file.len()? {
+                resize_file(file, end)?;
+            }
+            let written = inner.write_at(&buf[..read], dst_pos)?;
+            src_pos += written as u64;
+            dst_pos += written as u64;
+            total += written;
+            remaining -= written;
+            if written < read {
+                break;
+            }
+        }
+    }
+
+    if let Some(pos) = off_in {
+        *pos = src_pos as __kernel_off_t;
+    } else {
+        copy_range_update_pos(&src, src_pos)?;
+    }
+    if let Some(pos) = off_out {
+        *pos = dst_pos as __kernel_off_t;
+    } else {
+        copy_range_update_pos(&dst, dst_pos)?;
+    }
+    if total > 0 {
+        touch_copy_range_mtime(&dst)?;
+    }
+
+    Ok(total as isize)
 }
 
 pub fn sys_splice(

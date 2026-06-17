@@ -139,6 +139,23 @@ pub fn time_stat_from_user_to_kernel() {
         });
 }
 
+/// 在长时间停留内核态的阻塞循环里，刷新当前线程的实时时钟定时器。
+///
+/// 中文注释：`ITIMER_REAL` 统计的是实际流逝时间，不应因为线程反复在
+/// 内核态 `yield_now()` 而停住；这里只推进 real timer，不改用户态统计。
+pub fn time_stat_refresh_itimer_real_in_kernel() {
+    let curr = current();
+    let thr_data = StarryTaskExt::of(&curr).thread_data();
+    thr_data
+        .time
+        .borrow_mut()
+        .switch_to_new_task(monotonic_time_nanos() as usize, |signo| {
+            thr_data
+                .signal
+                .send_signal(SignalInfo::new(signo, SI_KERNEL as _))
+        });
+}
+
 #[doc(hidden)]
 pub struct WaitQueueWrapper(WaitQueue);
 impl Default for WaitQueueWrapper {
