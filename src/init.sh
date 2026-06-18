@@ -249,6 +249,13 @@ run_one_iperf_suite() {
     cd "/$runtime"
     cleanup_background_test_processes
 
+    # 中文注释：`iperf3` 报 `unable to create a new stream: No space left on device`
+    # 前，上一组 `lmbench` 已经在 `/var/tmp` 报过 `mkdir failed`。这里在真正起
+    # iperf 前把它可能受影响的 tmpfs 路径状态打印出来，方便区分是块空间、
+    # inode，还是残留目录项没有清干净。
+    print_runtime_storage_and_memory "before iperf-$runtime"
+    print_path_storage_info "before iperf-$runtime" /tmp /var/tmp
+
     # 中文注释：固化 `iperf_testcode.sh` 的测试内容本身没问题，但它固定打印
     # `START iperf`，评测器却要求 `iperf-musl/glibc`。这里直接把脚本里的 6 个 case
     # 展开到 `init.sh`，既保持原测试参数不变，也让日志组名满足评测要求。
@@ -521,6 +528,23 @@ print_runtime_storage_and_memory() {
     cat /proc/meminfo2 2>/dev/null || cat /proc/meminfo 2>/dev/null || true
 }
 
+print_path_storage_info() {
+    local label="$1"
+    shift
+    local path
+
+    echo "=== path storage info: $label ==="
+    for path in "$@"; do
+        echo "--- path: $path ---"
+        ls -ld "$path" 2>/dev/null || true
+        # 中文注释：这里优先打印目标路径所在文件系统的容量和 inode，
+        # 用来区分是块空间耗尽，还是目录项太多把 inode 用光了。
+        df -h "$path" 2>/dev/null || true
+        df -i "$path" 2>/dev/null || true
+        du -sh "$path" 2>/dev/null || true
+    done
+}
+
 prepare_lmbench_hello() {
     local runtime_dir="$1"
     local hello_path="$runtime_dir/hello"
@@ -548,49 +572,10 @@ run_one_lmbench_suite() {
     local runtime="$1"
 
     cd "/$runtime"
-    echo "#### OS COMP TEST GROUP START lmbench-$runtime ####"
+    # 中文注释：这里改回最原始的入口，直接执行镜像里自带的
+    # `lmbench_testcode.sh`，方便你单跑时观察脚本原始行为。
+    ./lmbench_testcode.sh
 
-    # 中文注释：先清掉上一轮可能残留的 lmbench 临时文件，避免把空间问题带进本轮。
-    cleanup_lmbench_tmp_artifacts
-
-    echo latency measurements
-    ./lmbench_all lat_syscall -P 1 null
-    ./lmbench_all lat_syscall -P 1 read
-    ./lmbench_all lat_syscall -P 1 write
-    ./busybox mkdir -p /var/tmp
-    ./busybox touch /var/tmp/lmbench
-    ./lmbench_all lat_syscall -P 1 stat /var/tmp/lmbench
-    ./lmbench_all lat_syscall -P 1 fstat /var/tmp/lmbench
-    ./lmbench_all lat_syscall -P 1 open /var/tmp/lmbench
-    ./lmbench_all lat_select -n 100 -P 1 file
-    ./lmbench_all lat_sig -P 1 install
-    ./lmbench_all lat_sig -P 1 catch
-    ./lmbench_all lat_sig -P 1 prot lat_sig
-    ./lmbench_all lat_pipe -P 1
-    ./lmbench_all lat_proc -P 1 fork
-    ./lmbench_all lat_proc -P 1 exec
-    cp hello /tmp
-    ./lmbench_all lat_proc -P 1 shell
-    ./lmbench_all lmdd label="File /var/tmp/XXX write bandwidth:" of=/var/tmp/XXX move=1m fsync=1 print=3
-    # 中文注释：这里按你的要求跳过 `lat_pagefault`，其余命令顺序与原
-    # `lmbench_testcode.sh` 保持一致，避免影响评测脚本已有的解析逻辑。
-    ./lmbench_all lat_mmap -P 1 512k /var/tmp/XXX
-    echo file system latency
-    # 中文注释：`lat_fs` 会在目标目录下制造大量临时目录项；这里收敛到专用
-    # 子目录，避免直接污染整个 `/var/tmp`，也方便每轮测试后整目录清理。
-    rm -rf /var/tmp/lmbench-fs 2>/dev/null || true
-    ./busybox mkdir -p /var/tmp/lmbench-fs
-    ./lmbench_all lat_fs /var/tmp/lmbench-fs
-    echo Bandwidth measurements
-    ./lmbench_all bw_pipe -P 1
-    ./lmbench_all bw_file_rd -P 1 512k io_only /var/tmp/XXX
-    ./lmbench_all bw_file_rd -P 1 512k open2close /var/tmp/XXX
-    ./lmbench_all bw_mmap_rd -P 1 512k mmap_only /var/tmp/XXX
-    ./lmbench_all bw_mmap_rd -P 1 512k open2close /var/tmp/XXX
-    echo context switch overhead
-    ./lmbench_all lat_ctx -P 1 -s 32 2 4 8 16 24 32 64 96
-
-    echo "#### OS COMP TEST GROUP END lmbench-$runtime ####"
 }
 
 run_other_tests() {
@@ -608,9 +593,8 @@ run_other_tests() {
     timeout 60 ./libctest_testcode.sh
     timeout 60 ./libcbench_testcode.sh
 
-    # libctest/libcbench 消耗大量内存，glibc 侧运行前清理
     cleanup_background_test_processes
-    rm -f /var/tmp/XXX /var/tmp/lmbench /tmp/hello /tmp/iozone* 2>/dev/null
+    # rm -f /var/tmp/XXX /var/tmp/lmbench /tmp/hello /tmp/iozone* 2>/dev/null
 
     cd /glibc
     # timeout 60 ./libctest_testcode.sh
@@ -618,39 +602,24 @@ run_other_tests() {
 
     cd /tmp
     ln -v -s /musl/busybox busybox
+    
     ln -v -s /musl/iozone iozone
     timeout 300 /musl/iozone_testcode.sh
+
     ln -v -s /glibc/iozone iozone
     timeout 300 /glibc/iozone_testcode.sh
+
     cleanup_background_test_processes
 
-    # 中文注释：lmbench 测试太慢（enough机制导致迭代次数过多），暂时跳过
-    cd /musl
-    prepare_lmbench_hello /musl
-    run_one_lmbench_suite musl
-    cleanup_background_test_processes
-    cleanup_lmbench_tmp_artifacts
-    print_runtime_storage_and_memory "after lmbench-musl cleanup"
-    cd /glibc
-    prepare_lmbench_hello /glibc
-    run_one_lmbench_suite glibc
-
-    # 释放 lmbench/iozone 消耗的 tmpfs 内存，为 cyclictest hackbench 预留空间
-    cleanup_background_test_processes
-    cleanup_lmbench_tmp_artifacts
     rm -f /tmp/iozone* 2>/dev/null
     echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
     sync
 
-    # 中文注释：以下三组（iperf / netperf / cyclictest）从 backup/main-0615 移植过来，
-    # 拆掉原来的 `cyclictest_testcode.sh` / `iperf_testcode.sh` / `netperf_testcode.sh`
-    # 固化脚本，统一走内联函数。
     cd /musl
     run_one_iperf_suite musl
     cleanup_background_test_processes
     run_one_netperf_suite musl
     cleanup_background_test_processes
-    # la 跳过 musl cyclictest：musl sched_getparam 返回 ENOSYS
     if [ "$ARCH" != "loongarch64" ]; then
         _run_cyclictest_suite musl
     fi
@@ -663,6 +632,18 @@ run_other_tests() {
     cleanup_background_test_processes
     _run_cyclictest_suite glibc
     cleanup_background_test_processes
+
+    cd /musl
+    prepare_lmbench_hello /musl
+    run_one_lmbench_suite musl
+
+    cleanup_background_test_processes
+    cleanup_lmbench_tmp_artifacts
+    print_runtime_storage_and_memory "after lmbench-musl cleanup"
+
+    cd /glibc
+    prepare_lmbench_hello /glibc
+    run_one_lmbench_suite glibc
 }
 
 # 中文注释：支持把 non-LTP 记分项按名字单独跑，避免 `CASES=other`

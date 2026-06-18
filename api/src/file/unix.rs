@@ -8,10 +8,17 @@ use alloc::{
 use axerrno::{LinuxError, LinuxResult};
 use axio::PollState;
 use axsync::Mutex;
-use axtask::WaitQueue;
-use core::{any::Any, ffi::c_int, time::Duration};
+use axtask::{WaitQueue, current};
+use core::{
+    any::Any,
+    ffi::c_int,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 use linux_raw_sys::general::AT_FDCWD;
 use linux_raw_sys::general::S_IFSOCK;
+use linux_raw_sys::net::{SOCK_STREAM, ucred};
+use starry_core::task::StarryTaskExt;
 
 use super::{FileLike, Kstat, get_file_like, with_fs};
 use crate::socket::UnixAddr;
@@ -28,6 +35,17 @@ pub static UNIX_SOCKET_NAMESPACE: Mutex<BTreeMap<UnixAddr, Arc<UnixSocket>>> =
 /// until user space explicitly `unlink()`s the path.
 pub static UNIX_SOCKET_PATHS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
+fn current_ucred() -> ucred {
+    let curr = current();
+    let ext = StarryTaskExt::of(&curr);
+    let proc_data = ext.process_data();
+    ucred {
+        pid: ext.thread.process().pid(),
+        uid: proc_data.euid.load(Ordering::Relaxed),
+        gid: proc_data.egid.load(Ordering::Relaxed),
+    }
+}
+
 /// Unix domain socket.
 ///
 /// Supports SOCK_STREAM and SOCK_DGRAM semantics for local IPC.
@@ -40,12 +58,20 @@ pub struct UnixSocket {
     pub peer_addr: Mutex<Option<UnixAddr>>,
     /// Connected peer socket (for socketpair stream semantics)
     pub peer_socket: Mutex<Option<Arc<UnixSocket>>>,
+    /// 对端进程凭据，仅在已建立的 stream 连接上有效
+    pub peer_cred: Mutex<Option<ucred>>,
+    /// 是否处于监听状态
+    listening: AtomicBool,
+    /// stream 监听 socket 的待 accept 队列
+    accept_queue: Mutex<VecDeque<Arc<UnixSocket>>>,
+    /// accept 等待队列
+    accept_wq: WaitQueue,
     /// Receive buffer (for datagram sockets)
     pub recv_buffer: Mutex<VecDeque<(Vec<u8>, UnixAddr)>>,
     /// Receiver wait queue
     pub recv_wq: WaitQueue,
     /// Non-blocking flag
-    pub nonblocking: bool,
+    pub nonblocking: AtomicBool,
 }
 
 impl UnixSocket {
@@ -56,9 +82,13 @@ impl UnixSocket {
             bound_addr: Mutex::new(None),
             peer_addr: Mutex::new(None),
             peer_socket: Mutex::new(None),
+            peer_cred: Mutex::new(None),
+            listening: AtomicBool::new(false),
+            accept_queue: Mutex::new(VecDeque::new()),
+            accept_wq: WaitQueue::new(),
             recv_buffer: Mutex::new(VecDeque::new()),
             recv_wq: WaitQueue::new(),
-            nonblocking: false,
+            nonblocking: AtomicBool::new(false),
         }
     }
 
@@ -125,14 +155,42 @@ impl UnixSocket {
     }
 
     /// Connects to another Unix socket.
-    pub fn connect(&self, addr: UnixAddr) -> LinuxResult {
-        {
+    pub fn connect(self: &Arc<Self>, addr: UnixAddr) -> LinuxResult {
+        let peer = {
             let namespace = UNIX_SOCKET_NAMESPACE.lock();
-            if namespace.contains_key(&addr) {
-                // Set peer address
+            namespace.get(&addr).cloned()
+        };
+
+        if let Some(peer) = peer {
+            if self.sock_type == SOCK_STREAM {
+                if !peer.is_listening() {
+                    return Err(LinuxError::ECONNREFUSED);
+                }
+
+                let accepted = Arc::new(Self::new(self.sock_type));
+                // 中文注释：AF_UNIX stream 在 connect 时直接生成服务端的已连接 socket，
+                // 由监听端后续 `accept()` 取走，先满足 getsockopt02 所需的最小语义。
+                *accepted.bound_addr.lock() = peer.bound_addr.lock().clone();
+                *accepted.peer_addr.lock() = Some(
+                    self.bound_addr
+                        .lock()
+                        .clone()
+                        .unwrap_or_else(|| UnixAddr::Abstract(vec![])),
+                );
+                *accepted.peer_socket.lock() = Some(self.clone());
+                *accepted.peer_cred.lock() = Some(current_ucred());
+
                 *self.peer_addr.lock() = Some(addr);
+                *self.peer_socket.lock() = Some(accepted.clone());
+
+                peer.accept_queue.lock().push_back(accepted);
+                peer.accept_wq.notify_one(true);
                 return Ok(());
             }
+
+            // Set peer address
+            *self.peer_addr.lock() = Some(addr);
+            return Ok(());
         }
 
         if let UnixAddr::Pathname(path) = &addr {
@@ -152,6 +210,45 @@ impl UnixSocket {
         }
 
         Err(LinuxError::ECONNREFUSED)
+    }
+
+    pub fn listen(&self) -> LinuxResult {
+        if self.sock_type != SOCK_STREAM {
+            return Err(LinuxError::EOPNOTSUPP);
+        }
+        if self.bound_addr.lock().is_none() {
+            return Err(LinuxError::EINVAL);
+        }
+        self.listening.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    pub fn accept(&self) -> LinuxResult<Arc<UnixSocket>> {
+        loop {
+            let mut queue = self.accept_queue.lock();
+            if let Some(socket) = queue.pop_front() {
+                return Ok(socket);
+            }
+
+            if self.nonblocking.load(Ordering::Acquire) {
+                return Err(LinuxError::EAGAIN);
+            }
+
+            drop(queue);
+            if self.accept_wq.wait_timeout_until(Duration::from_secs(5), || {
+                !self.accept_queue.lock().is_empty()
+            }) {
+                return Err(LinuxError::EAGAIN);
+            }
+        }
+    }
+
+    pub fn peer_cred(&self) -> LinuxResult<ucred> {
+        self.peer_cred.lock().as_ref().copied().ok_or(LinuxError::ENOTCONN)
+    }
+
+    fn is_listening(&self) -> bool {
+        self.listening.load(Ordering::Acquire)
     }
 
     /// Sends data to a peer (for connected sockets).
@@ -214,7 +311,7 @@ impl UnixSocket {
                 return Ok(len);
             }
 
-            if self.nonblocking {
+            if self.nonblocking.load(Ordering::Acquire) {
                 return Err(LinuxError::EAGAIN);
             }
 
@@ -238,7 +335,7 @@ impl UnixSocket {
                 return Ok((len, Some(addr)));
             }
             
-            if self.nonblocking {
+            if self.nonblocking.load(Ordering::Acquire) {
                 return Err(LinuxError::EAGAIN);
             }
 
@@ -252,13 +349,13 @@ impl UnixSocket {
     }
 
     /// Sets the non-blocking flag.
-    pub fn set_nonblocking(&mut self, nonblocking: bool) {
-        self.nonblocking = nonblocking;
+    pub fn set_nonblocking(&self, nonblocking: bool) {
+        self.nonblocking.store(nonblocking, Ordering::Release);
     }
 
     /// Checks if the socket is non-blocking.
     pub fn is_nonblocking(&self) -> bool {
-        self.nonblocking
+        self.nonblocking.load(Ordering::Acquire)
     }
 }
 
@@ -286,18 +383,18 @@ impl FileLike for UnixSocket {
     fn poll(&self) -> LinuxResult<PollState> {
         let recv_buf = self.recv_buffer.lock();
         Ok(PollState {
-            readable: !recv_buf.is_empty(),
+            readable: !recv_buf.is_empty()
+                || (self.is_listening() && !self.accept_queue.lock().is_empty()),
             writable: true,
         })
     }
 
     fn is_nonblocking(&self) -> bool {
-        self.nonblocking
+        self.nonblocking.load(Ordering::Acquire)
     }
 
-    fn set_nonblocking(&self, _nonblocking: bool) -> LinuxResult {
-        // Cannot set with immutable self, need interior mutability
-        // For now just return Ok
+    fn set_nonblocking(&self, nonblocking: bool) -> LinuxResult {
+        self.set_nonblocking(nonblocking);
         Ok(())
     }
 
@@ -306,6 +403,7 @@ impl FileLike for UnixSocket {
         if let Some(addr) = self.bound_addr.lock().clone() {
             UNIX_SOCKET_NAMESPACE.lock().remove(&addr);
         }
+        self.listening.store(false, Ordering::Release);
         Ok(())
     }
 

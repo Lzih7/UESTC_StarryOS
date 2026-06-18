@@ -66,15 +66,35 @@ impl Socket {
 
     pub fn sendto(&self, buf: &[u8], addr: SocketAddr) -> LinuxResult<usize> {
         match self {
-            // diff: must bind before sendto
             Socket::Udp(udpsocket) => {
                 let inner = udpsocket.lock();
-                // 中文注释：UDP `sendto()` 允许未显式 `bind()` 就直接发送，
-                // 这里仅补一个临时端口，不强行改成本地 loopback 地址。
-                inner.bind(SocketAddr::from(([0, 0, 0, 0], 0))).ok();
+                if buf.len() > inner.send_buf_size() {
+                    // 中文注释：UDP 单个报文长度已经超过发送缓冲能力时，Linux
+                    // 直接返回 `EMSGSIZE`，不能把它当成可重试的 `WouldBlock`。
+                    return Err(LinuxError::EMSGSIZE);
+                }
+                if inner.local_addr().is_err() {
+                    // 中文注释：Linux 允许未显式 `bind()` 的 UDP socket 直接
+                    // `sendto()`；内核会在真正发送前自动补一个临时端口。
+                    // 这里保留自动绑定语义，但不再像之前那样吞掉失败，避免
+                    // 后面继续以 `ENOTCONN` 的状态走到发送路径。
+                    inner.bind(SocketAddr::from(([0, 0, 0, 0], 0)))?;
+                }
                 Ok(inner.send_to(buf, addr)?)
             }
-            Socket::Tcp(_) => Err(LinuxError::EISCONN),
+            Socket::Tcp(tcpsocket) => {
+                let inner = tcpsocket.lock();
+                if inner.is_write_shutdown() {
+                    return Err(LinuxError::EPIPE);
+                }
+                // 中文注释：Linux 上已连接 TCP 的 `sendto()` 会忽略额外的目标地址，
+                // 直接按普通 `send()` 发送；未连接时则优先给出 `EPIPE`。
+                if !inner.is_connected() {
+                    return Err(LinuxError::EPIPE);
+                }
+                let _ = addr;
+                Ok(inner.send(buf)?)
+            }
         }
     }
 
@@ -143,9 +163,18 @@ impl Socket {
     impl_socket!(pub fn connect(&self, addr: SocketAddr) -> LinuxResult);
     pub fn send(&self, buf: &[u8]) -> LinuxResult<usize> {
         match self {
-            Socket::Udp(udpsocket) => Ok(udpsocket.lock().send(buf)?),
+            Socket::Udp(udpsocket) => {
+                let inner = udpsocket.lock();
+                if buf.len() > inner.send_buf_size() {
+                    return Err(LinuxError::EMSGSIZE);
+                }
+                Ok(inner.send(buf)?)
+            }
             Socket::Tcp(tcpsocket) => {
                 let inner = tcpsocket.lock();
+                if inner.is_write_shutdown() {
+                    return Err(LinuxError::EPIPE);
+                }
                 Ok(inner.send(buf)?)
             }
         }

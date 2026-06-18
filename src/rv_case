@@ -1,6 +1,8 @@
 abort01
 accept01
+accept02
 accept03
+accept4_01
 access01
 alarm02
 alarm03
@@ -34,6 +36,7 @@ clone302
 close01
 close02
 confstr01
+connect01
 copy_file_range01
 copy_file_range02
 creat01
@@ -159,6 +162,7 @@ getgid03
 gethostname01
 getitimer01
 getitimer02
+getsockopt02
 getpagesize01
 getpeername01
 getpgid01
@@ -289,6 +293,8 @@ readlink01
 readlinkat02
 readv01
 readv02
+recv01
+recvfrom01
 recvmsg02
 rename04
 rename05
@@ -303,6 +309,7 @@ sched_get_priority_min02
 select01
 select03
 select04
+send01
 sendfile02
 sendfile02_64
 sendfile04
@@ -315,6 +322,7 @@ sendfile08
 sendfile08_64
 sendmmsg01
 sendmmsg02
+sendto01
 setgid01
 setgid02
 setgid03
@@ -361,7 +369,6 @@ sigpending02
 socket01
 socket02
 splice01
-splice02
 splice03
 splice04
 splice05

@@ -147,7 +147,6 @@ fn do_select(
     );
 
     let deadline = timeout.map(|t| wall_time() + t);
-
     loop {
         axnet::poll_interfaces();
 

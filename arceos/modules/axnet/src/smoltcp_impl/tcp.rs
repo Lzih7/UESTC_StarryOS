@@ -43,6 +43,7 @@ pub struct TcpSocket {
     handle: UnsafeCell<Option<SocketHandle>>,
     local_addr: UnsafeCell<IpEndpoint>,
     peer_addr: UnsafeCell<IpEndpoint>,
+    write_shutdown: AtomicBool,
     nonblock: AtomicBool,
     reuse_addr: AtomicBool,
     recv_buf_size: AtomicUsize,
@@ -60,6 +61,7 @@ impl TcpSocket {
             handle: UnsafeCell::new(None),
             local_addr: UnsafeCell::new(UNSPECIFIED_ENDPOINT),
             peer_addr: UnsafeCell::new(UNSPECIFIED_ENDPOINT),
+            write_shutdown: AtomicBool::new(false),
             nonblock: AtomicBool::new(false),
             reuse_addr: AtomicBool::new(false),
             recv_buf_size: AtomicUsize::new(super::TCP_RX_BUF_LEN),
@@ -79,6 +81,7 @@ impl TcpSocket {
             handle: UnsafeCell::new(Some(handle)),
             local_addr: UnsafeCell::new(local_addr),
             peer_addr: UnsafeCell::new(peer_addr),
+            write_shutdown: AtomicBool::new(false),
             nonblock: AtomicBool::new(false),
             reuse_addr: AtomicBool::new(false),
             recv_buf_size: AtomicUsize::new(super::TCP_RX_BUF_LEN),
@@ -116,6 +119,11 @@ impl TcpSocket {
     #[inline]
     pub fn is_nonblocking(&self) -> bool {
         self.nonblock.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn is_write_shutdown(&self) -> bool {
+        self.write_shutdown.load(Ordering::Acquire)
     }
 
     /// Moves this TCP stream into or out of nonblocking mode.
@@ -252,8 +260,16 @@ impl TcpSocket {
         })
         .unwrap_or_else(|_| ax_err!(AlreadyExists, "socket connect() failed: already connected"))?; // EISCONN
 
-        // HACK: yield() to let server to listen
-        yield_now();
+        // 中文注释：`loongarch64` 上仅靠后续阻塞等待里的调度切换，首轮 loopback
+        // 握手有时来不及被及时推进，服务端 `select()` 会再次睡回去。
+        // 这里在进入阻塞等待前先主动 poll 一次网卡，把 `connect()` 触发的首个
+        // SYN/握手状态尽快送入监听端，避免本地 TCP 连接偶发卡在建连初期。
+        SOCKET_SET.poll_interfaces();
+
+        // 中文注释：这里原先无条件 `yield_now()`，在 `glibc recv01` 的某个时序下
+        // 会和服务端 `select()` 里的让出叠加，导致两边任务同时睡掉，只剩 idle。
+        // 改成继续主动 poll，一样推进 loopback 握手，但不再引入这类“双边一起让出”的死锁窗口。
+        SOCKET_SET.poll_interfaces();
 
         // Here our state must be `CONNECTING`, and only one thread can run here.
         if self.is_nonblocking() {
@@ -377,6 +393,7 @@ impl TcpSocket {
                 debug!("TCP socket {}: shutting down", handle);
                 socket.close();
             });
+            self.write_shutdown.store(true, Ordering::Release);
             unsafe { self.local_addr.get().write(UNSPECIFIED_ENDPOINT) }; // clear bound address
             SOCKET_SET.poll_interfaces();
             Ok(())
@@ -411,6 +428,9 @@ impl TcpSocket {
             Some(h) => h,
             None => return,
         };
+        // 中文注释：`shutdown(fd, SHUT_WR)` 走这里，只关闭本端发送半部；
+        // 额外记一个标志，供上层把后续 `send()` 翻译成 Linux 期望的 `EPIPE`。
+        self.write_shutdown.store(true, Ordering::Release);
         SOCKET_SET.with_socket_mut::<tcp::Socket, _, _>(handle, |socket| socket.close());
         SOCKET_SET.poll_interfaces();
     }
@@ -696,9 +716,18 @@ impl TcpSocket {
         let handle = unsafe { self.handle.get().read().unwrap() };
         let writable =
             SOCKET_SET.with_socket::<tcp::Socket, _, _>(handle, |socket| match socket.state() {
-                State::SynSent => false, // wait for connection
-                State::Established => {
-                    self.set_state(STATE_CONNECTED); // connected
+                State::SynSent | State::SynReceived => false, // wait for handshake
+                State::Established
+                | State::FinWait1
+                | State::FinWait2
+                | State::CloseWait
+                | State::Closing
+                | State::LastAck
+                | State::TimeWait => {
+                    // 中文注释：Linux 上 `connect()` 一旦三次握手已经完成，
+                    // 即使服务端马上 `accept()+close()`，客户端也应该先返回成功，
+                    // 后续再通过读到 EOF/错误感知连接被关闭，而不是直接报 `ECONNREFUSED`。
+                    self.set_state(STATE_CONNECTED);
                     debug!(
                         "TCP socket {}: connected to {}",
                         handle,
@@ -706,7 +735,7 @@ impl TcpSocket {
                     );
                     true
                 }
-                _ => {
+                State::Closed | State::Listen => {
                     unsafe {
                         self.local_addr.get().write(UNSPECIFIED_ENDPOINT);
                         self.peer_addr.get().write(UNSPECIFIED_ENDPOINT);

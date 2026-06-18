@@ -3,7 +3,7 @@ use core::{mem::size_of, slice};
 use axerrno::{LinuxError, LinuxResult};
 use linux_raw_sys::{
     general::{__kernel_timespec, iovec},
-    net::{mmsghdr, msghdr, sockaddr, socklen_t},
+    net::{mmsghdr, msghdr, sockaddr, socklen_t, MSG_ERRQUEUE, MSG_OOB},
 };
 
 use crate::{
@@ -21,6 +21,45 @@ fn write_user_value<T>(ptr: UserPtr<T>, value: &T) -> LinuxResult<()> {
 
 fn user_ptr_at<T>(base: UserPtr<T>, index: usize) -> UserPtr<T> {
     UserPtr::from(base.address().as_usize() + index * size_of::<T>())
+}
+
+fn validate_recv_flags(flags: u32) -> LinuxResult<()> {
+    if flags & MSG_OOB != 0 {
+        return Err(LinuxError::EINVAL);
+    }
+    if flags & MSG_ERRQUEUE != 0 {
+        return Err(LinuxError::EAGAIN);
+    }
+    Ok(())
+}
+
+fn validate_send_flags(flags: u32) -> LinuxResult<()> {
+    if flags & MSG_OOB != 0 {
+        return Err(LinuxError::EOPNOTSUPP);
+    }
+    Ok(())
+}
+
+fn read_recvfrom_addrlen(addr: UserPtr<sockaddr>, addrlen: UserPtr<socklen_t>) -> LinuxResult<()> {
+    if addr.is_null() {
+        return Ok(());
+    }
+    let Some(addrlen) = nullable!(addrlen.get_as_mut())? else {
+        return Err(LinuxError::EFAULT);
+    };
+    // 中文注释：LTP 会把 `socklen_t` 预先写成 `-1` 来校验参数检查是否在真正收包前生效。
+    // 这里按有符号长度看待，负值直接拒绝，避免被当成一个超大的无符号长度继续执行。
+    if (*addrlen as i32) < 0 {
+        return Err(LinuxError::EINVAL);
+    }
+    Ok(())
+}
+
+fn validate_sendto_addrlen(addr: UserConstPtr<sockaddr>, addrlen: u32) -> LinuxResult<()> {
+    if !addr.is_null() && (addrlen as i32) < 0 {
+        return Err(LinuxError::EINVAL);
+    }
+    Ok(())
 }
 
 fn validate_iovcnt(iovcnt: usize) -> LinuxResult<()> {
@@ -91,7 +130,8 @@ fn scatter_iovecs(iov: UserPtr<iovec>, iovcnt: usize, data: &[u8]) -> LinuxResul
     Ok(copied)
 }
 
-fn sendmsg_impl(fd: i32, msg: &msghdr, _flags: u32) -> LinuxResult<usize> {
+fn sendmsg_impl(fd: i32, msg: &msghdr, flags: u32) -> LinuxResult<usize> {
+    validate_send_flags(flags)?;
     if msg.msg_namelen < 0 {
         return Err(LinuxError::EINVAL);
     }
@@ -128,7 +168,7 @@ fn sendmsg_impl(fd: i32, msg: &msghdr, _flags: u32) -> LinuxResult<usize> {
 }
 
 fn recvmsg_impl(fd: i32, msg: &msghdr, flags: u32) -> LinuxResult<(usize, msghdr)> {
-    let _ = flags;
+    validate_recv_flags(flags)?;
     if msg.msg_namelen < 0 {
         return Err(LinuxError::EINVAL);
     }
@@ -192,10 +232,12 @@ pub fn sys_sendto(
     fd: i32,
     buf: UserConstPtr<u8>,
     len: usize,
-    _flags: u32,
+    flags: u32,
     addr: UserConstPtr<sockaddr>,
     addrlen: u32,
 ) -> LinuxResult<isize> {
+    validate_send_flags(flags)?;
+    validate_sendto_addrlen(addr, addrlen)?;
     let bytes = buf.get_as_slice(len)?;
     
     // Try UnixSocket first
@@ -213,18 +255,26 @@ pub fn sys_sendto(
     }
     
     // Fall back to Socket (Tcp/Udp)
-    let addr = if addr.is_null() || addrlen == 0 {
-        None
-    } else {
-        Some(core::net::SocketAddr::read_from_user(addr, addrlen)?)
-    };
-
     let socket = Socket::from_fd(fd)?;
-
-    let sent = if let Some(addr) = addr {
-        socket.sendto(bytes, addr)?
-    } else {
-        socket.send(bytes)?
+    let sent = match socket.as_ref() {
+        Socket::Tcp(_) => {
+            if addr.is_null() || addrlen == 0 {
+                socket.send(bytes)?
+            } else {
+                // 中文注释：已连接 TCP 的 `sendto()` 会忽略用户传入的目标地址，
+                // 不能像 UDP 一样先去解析 `sockaddr`，否则会把本该成功的调用
+                // 提前变成 `EAFNOSUPPORT/EFAULT`。
+                socket.sendto(bytes, core::net::SocketAddr::from(([0, 0, 0, 0], 0)))?
+            }
+        }
+        Socket::Udp(_) => {
+            if addr.is_null() || addrlen == 0 {
+                socket.send(bytes)?
+            } else {
+                let addr = core::net::SocketAddr::read_from_user(addr, addrlen)?;
+                socket.sendto(bytes, addr)?
+            }
+        }
     };
 
     Ok(sent as isize)
@@ -234,10 +284,12 @@ pub fn sys_recvfrom(
     fd: i32,
     buf: UserPtr<u8>,
     len: usize,
-    _flags: u32,
+    flags: u32,
     addr: UserPtr<sockaddr>,
     addrlen: UserPtr<socklen_t>,
 ) -> LinuxResult<isize> {
+    validate_recv_flags(flags)?;
+    read_recvfrom_addrlen(addr, addrlen)?;
     let mut kernel_buf = vec![0; len];
     
     // Try UnixSocket first

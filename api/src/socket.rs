@@ -54,15 +54,32 @@ fn copy_sockaddr_from_user(
     // AF_UNIX 很常见地只传到实际 sun_path 结尾。这里先整体清零，
     // 再拷贝已有字节，后面读取未覆盖区域时就不会拿到脏数据。
     let mut storage = MaybeUninit::<sockaddr>::zeroed();
-    let sock_addr = addr.get_as_ref()?;
+    let src = addr.cast::<u8>().get_as_slice(addrlen as usize)?;
     unsafe {
-        core::ptr::copy_nonoverlapping(
-            sock_addr as *const sockaddr as *const u8,
-            storage.as_mut_ptr() as *mut u8,
-            addrlen as usize,
-        )
+        core::ptr::copy_nonoverlapping(src.as_ptr(), storage.as_mut_ptr() as *mut u8, src.len())
     };
     Ok(storage)
+}
+
+#[inline]
+pub(crate) fn read_sockaddr_family(
+    addr: UserConstPtr<sockaddr>,
+    addrlen: socklen_t,
+) -> LinuxResult<u32> {
+    let family_len = size_of::<__kernel_sa_family_t>();
+    if family_len > addrlen as usize {
+        return Err(LinuxError::EINVAL);
+    }
+
+    // 中文注释：LTP 常把最小 `sockaddr_in` 放在页尾做 guard buffer，
+    // 这里只读取 family 头部，避免 `get_as_ref::<sockaddr>()` 额外跨页触发 EFAULT。
+    let src = addr.cast::<u8>().get_as_slice(family_len)?;
+    let family = match family_len {
+        1 => src[0] as u16,
+        2 => u16::from_ne_bytes([src[0], src[1]]),
+        _ => unreachable!(),
+    };
+    Ok(family as u32)
 }
 
 fn write_sockaddr_bytes(
@@ -91,17 +108,7 @@ impl SocketAddrExt for SocketAddr {
     /// copied data, it delegates the actual parsing to [`SocketAddrV4::read_from_user`]
     /// or [`SocketAddrV6::read_from_user`].
     fn read_from_user(addr: UserConstPtr<sockaddr>, addrlen: socklen_t) -> LinuxResult<Self> {
-        if size_of::<__kernel_sa_family_t>() > addrlen as usize {
-            return Err(LinuxError::EINVAL);
-        }
-        let src_addr = addr.get_as_ref()?;
-        let family = unsafe {
-            src_addr
-                .__storage
-                .__bindgen_anon_1
-                .__bindgen_anon_1
-                .ss_family as u32
-        };
+        let family = read_sockaddr_family(addr, addrlen)?;
         // 中文注释：用户态常用 `sockaddr_storage` 传 IPv4/IPv6 地址，
         // 其长度会大于 `sizeof(sockaddr)`；这里只需要保证最小头部可读，
         // 具体家族的完整长度校验留给下面的 V4/V6 分支处理。
@@ -345,18 +352,7 @@ impl UnixAddr {
 
 impl SocketAddrExt for UnixAddr {
     fn read_from_user(addr: UserConstPtr<sockaddr>, addrlen: socklen_t) -> LinuxResult<Self> {
-        if addrlen < size_of::<__kernel_sa_family_t>() as socklen_t {
-            return Err(LinuxError::EINVAL);
-        }
-        
-        let src_addr = addr.get_as_ref()?;
-        let family = unsafe {
-            src_addr
-                .__storage
-                .__bindgen_anon_1
-                .__bindgen_anon_1
-                .ss_family as u32
-        };
+        let family = read_sockaddr_family(addr, addrlen)?;
 
         if family != AF_UNIX {
             return Err(LinuxError::EAFNOSUPPORT);

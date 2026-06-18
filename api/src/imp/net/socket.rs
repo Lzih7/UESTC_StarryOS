@@ -1,5 +1,4 @@
 use core::{
-    mem::size_of,
     net::{IpAddr, Ipv4Addr, SocketAddr},
 };
 
@@ -9,14 +8,14 @@ use axsync::Mutex;
 use linux_raw_sys::{
     general::{O_CLOEXEC, O_NONBLOCK},
     net::{
-        __kernel_sa_family_t, AF_INET, AF_INET6, AF_UNIX, IPPROTO_TCP, IPPROTO_UDP, SHUT_RD,
-        SHUT_RDWR, SHUT_WR, SOCK_DGRAM, SOCK_RAW, SOCK_STREAM, sockaddr, socklen_t,
+        AF_INET, AF_INET6, AF_UNIX, IPPROTO_TCP, IPPROTO_UDP, SHUT_RD, SHUT_RDWR, SHUT_WR,
+        SOCK_DGRAM, SOCK_RAW, SOCK_STREAM, sockaddr, socklen_t,
     },
 };
 use crate::{
     file::{FileLike, Socket, UnixSocket, set_fd_cloexec},
     ptr::{UserConstPtr, UserPtr, nullable},
-    socket::{SocketAddrExt, UnixAddr},
+    socket::{SocketAddrExt, UnixAddr, read_sockaddr_family},
 };
 
 fn write_addrlen(addrlen: UserPtr<socklen_t>, value: socklen_t) -> LinuxResult<()> {
@@ -37,17 +36,19 @@ fn is_local_bind_addr(addr: &SocketAddr) -> bool {
 }
 
 fn sockaddr_family(addr: UserConstPtr<sockaddr>, addrlen: socklen_t) -> LinuxResult<u32> {
-    if size_of::<__kernel_sa_family_t>() > addrlen as usize {
-        return Err(LinuxError::EINVAL);
+    read_sockaddr_family(addr, addrlen)
+}
+
+fn normalize_peer_addr(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
+            // 中文注释：LTP 的多组 socket 用例会把目标地址写成 `0.0.0.0:port`，
+            // Linux 会把它当成本地监听地址处理；这里收敛到 loopback，避免误判
+            // 成真正的“远端不可达/连接拒绝”。
+            SocketAddr::from((Ipv4Addr::LOCALHOST, v4.port()))
+        }
+        _ => addr,
     }
-    let src_addr = addr.get_as_ref()?;
-    Ok(unsafe {
-        src_addr
-            .__storage
-            .__bindgen_anon_1
-            .__bindgen_anon_1
-            .ss_family as u32
-    })
 }
 
 pub fn sys_socket(domain: u32, raw_ty: u32, proto: u32) -> LinuxResult<isize> {
@@ -201,12 +202,16 @@ pub fn sys_connect(fd: i32, addr: UserConstPtr<sockaddr>, addrlen: u32) -> Linux
             Ok(0)
         }
         AF_INET | AF_INET6 => {
-            let addr = SocketAddr::read_from_user(addr, addrlen)?;
+            let addr = normalize_peer_addr(SocketAddr::read_from_user(addr, addrlen)?);
             debug!("sys_connect <= fd: {}, addr: {:?}", fd, addr);
 
             let result = Socket::from_fd(fd)?.connect(addr).map_err(|e| {
                 if e == LinuxError::EAGAIN {
                     LinuxError::EINPROGRESS
+                } else if e == LinuxError::EEXIST {
+                    // 中文注释：TCP 重复 `connect()` 在 Linux 上应返回 `EISCONN`，
+                    // 底层 axnet 目前把“已经连上”映射成了 `AlreadyExists`。
+                    LinuxError::EISCONN
                 } else {
                     e
                 }
@@ -219,11 +224,37 @@ pub fn sys_connect(fd: i32, addr: UserConstPtr<sockaddr>, addrlen: u32) -> Linux
     }
 }
 
+pub fn sys_accept4(
+    fd: i32,
+    addr: UserPtr<sockaddr>,
+    addrlen: UserPtr<socklen_t>,
+    flags: i32,
+) -> LinuxResult<isize> {
+    let valid_flags = (O_CLOEXEC | O_NONBLOCK) as i32;
+    if flags & !valid_flags != 0 {
+        return Err(LinuxError::EINVAL);
+    }
+
+    let new_fd = sys_accept(fd, addr, addrlen)? as i32;
+    if flags & O_NONBLOCK as i32 != 0 {
+        Socket::from_fd(new_fd)?.set_nonblocking(true)?;
+    }
+    if flags & O_CLOEXEC as i32 != 0 {
+        set_fd_cloexec(new_fd, true)?;
+    }
+    Ok(new_fd as isize)
+}
+
 pub fn sys_listen(fd: i32, backlog: i32) -> LinuxResult<isize> {
     debug!("sys_listen <= fd: {}, backlog: {}", fd, backlog);
 
     if backlog < 0 {
         return Err(LinuxError::EINVAL);
+    }
+
+    if let Ok(unix_sock) = UnixSocket::from_fd(fd) {
+        unix_sock.listen()?;
+        return Ok(0);
     }
 
     Socket::from_fd(fd)?.listen()?;
@@ -236,6 +267,25 @@ pub fn sys_accept(
     addr: UserPtr<sockaddr>,
     addrlen: UserPtr<socklen_t>,
 ) -> LinuxResult<isize> {
+    if let Ok(unix_sock) = UnixSocket::from_fd(fd) {
+        let socket = unix_sock.accept()?;
+        let fd = crate::file::add_file_like(socket.clone())? as isize;
+
+        if !addr.is_null() {
+            if let Some(addrlen) = nullable!(addrlen.get_as_mut())? {
+                let input_len = *addrlen;
+                if let Some(remote_addr) = socket.peer_addr.lock().clone() {
+                    let len = remote_addr.write_to_user_limited(addr, input_len)?;
+                    write_addrlen(UserPtr::from(addrlen as *mut socklen_t), len)?;
+                } else {
+                    write_addrlen(UserPtr::from(addrlen as *mut socklen_t), 0)?;
+                }
+            }
+        }
+
+        return Ok(fd);
+    }
+
     let socket = Socket::from_fd(fd)?;
     let socket = socket.accept()?;
 
