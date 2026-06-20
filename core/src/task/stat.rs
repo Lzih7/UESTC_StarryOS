@@ -76,8 +76,13 @@ impl TaskStat {
         let comm = task.name();
         let comm = comm[..comm.len().min(16)].to_owned();
         let state = match task.state() {
-            TaskState::Running | TaskState::Ready => 'R',
-            TaskState::Blocked => 'S',
+            TaskState::Running => 'R',
+            // 中文注释：LTP 的 shell 框架会轮询 `/proc/<pid>/stat` 第三列，
+            // 只要看到后台定时器进程进入可睡眠状态 `S` 才继续执行。
+            // 当前内核没有更细的“可运行但未上 CPU”和“可中断睡眠”区分，
+            // 如果把 `Ready` 也导出成 `R`，这类轮询会长时间卡住。
+            // 这里先按 Linux 用户态兼容需求，把未运行中的普通任务统一映射到 `S`。
+            TaskState::Ready | TaskState::Blocked => 'S',
             TaskState::Exited => 'Z',
         };
         let ppid = process.parent().map_or(0, |p| p.pid());

@@ -1,9 +1,10 @@
 use core::{any::Any, time::Duration};
 
-use alloc::{string::String, sync::Arc};
+use alloc::{borrow::ToOwned, string::String, sync::Arc, vec, vec::Vec};
 use axfs_ng_vfs::{
-    DeviceId, DirEntry, DirNode, Filesystem, FilesystemOps, Metadata, MetadataUpdate, NodeOps,
-    NodePermission, NodeType, Reference, StatFs, VfsResult, path::MAX_NAME_LEN,
+    DeviceId, DirEntry, DirEntrySink, DirNode, DirNodeOps, FileNode, FileNodeOps, Filesystem,
+    FilesystemOps, Location, Metadata, MetadataUpdate, NodeOps, NodePermission, NodeType,
+    Reference, StatFs, VfsError, VfsResult, WeakDirEntry, path::MAX_NAME_LEN,
 };
 use lock_api::{Mutex, RawMutex};
 use slab::Slab;
@@ -77,6 +78,245 @@ impl<M: RawMutex + Send + Sync> FilesystemOps<M> for SimpleFs<M> {
 
     fn stat(&self) -> VfsResult<StatFs> {
         Ok(dummy_stat_fs(self.fs_type))
+    }
+}
+
+pub struct BindFs<M: RawMutex> {
+    root: Mutex<M, Option<DirEntry<M>>>,
+    source: Location<M>,
+}
+
+impl<M: RawMutex + Send + Sync + 'static> BindFs<M> {
+    fn new(source: Location<M>) -> Filesystem<M> {
+        let fs = Arc::new(Self {
+            root: Mutex::default(),
+            source: source.clone(),
+        });
+        let root = wrap_bind_location(fs.clone(), source, Reference::root());
+        *fs.root.lock() = Some(root);
+        Filesystem::new(fs)
+    }
+}
+
+impl<M: RawMutex + Send + Sync + 'static> FilesystemOps<M> for BindFs<M> {
+    fn name(&self) -> &str {
+        "bind"
+    }
+
+    fn root_dir(&self) -> DirEntry<M> {
+        self.root.lock().clone().unwrap()
+    }
+
+    fn stat(&self) -> VfsResult<StatFs> {
+        self.source.filesystem().stat()
+    }
+}
+
+/// 创建一个转发到现有目录树的 bind 视图文件系统。
+pub fn new_bindfs<M: RawMutex + Send + Sync + 'static>(source: Location<M>) -> Filesystem<M> {
+    // 中文注释：bind mount 需要保留源目录树的实时视图，不能像普通 mount 一样
+    // 重新造一个空文件系统，所以这里包装出一个“转发”文件系统。
+    BindFs::new(source)
+}
+
+fn wrap_bind_location<M: RawMutex + Send + Sync + 'static>(
+    fs: Arc<BindFs<M>>,
+    source: Location<M>,
+    reference: Reference<M>,
+) -> DirEntry<M> {
+    if source.is_dir() {
+        DirEntry::new_dir(
+            |this| DirNode::new(BindDir::new(fs.clone(), source.clone(), this)),
+            reference,
+        )
+    } else {
+        let node_type = source.node_type();
+        DirEntry::new_file(FileNode::new(BindFile::new(fs, source)), node_type, reference)
+    }
+}
+
+struct BindDir<M: RawMutex> {
+    fs: Arc<BindFs<M>>,
+    source: Location<M>,
+    this: WeakDirEntry<M>,
+}
+
+impl<M: RawMutex + Send + Sync + 'static> BindDir<M> {
+    fn new(fs: Arc<BindFs<M>>, source: Location<M>, this: WeakDirEntry<M>) -> Arc<Self> {
+        Arc::new(Self { fs, source, this })
+    }
+
+    fn lookup_source_child(&self, name: &str) -> VfsResult<Location<M>> {
+        // 中文注释：普通 bind mount 只是把“当前这个 mount 根”挂到目标位置，
+        // 不能在后续路径解析时继续自动穿透 source 侧子 mount。
+        // 否则像 `mount --bind parent1 share1` 之后，source 里再对
+        // `parent1/child1` 叠一层 mount，`share1/child1` 也会被动看到，
+        // 把 plain bind 错误地做成了“动态递归透传”。
+        let child = self.source.entry().as_dir()?.lookup(name)?;
+        Ok(Location::new(self.source.mountpoint().clone(), child))
+    }
+
+    fn wrap_child(&self, name: &str, source: Location<M>) -> DirEntry<M> {
+        wrap_bind_location(
+            self.fs.clone(),
+            source,
+            Reference::new(self.this.upgrade(), name.to_owned()),
+        )
+    }
+}
+
+impl<M: RawMutex + Send + Sync + 'static> NodeOps<M> for BindDir<M> {
+    fn inode(&self) -> u64 {
+        self.source.inode()
+    }
+
+    fn metadata(&self) -> VfsResult<Metadata> {
+        self.source.entry().metadata()
+    }
+
+    fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
+        self.source.update_metadata(update)
+    }
+
+    fn filesystem(&self) -> &dyn FilesystemOps<M> {
+        self.fs.as_ref()
+    }
+
+    fn sync(&self, data_only: bool) -> VfsResult<()> {
+        self.source.sync(data_only)
+    }
+
+    fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
+impl<M: RawMutex + Send + Sync + 'static> DirNodeOps<M> for BindDir<M> {
+    fn read_dir(&self, offset: u64, sink: &mut dyn DirEntrySink) -> VfsResult<usize> {
+        let mut count = 0;
+        let this_entry = self.this.upgrade().unwrap();
+        let parent_meta = this_entry
+            .parent()
+            .map_or_else(|| this_entry.metadata(), |parent| parent.metadata())?;
+
+        let dot_meta = this_entry.metadata()?;
+        let mut entries: Vec<(String, u64, NodeType)> = vec![
+            (".".to_owned(), dot_meta.inode, dot_meta.node_type),
+            ("..".to_owned(), parent_meta.inode, parent_meta.node_type),
+        ];
+        self.source
+            .read_dir(0, &mut |name: &str, ino, node_type, _off| {
+                if name != "." && name != ".." {
+                    entries.push((name.to_owned(), ino, node_type));
+                }
+                true
+            })?;
+
+        for (idx, (name, ino, node_type)) in entries.into_iter().enumerate().skip(offset as usize) {
+            if !sink.accept(&name, ino, node_type, idx as u64 + 1) {
+                break;
+            }
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    fn lookup(&self, name: &str) -> VfsResult<DirEntry<M>> {
+        let child = self.lookup_source_child(name)?;
+        Ok(self.wrap_child(name, child))
+    }
+
+    fn create(
+        &self,
+        name: &str,
+        node_type: NodeType,
+        permission: NodePermission,
+    ) -> VfsResult<DirEntry<M>> {
+        let child = self.source.create(name, node_type, permission)?;
+        Ok(self.wrap_child(name, child))
+    }
+
+    fn link(&self, name: &str, node: &DirEntry<M>) -> VfsResult<DirEntry<M>> {
+        if let Ok(dir) = node.downcast::<BindDir<M>>() {
+            let child = self.source.link(name, &dir.source)?;
+            return Ok(self.wrap_child(name, child));
+        }
+        if let Ok(file) = node.downcast::<BindFile<M>>() {
+            let child = self.source.link(name, &file.source)?;
+            return Ok(self.wrap_child(name, child));
+        }
+        Err(VfsError::EXDEV)
+    }
+
+    fn unlink(&self, name: &str) -> VfsResult<()> {
+        let child = self.lookup_source_child(name)?;
+        self.source.unlink(name, child.is_dir())
+    }
+
+    fn rename(&self, src_name: &str, dst_dir: &DirNode<M>, dst_name: &str) -> VfsResult<()> {
+        // 中文注释：从非 bind 视图 rename 到 bind 视图（或反之）会跨文件系统，
+        // Linux 在这种情况下返回 `EXDEV`；`downcast` 失败时直接映射过去。
+        let dst_dir = dst_dir.downcast::<BindDir<M>>().map_err(|_| VfsError::EXDEV)?;
+        self.source.rename(src_name, &dst_dir.source, dst_name)
+    }
+}
+
+struct BindFile<M: RawMutex> {
+    fs: Arc<BindFs<M>>,
+    source: Location<M>,
+}
+
+impl<M: RawMutex + Send + Sync + 'static> BindFile<M> {
+    fn new(fs: Arc<BindFs<M>>, source: Location<M>) -> Arc<Self> {
+        Arc::new(Self { fs, source })
+    }
+}
+
+impl<M: RawMutex + Send + Sync + 'static> NodeOps<M> for BindFile<M> {
+    fn inode(&self) -> u64 {
+        self.source.inode()
+    }
+
+    fn metadata(&self) -> VfsResult<Metadata> {
+        self.source.entry().metadata()
+    }
+
+    fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
+        self.source.update_metadata(update)
+    }
+
+    fn filesystem(&self) -> &dyn FilesystemOps<M> {
+        self.fs.as_ref()
+    }
+
+    fn sync(&self, data_only: bool) -> VfsResult<()> {
+        self.source.sync(data_only)
+    }
+
+    fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
+impl<M: RawMutex + Send + Sync + 'static> FileNodeOps<M> for BindFile<M> {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+        self.source.entry().as_file()?.read_at(buf, offset)
+    }
+
+    fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
+        self.source.entry().as_file()?.write_at(buf, offset)
+    }
+
+    fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
+        self.source.entry().as_file()?.append(buf)
+    }
+
+    fn set_len(&self, len: u64) -> VfsResult<()> {
+        self.source.entry().as_file()?.set_len(len)
+    }
+
+    fn set_symlink(&self, target: &str) -> VfsResult<()> {
+        self.source.entry().as_file()?.set_symlink(target)
     }
 }
 

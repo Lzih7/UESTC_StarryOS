@@ -235,9 +235,10 @@ impl UnixSocket {
             }
 
             drop(queue);
-            if self.accept_wq.wait_timeout_until(Duration::from_secs(5), || {
+            let timed_out = self.accept_wq.wait_timeout_until(Duration::from_secs(5), || {
                 !self.accept_queue.lock().is_empty()
-            }) {
+            });
+            if timed_out {
                 return Err(LinuxError::EAGAIN);
             }
         }
@@ -316,9 +317,10 @@ impl UnixSocket {
             }
 
             drop(recv_buf);
-            if self.recv_wq.wait_timeout_until(Duration::from_secs(5), || {
+            let timed_out = self.recv_wq.wait_timeout_until(Duration::from_secs(5), || {
                 !self.recv_buffer.lock().is_empty()
-            }) {
+            });
+            if timed_out {
                 return Err(LinuxError::EAGAIN);
             }
         }
@@ -340,9 +342,10 @@ impl UnixSocket {
             }
 
             drop(recv_buf);
-            if self.recv_wq.wait_timeout_until(Duration::from_secs(5), || {
+            let timed_out = self.recv_wq.wait_timeout_until(Duration::from_secs(5), || {
                 !self.recv_buffer.lock().is_empty()
-            }) {
+            });
+            if timed_out {
                 return Err(LinuxError::EAGAIN);
             }
         }

@@ -24,8 +24,8 @@ make la CASES="access01 clock_getres01"
 make rv CASES="other"          # non-LTP group
 make la CASES="cyclictest-glibc"  # individual other suite
 
-# Debug run
-make MODE=debug LOG=debug rv
+# Preferred instrumentation run
+make LOG=warn rv
 
 # Interactive Docker shell
 make docker
@@ -39,10 +39,12 @@ make clean
 
 ## Workflow
 
-After any code change for a specific testcase, validate in Docker in this order:
+After any code change for a specific testcase, validate in Docker with this preferred order:
 
 - After modifying code, run `rv` first.
-- Only after `rv` passes, continue to run `la`.
+- During active debugging, do not spend time on dual-architecture build verification first.
+- Prefer directly running the target testcase with `rv`; if there is any build error, fix it immediately and rerun.
+- Only after `rv` evidence is sufficient or the testcase is fixed, continue to run `la` when needed.
 
 ```bash
 docker stop $(docker ps -q --filter ancestor=zhouzhouyi/os-contest:20260510) 2>/dev/null; true
@@ -66,7 +68,7 @@ Before each Docker run, stop leftover containers first.
 
 The testcase must pass on both `riscv64` and `loongarch64` before considering the change acceptable.
 
-After any code change, always verify both architectures build:
+Do not default to verifying both architectures build after every small code change during debugging, because it is too time-consuming. Use focused `rv` runs first, then expand verification scope when necessary:
 
 ```bash
 docker run --rm --platform linux/amd64 \
@@ -77,10 +79,12 @@ docker run --rm --platform linux/amd64 \
 ```
 
 When fixing a bug or adding a feature:
-- Always rebuild both `riscv64` and `loongarch64`
+- Do not rebuild both `riscv64` and `loongarch64` on every iteration by default
+- Prefer `rv` testcase runs first, and fix build errors as soon as they appear
 - Also spot-check one or more previously passing related cases
 - If the change is architecture-sensitive, prefer checking both architectures
-- For a single testcase, prefer running with `LOG=debug`, save the output to a temporary file, and analyze the issue from that log.
+- For a single testcase, prefer running with `LOG=warn` and only add targeted `warn!` instrumentation needed for the current hypothesis
+- Avoid `LOG=debug` unless the user explicitly asks for it, because the log is usually too noisy for efficient analysis
 
 ## Key Files
 

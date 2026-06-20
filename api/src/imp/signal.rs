@@ -4,7 +4,7 @@ use alloc::sync::Arc;
 use axerrno::{LinuxError, LinuxResult};
 use axhal::arch::TrapFrame;
 use axprocess::{Pid, Thread};
-use axsignal::{SignalInfo, SignalSet, SignalStack, Signo};
+use axsignal::{SignalDisposition, SignalInfo, SignalSet, SignalStack, Signo};
 use axtask::current;
 use linux_raw_sys::general::{
     MINSIGSTKSZ, SA_NODEFER, SA_ONSTACK, SA_RESETHAND, SA_RESTART, SA_SIGINFO, SI_TKILL, SI_USER,
@@ -13,6 +13,7 @@ use linux_raw_sys::general::{
 use starry_core::{
     mm::access_user_memory,
     task::{StarryTaskExt, get_process, get_process_group, get_thread, processes},
+    ITimerType,
 };
 
 use crate::{
@@ -279,16 +280,13 @@ pub fn sys_rt_sigtimedwait(
 ) -> LinuxResult<isize> {
     check_sigset_size(sigsetsize)?;
 
+    let curr = current();
     let set = *set.get_as_ref()?;
     let timeout = nullable!(timeout.get_as_ref())?
         .map(|ts| ts.try_into_time_value())
         .transpose()?;
 
-    let Some(sig) = StarryTaskExt::of(&current())
-        .thread_data()
-        .signal
-        .wait_timeout(set, timeout)
-    else {
+    let Some(sig) = StarryTaskExt::of(&curr).thread_data().signal.wait_timeout(set, timeout) else {
         return Err(LinuxError::EAGAIN);
     };
 
@@ -327,7 +325,9 @@ pub fn sys_rt_sigsuspend(
         ext.process_data().signal.wait_signal();
     }
 
-    Ok(0)
+    // 中文注释：`rt_sigsuspend()` 被信号打断后，用户态应观察到 `-EINTR`，
+    // 不能返回 0，否则像 shell 这类等待循环会误以为没有被中断，继续睡回去。
+    Err(LinuxError::EINTR)
 }
 
 pub fn sys_sigaltstack(

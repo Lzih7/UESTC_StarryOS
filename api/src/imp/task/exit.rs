@@ -5,7 +5,7 @@ use alloc::{sync::Arc, vec::Vec};
 use axprocess::Pid;
 use axsignal::{SignalInfo, Signo};
 use axtask::current;
-use linux_raw_sys::general::{SI_KERNEL, robust_list_head};
+use linux_raw_sys::general::{CLD_EXITED, CLD_KILLED, SI_KERNEL, robust_list_head};
 use starry_core::{
     futex::FutexKey,
     task::{ProcessData, StarryTaskExt},
@@ -19,6 +19,31 @@ use crate::{
     ptr::{UserPtr, nullable},
     signal::{send_signal_process, send_signal_thread},
 };
+
+fn sigchld_code_and_status(exit_code: i32) -> (i32, i32) {
+    if exit_code & 0xff == 0 {
+        // 中文注释：普通 `exit(n)` 在内核里保存的是 wait status，
+        // 这里需要还原成 `siginfo_t.si_status` 期望的纯退出码。
+        (CLD_EXITED as i32, (exit_code >> 8) & 0xff)
+    } else if exit_code >= 128 {
+        // 中文注释：当前信号终止路径保存的是 `128 + signo` 风格状态，
+        // 先按最小修复还原出实际信号编号，供 `SIGCHLD` handler 判断来源。
+        (CLD_KILLED as i32, exit_code - 128)
+    } else {
+        (CLD_EXITED as i32, exit_code & 0xff)
+    }
+}
+
+fn fill_sigchld_siginfo(sig: &mut SignalInfo, child_pid: Pid, child_uid: u32, exit_code: i32) {
+    let (code, status) = sigchld_code_and_status(exit_code);
+    sig.set_code(code);
+    unsafe {
+        let fields = &mut sig.0.__bindgen_anon_1.__bindgen_anon_1._sifields._sigchld;
+        fields._pid = child_pid as _;
+        fields._uid = child_uid as _;
+        fields._status = status;
+    }
+}
 
 pub fn do_exit(exit_code: i32, group_exit: bool) -> ! {
     let curr = current();
@@ -91,10 +116,22 @@ pub fn do_exit(exit_code: i32, group_exit: bool) -> ! {
                 drop(aspace);
             }
         }
+        let process_exit_code = process.exit_code();
         process.exit();
         if let Some(parent) = process.parent() {
             if let Some(signo) = process.data::<ProcessData>().and_then(|it| it.exit_signal) {
-                let _ = send_signal_process(&parent, SignalInfo::new(signo, SI_KERNEL as _));
+                let mut sig = SignalInfo::new(signo, SI_KERNEL as _);
+                if signo == Signo::SIGCHLD
+                    && let Some(data) = process.data::<ProcessData>()
+                {
+                    fill_sigchld_siginfo(
+                        &mut sig,
+                        process.pid(),
+                        data.uid.load(Ordering::SeqCst),
+                        process_exit_code,
+                    );
+                }
+                let _ = send_signal_process(&parent, sig);
             }
             if let Some(data) = parent.data::<ProcessData>() {
                 data.child_exit_wq.notify_all(false)

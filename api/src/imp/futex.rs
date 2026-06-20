@@ -110,7 +110,8 @@ pub fn sys_futex(
             }
 
             if let Some(timeout) = timeout {
-                if futex.wq.wait_timeout_until(timeout, condition) {
+                let timed_out = futex.wq.wait_timeout_until(timeout, condition);
+                if timed_out {
                     return Err(LinuxError::ETIMEDOUT);
                 }
             } else {

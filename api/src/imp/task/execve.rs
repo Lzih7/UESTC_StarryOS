@@ -66,11 +66,6 @@ pub fn sys_execve(
         .map(|env| env.get_as_str().map(Into::into))
         .collect::<Result<Vec<_>, _>>()?;
 
-    info!(
-        "sys_execve: path: {:?}, args: {:?}, envs: {:?}",
-        path, args, envs
-    );
-
     let curr = current();
     let ext = StarryTaskExt::of(&curr);
 
@@ -121,8 +116,9 @@ pub fn sys_execve(
     let name = path
         .rsplit_once('/')
         .map_or(path.as_str(), |(_, name)| name);
+    let exec_path = path.clone();
     curr.set_name(name);
-    *ext.process_data().exe_path.write() = path;
+    *ext.process_data().exe_path.write() = exec_path;
 
     // 中文注释：`execve()` 成功后要关闭所有带 `FD_CLOEXEC` 的 fd。
     // 否则像 pipe 这类仅靠“对端全部关闭”才能结束的场景，会把旧程序持有的端点泄漏到新程序里。
@@ -135,7 +131,18 @@ pub fn sys_execve(
         close_file_like(fd)?;
     }
 
-    tf.set_ip(entry_point.as_usize());
-    tf.set_sp(user_stack_base.as_usize());
+    #[cfg(target_arch = "loongarch64")]
+    {
+        // 中文注释：LoongArch 的 `execve()` 不能继续复用旧 TrapFrame 里的用户寄存器。
+        // 否则新程序会带着上一次 syscall 的参数寄存器和旧线程状态进入 `_start`，
+        // 在 musl/busybox 的早期启动阶段就可能把局部变量和算术状态读坏。
+        let clean_tf = *axhal::arch::UspaceContext::new(entry_point.as_usize(), user_stack_base, 0);
+        *tf = clean_tf;
+    }
+    #[cfg(not(target_arch = "loongarch64"))]
+    {
+        tf.set_ip(entry_point.as_usize());
+        tf.set_sp(user_stack_base.as_usize());
+    }
     Ok(0)
 }

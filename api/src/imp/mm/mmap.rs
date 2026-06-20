@@ -531,19 +531,32 @@ pub fn sys_mmap(
         }
         dst_addr
     } else {
+        // 中文注释：Linux 下 `mmap(NULL, ...)` 不会优先把匿名映射塞到接近 NULL 的低地址。
+        // 这里如果继续从用户空间底部找空洞，`grep/sed/hush` 这类程序会频繁拿到
+        // `0x1000/0x2000/...` 的映射地址，只在 loongarch64 的这条 LTP 路径上暴露出异常。
+        // 因此对 `addr == 0` 的默认映射，改成从 heap 之后开始搜索，避免低地址匿名映射。
+        let search_base = if addr == 0 {
+            VirtAddr::from_usize((starry_config::USER_HEAP_BASE + starry_config::USER_HEAP_SIZE).align_up(page_size))
+        } else {
+            VirtAddr::from(start)
+        };
         aspace
             .find_free_area(
-                VirtAddr::from(start),
+                search_base,
                 aligned_length,
                 VirtAddrRange::new(aspace.base(), aspace.end()),
                 page_size,
             )
-            .or(aspace.find_free_area(
-                aspace.base(),
-                aligned_length,
-                VirtAddrRange::new(aspace.base(), aspace.end()),
-                page_size,
-            ))
+            .or(if addr == 0 {
+                None
+            } else {
+                aspace.find_free_area(
+                    aspace.base(),
+                    aligned_length,
+                    VirtAddrRange::new(aspace.base(), aspace.end()),
+                    page_size,
+                )
+            })
             .ok_or(LinuxError::ENOMEM)?
     };
 
@@ -666,7 +679,7 @@ pub fn sys_mmap(
             start_addr.as_usize() + aligned_length,
         );
     }
-    Ok(start_addr.as_usize() as _)
+    Ok(start_addr.as_usize() as isize)
 }
 
 pub fn sys_munmap(addr: usize, length: usize) -> LinuxResult<isize> {

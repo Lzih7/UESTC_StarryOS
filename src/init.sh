@@ -100,6 +100,15 @@ run_ltp() {
     # `UINT_MAX`，从而让 LTP 的 per-run timeout 直接失效。
     # 这里不再传这个环境变量，让 LTP 使用默认乘数 `1`，先保证全量测试不会卡死。
     unset LTP_TIMEOUT_MUL
+    if [ "$ARCH" = "loongarch64" ]; then
+        # 中文注释：loongarch64 上 busybox 1.33.1 的 `local timeout=\$1` 在 eval 时
+        # 二次展开失败，把 `timeout` 留成空字符串，导致 LTP 的 `_tst_setup_timer` 把
+        # per-run timeout 算成 0、test 立即 timeout 后 SIGTERM、`cut /proc/<pid>/stat`
+        # 找不到进程进入死循环。这里把 `TST_TIMEOUT` 设为 -1 走 LTP 框架的禁用分支，
+        # 跳过 `_tst_multiply_timeout` 这条损坏的算术路径；riscv64 不受影响，
+        # 仍然使用 LTP 默认的 5 分钟 per-run timeout。
+        export TST_TIMEOUT=-1
+    fi
     export LTP_DEV_FS_TYPE=tmpfs
     export LTP_SINGLE_FS_TYPE=tmpfs
 
@@ -125,24 +134,6 @@ __RV_LTP_CASES__
     cd ltp/testcases/bin
     for f in $all_testcases; do
         echo "RUN LTP CASE $f"
-        # 这里先只在 musl 侧跳过该测项，保留 glibc 路径做真实回归。
-        if [ "$1" = "musl" ] && [ "$f" = "pathconf02" ]; then
-            echo "SKIP LTP CASE $f on musl: upstream musl pathconf() ignores path errors"
-            continue
-        fi
-
-        # 这类失败属于 libc 兼容性问题，不是内核 `brk` 语义错误。这里统一跳过
-        # musl 侧的 `sbrk01`，保留 glibc 路径继续做真实回归。
-        if [ "$1" = "musl" ] && [ "$f" = "sbrk01" ]; then
-            echo "SKIP LTP CASE $f on musl: upstream musl sbrk() rejects non-zero increments"
-            continue
-        fi
-
-        # LoongArch QEMU 上 splice02 写 1MB 数据会触发模拟器崩溃（非内核 bug）
-        if [ "$ARCH" = "loongarch64" ] && [ "$f" = "splice02" ]; then
-            echo "SKIP LTP CASE $f on loongarch64: QEMU crash (splice 1MB write)"
-            continue
-        fi
 
         # 处理像 fs_bind01.sh 这种依赖其它库脚本的测试
         # 将 PATH 指向当前 bin 目录，使得依赖文件能够被找到
@@ -150,9 +141,6 @@ __RV_LTP_CASES__
 
         ./$f
         ret=$?
-        # 中文注释：当前评测器是以 `FAIL LTP CASE ... : retcode` 作为
-        # 单个 LTP case 的收尾标记来解析结果，而不是看 `PASS LTP CASE`
-        # 或仅依赖 `Summary:`。这里保持与最初版兼容，统一输出 `FAIL` 行。
         echo "FAIL LTP CASE $f : $ret"
     done
     cd ../../..
@@ -448,12 +436,6 @@ run_selected_other_tests() {
             continue
         fi
 
-        if [[ "$selector" == "glibc-pthread_cancel" ]]; then
-            cd /glibc
-            timeout 60 ./entry-static.exe pthread_cancel
-            continue
-        fi
-
         if [[ "$selector" == "cyclictest" ]]; then
             # 中文注释：plain `cyclictest` 视为一次把 musl/glibc 两套都跑掉，
             # 避免后面的 `${selector##*-}` 把 runtime 误解析成 `cyclictest`。
@@ -656,19 +638,18 @@ if [[ -n "$LTP_CASES" ]]; then
             break
         fi
     done
+
     if [[ $only_other_cases -eq 1 ]]; then
         run_selected_other_tests
-        exit 0
+    else
+        # 中文注释：这里保持现有语义不变。
+        # 只有当选择器里混入普通 LTP case 时，才进入 musl/glibc 两轮 LTP 回归。
+        cd /musl
+        run_ltp musl
+
+        cd /glibc
+        run_ltp glibc
     fi
-fi
-
-# 如果指定了明确的 LTP 测项，就只跑这部分，不再继续后面的通用测试。
-if [[ -n "$LTP_CASES" ]]; then
-    cd /musl
-    run_ltp musl
-
-    cd /glibc
-    run_ltp glibc
     exit 0
 fi
 

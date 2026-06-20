@@ -266,7 +266,10 @@ impl SimpleDirOps<RawMutex> for ThreadDir {
         let thread = self.thread.upgrade().ok_or(VfsError::ENOENT)?;
         Ok(match name {
             "stat" => SimpleFile::new(fs, move || {
-                Ok(format!("{}", TaskStat::from_thread(&thread)?).into_bytes())
+                match TaskStat::from_thread(&thread) {
+                    Ok(stat) => Ok(format!("{}", stat).into_bytes()),
+                    Err(err) => Err(err.into()),
+                }
             })
             .into(),
             "status" => SimpleFile::new(fs, move || {
@@ -320,10 +323,7 @@ impl SimpleDirOps<RawMutex> for ThreadDir {
                     7f005000-7f007000 rw-p 00005000 00:00 0          [vdso]\n")
             })
             .into(),
-            "mounts" => SimpleFile::new(fs, move || {
-                Ok("proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n")
-            })
-            .into(),
+            "mounts" => SimpleFile::new(fs, move || Ok(crate::vfs::proc_mounts_snapshot())).into(),
             "coredump_filter" => SimpleFile::new(
                 fs,
                 RwFile::new(move |req| {
@@ -376,22 +376,20 @@ impl SimpleDirOps<RawMutex> for ProcFsHandler {
         let thread = if name == "self" {
             StarryTaskExt::of(&current()).thread.clone()
         } else {
-            let tid = name.parse::<u32>().map_err(|_| VfsError::ENOENT)?;
-            match get_thread(tid) {
-                Ok(thread) => thread,
-                Err(_) if tid == 1 => {
-                    // 中文注释：当前实现里用户态可见的第一个进程不一定真的占用 PID 1。
-                    // 为了兼容 `/proc/1/...` 这一类 Linux 约定入口，这里把它映射到
-                    // 当前最早的活跃用户进程的主线程上。
-                    let process = processes()
-                        .into_iter()
-                        .filter(|proc| !proc.is_zombie())
-                        .min_by_key(|proc| proc.pid())
-                        .ok_or(VfsError::ENOENT)?;
-                    process.threads().into_iter().next().ok_or(VfsError::ENOENT)?
-                }
+            let pid = name.parse::<u32>().map_err(|_| VfsError::ENOENT)?;
+            let process = match crate::task::get_process(pid) {
+                Ok(process) => process,
                 Err(_) => return Err(VfsError::ENOENT),
-            }
+            };
+            // 中文注释：`/proc/[pid]` 语义上是“进程目录”，不能再按线程号直接查。
+            // 这里优先选择线程组 leader（tid == pid），找不到时再回退到任意活跃线程。
+            let thread = process
+                .threads()
+                .into_iter()
+                .find(|thread| thread.tid() == process.pid())
+                .or_else(|| process.threads().into_iter().next())
+                .ok_or(VfsError::ENOENT)?;
+            thread
         };
         let node = NodeOpsMux::Dir(SimpleDir::new_maker(
             self.0.clone(),

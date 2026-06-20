@@ -43,7 +43,6 @@ pub fn sys_getpgid(pid: i32) -> LinuxResult<isize> {
 
 pub fn sys_setpgid(pid: Pid, pgid: Pid) -> LinuxResult<isize> {
     let curr = current();
-
     let process = if pid == 0 {
         StarryTaskExt::of(&curr).thread.process()
     } else {
