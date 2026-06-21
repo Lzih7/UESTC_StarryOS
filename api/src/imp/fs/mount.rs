@@ -343,7 +343,12 @@ pub fn sys_umount2(target: UserConstPtr<c_char>, _flags: i32) -> LinuxResult<isi
             FS_CONTEXT.lock().resolve(unmount_target.as_str())?
         };
         let device = loc.mountpoint().device();
-        RO_MOUNTS.write().remove(&device);
+        // 中文注释：fs_bind 测试里基本没有只读挂载，`RO_MOUNTS` 几乎是空的。
+        // 先走读锁检查，只有确实在集合里才升级到写锁删除，避免每次 umount
+        // 都白拿一次写锁。
+        if RO_MOUNTS.read().contains(&device) {
+            RO_MOUNTS.write().remove(&device);
+        }
         if let Err(err) = loc.unmount() {
             return Err(err.into());
         }
@@ -425,9 +430,10 @@ fn bind_mount_options(flags: u32) -> String {
 fn apply_mount_options(device: u64, options: &str) {
     // 中文注释：当前只需要在挂载复制/迁移时继承只读属性，
     // 其它传播选项只体现在 `/proc/mounts` 文本中即可。
+    // 绝大部分挂载都是 rw，先读锁检查避免无谓的写锁。
     if mount_options_has(options, "ro") {
         RO_MOUNTS.write().insert(device);
-    } else {
+    } else if RO_MOUNTS.read().contains(&device) {
         RO_MOUNTS.write().remove(&device);
     }
 }
@@ -485,7 +491,9 @@ fn unmount_subtree_records(subtree_records: &[ProcMountRecord]) -> LinuxResult<(
             FS_CONTEXT.lock().resolve(record.target.as_str())?
         };
         let device = loc.mountpoint().device();
-        RO_MOUNTS.write().remove(&device);
+        if RO_MOUNTS.read().contains(&device) {
+            RO_MOUNTS.write().remove(&device);
+        }
         loc.unmount()?;
         // 中文注释：和 `sys_umount2` 保持一致，unmount 后立即把对应
         // `ProcMountRecord` 从 `/proc/mounts` 视图中移除，避免重复清理

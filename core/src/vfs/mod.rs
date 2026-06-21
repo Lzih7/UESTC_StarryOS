@@ -63,6 +63,10 @@ struct ProcMountTable {
     // 标记 dirty，避免无变更时每次读取都全表重拼字符串。
     proc_mounts_cache: String,
     proc_mounts_dirty: bool,
+    // 中文注释：records 里可能累积大量 None 墓碑（umount 后遗留），
+    // 遍历全表效率会越来越差。这里单独维护一份活跃槽位列表，
+    // `proc_mounts_snapshot` 只看活跃记录，不扫墓碑。
+    active_slots: Vec<usize>,
 }
 
 impl ProcMountTable {
@@ -74,6 +78,7 @@ impl ProcMountTable {
             peer_group_target_index: BTreeMap::new(),
             proc_mounts_cache: String::new(),
             proc_mounts_dirty: true,
+            active_slots: Vec::new(),
         }
     }
 
@@ -105,6 +110,7 @@ impl ProcMountTable {
             self.attach_peer_group_index(peer_group, record.target.as_str(), index);
         }
         self.records.push(Some(record));
+        self.active_slots.push(index);
         self.mark_proc_mounts_dirty();
     }
 
@@ -197,6 +203,10 @@ impl ProcMountTable {
         if let Some(peer_group) = Self::peer_group_of(&record) {
             self.detach_peer_group_index(peer_group, index);
             self.detach_peer_group_target_index(peer_group, target, index);
+        }
+        // 中文注释：从活跃槽位列表中移除此记录的下标，避免快照遍历时扫到墓碑。
+        if let Some(pos) = self.active_slots.iter().position(|&s| s == index) {
+            self.active_slots.remove(pos);
         }
         self.mark_proc_mounts_dirty();
     }
@@ -413,9 +423,14 @@ impl ProcMountTable {
             return self.proc_mounts_cache.clone();
         }
         self.proc_mounts_cache.clear();
-        for record in self.records.iter().filter_map(|record| record.as_ref()) {
-            // 中文注释：缓存里直接存最终文本，尽量把字符串拼接成本前移到
-            // mount/unmount 更新点，而不是让 `/proc/mounts` 的每次读取都重复干活。
+        // 中文注释：只遍历活跃槽位，跳过 records 里的 None 墓碑。
+        // fs_bind 系列测试会产生大量 mount/umount，records Vec 会累积上千条
+        // 墓碑记录，遍历全表 O(N) 会越来越慢。active_slots 只含活跃记录（
+        // 通常 20-50 条），让每次 /proc/mounts 读取保持 O(active)。
+        for &slot in &self.active_slots {
+            let Some(record) = self.records[slot].as_ref() else {
+                continue;
+            };
             let _ = writeln!(
                 self.proc_mounts_cache,
                 "{} {} {} {} 0 0",
@@ -560,7 +575,16 @@ pub fn remove_mount_for_proc(target: &str) {
 }
 
 /// 生成当前 `/proc/mounts` 的文本快照。
+/// 优先走读锁（缓存干净时只需 clone），只在缓存脏时才拿写锁重建。
 pub fn proc_mounts_snapshot() -> String {
+    // 快速路径：缓存有效时只用读锁
+    {
+        let table = PROC_MOUNTS.read();
+        if !table.proc_mounts_dirty {
+            return table.proc_mounts_cache.clone();
+        }
+    }
+    // 慢速路径：缓存脏，需写锁重建
     PROC_MOUNTS.write().proc_mounts_snapshot()
 }
 

@@ -37,7 +37,17 @@ fn handle_page_fault(vaddr: VirtAddr, access_flags: MappingFlags, is_user: bool)
         "Page fault at {:#x}, access_flags: {:#x?}",
         vaddr, access_flags
     );
-    if !is_user && !is_accessing_user_memory() {
+    // 中文注释：COW 开启后，内核在 syscall 流程里写用户地址时可能会碰到
+    // 被 COW 标为只读的页。这时 `is_accessing_user_memory()` 不一定被设置，
+    // 但仍然需要走 COW 处理，否则直接 panic。
+    // 这里只在访问的是内核地址且确实不在用户内存访问上下文时才拒绝。
+    if !is_user
+        && !is_accessing_user_memory()
+        && (vaddr < VirtAddr::from(starry_config::USER_SPACE_BASE)
+            || vaddr >= VirtAddr::from(
+                starry_config::USER_SPACE_BASE + starry_config::USER_SPACE_SIZE,
+            ))
+    {
         return false;
     }
 

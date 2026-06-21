@@ -86,6 +86,12 @@ const CACHED_ELFS: &[&str] = &[
     "/glibc/busybox",
     "/musl/lib/libc.so",
     "/glibc/lib/ld-linux-riscv64-lp64d.so.1",
+    // 中文注释：glibc libc.so.6 约 2MB，每次 fork+exec 时 ld-linux
+    // 都要重新 open+read+mmap 它。启动时预读进内核缓冲区可以避免
+    // 测试期间反复从 ext4 磁盘读取，显著降低 glibc 测例的冷启动开销。
+    "/glibc/lib/libc.so.6",
+    "/glibc/lib/libm.so.6",
+    "/glibc/lib/libgcc_s.so.1",
 ];
 
 /// 预缓存 ELF 文件列表（loongarch64 架构）
@@ -98,6 +104,9 @@ const CACHED_ELFS: &[&str] = &[
     "/glibc/busybox",
     "/musl/lib/libc.so",
     "/glibc/lib/ld-linux-loongarch-lp64d.so.1",
+    "/glibc/lib/libc.so.6",
+    "/glibc/lib/libm.so.6",
+    "/glibc/lib/libgcc_s.so.1",
 ];
 
 #[cfg(target_arch = "riscv64")]

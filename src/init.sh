@@ -91,6 +91,15 @@ echo @@@@@@@@@@ env @@@@@@@@@@
 env
 echo
 
+# 中文注释：glibc 的 libc.so.6 约 2MB，首次 exec 时冷加载所有 ELF 段
+# 会触发大量页分配和磁盘读取，导致 glibc 测例明显比 musl 慢。
+# 这里在启动阶段用 glibc busybox 跑一次空操作，把 ld-linux / libc.so /
+# libgcc_s.so / libm.so 全部页预先 fault 进 page cache，后续每次
+# fork+exec 都能走热路径。
+echo "#### pre-warming glibc pages ####"
+/glibc/busybox true 2>/dev/null || true
+echo "#### pre-warm done ####"
+
 
 
 run_ltp() {

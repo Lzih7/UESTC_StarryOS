@@ -87,8 +87,9 @@ bitflags! {
 }
 
 /// 每隔 N 次 fork 主动回收一次 tmpfs 内存，防止 fork 风暴时 OOM。
+/// 开启 COW 后 fork 不再复制数据页，内存压力大幅降低，调大间隔减少干扰。
 static FORK_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-const FORK_RECLAIM_INTERVAL: usize = 50;
+const FORK_RECLAIM_INTERVAL: usize = 500;
 
 pub fn sys_clone(
     tf: &TrapFrame,
