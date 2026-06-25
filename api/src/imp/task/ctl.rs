@@ -144,3 +144,32 @@ pub fn sys_setresgid(rgid: u32, egid: u32, sgid: u32) -> LinuxResult<isize> {
 
     Ok(0)
 }
+
+pub fn sys_setregid(rgid: u32, egid: u32) -> LinuxResult<isize> {
+    let curr = current();
+    let proc_data = StarryTaskExt::of(&curr).process_data();
+    let old_rgid = proc_data.gid.load(Ordering::Relaxed);
+    let old_egid = proc_data.egid.load(Ordering::Relaxed);
+    let old_sgid = proc_data.sgid.load(Ordering::Relaxed);
+    let privileged = old_egid == 0;
+
+    if !privileged
+        && (!can_switch_gid(rgid, old_rgid, old_egid, old_sgid)
+            || !can_switch_gid(egid, old_rgid, old_egid, old_sgid))
+    {
+        return Err(LinuxError::EPERM);
+    }
+
+    let new_rgid = if rgid == u32::MAX { old_rgid } else { rgid };
+    let new_egid = if egid == u32::MAX { old_egid } else { egid };
+
+    proc_data.gid.store(new_rgid, Ordering::Relaxed);
+    proc_data.egid.store(new_egid, Ordering::Relaxed);
+
+    // Mirror setreuid: sync sgid when real gid changes or egid is set to non-old-rgid
+    if rgid != u32::MAX || (egid != u32::MAX && new_egid != old_rgid) {
+        proc_data.sgid.store(new_egid, Ordering::Relaxed);
+    }
+
+    Ok(0)
+}

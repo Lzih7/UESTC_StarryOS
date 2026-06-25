@@ -127,7 +127,7 @@ fn cache_shared_pages(key: SharedFileCacheKey, pages: &Arc<SharedPages>) {
 
 fn lookup_shared_pages(key: SharedFileCacheKey) -> Option<Arc<SharedPages>> {
     let mut cache = SHARED_FILE_PAGE_CACHE.write();
-    let pages = cache.get(&key).and_then(Weak::upgrade);
+    let pages = cache.get(&key).and_then(|w| w.upgrade());
     if pages.is_none() {
         cache.remove(&key);
     }
@@ -619,6 +619,10 @@ pub fn sys_mmap(
                     file: file.clone_inner(),
                 });
             }
+            // NOTE: 原 text cache 拦截路径已移除。
+            // ENABLE_TEXT_CACHE 仅影响 map_elf 中的 TEXT_PAGE_CACHE（主二进制/ld.so），
+            // 不再拦截 sys_mmap 的 PRIVATE+EXEC 映射以避免内存泄漏。
+            // glibc 动态库的 text 页按普通 Alloc 方式分配，进程退出时正确释放。
         }
     }
 
@@ -633,13 +637,24 @@ pub fn sys_mmap(
             )?;
         }
         MmapFlags::PRIVATE => {
-            aspace.map_alloc(
-                start_addr,
-                aligned_length,
-                permission_flags.into(),
-                populate,
-                page_size,
-            )?;
+            if shared_cache_key.is_some() {
+                // fs_bind text 段：走 map_shared 复用物理页
+                aspace.map_shared(
+                    start_addr,
+                    aligned_length,
+                    permission_flags.into(),
+                    shared_cache_pages.clone(),
+                    page_size,
+                )?;
+            } else {
+                aspace.map_alloc(
+                    start_addr,
+                    aligned_length,
+                    permission_flags.into(),
+                    populate,
+                    page_size,
+                )?;
+            }
         }
         _ => return Err(LinuxError::EINVAL),
     }
@@ -655,14 +670,12 @@ pub fn sys_mmap(
         let length = core::cmp::min(length, file_size - offset);
         let mut buf = vec![0u8; length];
         file.read_at(&mut buf, offset as u64)?;
-        if load_file_data || !matches!(map_flags & MmapFlags::TYPE, MmapFlags::SHARED | MmapFlags::SHARED_VALIDATE)
+        if load_file_data || shared_cache_key.is_none()
         {
             aspace.write(start_addr, page_size, &buf)?;
         }
     }
-    if let Some(cache_key) = shared_cache_key
-        && let Some(mapping) = file_mapping
-    {
+    if let Some(cache_key) = shared_cache_key {
         let pages = match aspace.find_area(start_addr).map(|area| area.backend()) {
             Some(axmm::Backend::Shared { pages }) => pages.clone(),
             _ => return Err(LinuxError::ENOMEM),
@@ -670,7 +683,9 @@ pub fn sys_mmap(
         if load_file_data {
             cache_shared_pages(cache_key, &pages);
         }
-        register_shared_file_mapping(ext.thread.process().pid(), mapping);
+        if let Some(mapping) = file_mapping {
+            register_shared_file_mapping(ext.thread.process().pid(), mapping);
+        }
     }
     if map_flags.contains(MmapFlags::LOCKED) {
         add_or_merge_range(

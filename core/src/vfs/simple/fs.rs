@@ -147,13 +147,12 @@ impl<M: RawMutex + Send + Sync + 'static> BindDir<M> {
     }
 
     fn lookup_source_child(&self, name: &str) -> VfsResult<Location<M>> {
-        // 中文注释：普通 bind mount 只是把“当前这个 mount 根”挂到目标位置，
-        // 不能在后续路径解析时继续自动穿透 source 侧子 mount。
-        // 否则像 `mount --bind parent1 share1` 之后，source 里再对
-        // `parent1/child1` 叠一层 mount，`share1/child1` 也会被动看到，
-        // 把 plain bind 错误地做成了“动态递归透传”。
-        let child = self.source.entry().as_dir()?.lookup(name)?;
-        Ok(Location::new(self.source.mountpoint().clone(), child))
+        // 中文注释：bind 视图查子节点时，需要看到 source 侧“当前可见”的子 mount root。
+        // 例如 `parent2/child2` bind 自 `parent1/child1` 后，后续若 source 侧出现
+        // 新的 `parent1/child1/c` 挂载，`parent2/child2/c` 也应切到这个子挂载。
+        // 这里使用 `lookup_no_follow()`，让 VFS 在查到子节点后继续执行
+        // `resolve_mountpoint()`，命中 source 侧已经生效的 child mount。
+        self.source.lookup_no_follow(name)
     }
 
     fn wrap_child(&self, name: &str, source: Location<M>) -> DirEntry<M> {

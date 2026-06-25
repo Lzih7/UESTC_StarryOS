@@ -4,8 +4,8 @@ use axtask::current;
 use linux_raw_sys::general::{
     __kernel_clockid_t, CLOCK_BOOTTIME, CLOCK_BOOTTIME_ALARM, CLOCK_MONOTONIC,
     CLOCK_MONOTONIC_COARSE, CLOCK_MONOTONIC_RAW, CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME,
-    CLOCK_REALTIME_ALARM, CLOCK_REALTIME_COARSE, CLOCK_THREAD_CPUTIME_ID, itimerval, timespec,
-    timeval, timezone,
+    CLOCK_REALTIME_ALARM, CLOCK_REALTIME_COARSE, CLOCK_THREAD_CPUTIME_ID, TFD_CLOEXEC,
+    TFD_NONBLOCK, itimerval, timespec, timeval, timezone,
 };
 use starry_core::{ITimerType, task::StarryTaskExt};
 
@@ -155,4 +155,18 @@ pub fn sys_setitimer(
         old_value.it_value = timeval::from_time_value(old.1);
     }
     Ok(0)
+}
+
+pub fn sys_timerfd_create(clockid: i32, flags: i32) -> LinuxResult<isize> {
+    const VALID_CLOCKS: &[u32] = &[CLOCK_REALTIME, CLOCK_MONOTONIC];
+    let valid_flags: u32 = (TFD_CLOEXEC | TFD_NONBLOCK) as u32;
+
+    if !VALID_CLOCKS.contains(&(clockid as u32)) {
+        return Err(LinuxError::EINVAL);
+    }
+    if (flags as u32 & !valid_flags) != 0 {
+        return Err(LinuxError::EINVAL);
+    }
+    // Timerfd creation not yet implemented
+    Err(LinuxError::ENOSYS)
 }

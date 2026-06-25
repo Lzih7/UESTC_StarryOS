@@ -13,7 +13,9 @@ use axhal::time::wall_time;
 use chrono::{Datelike, Timelike};
 use linux_raw_sys::{
     general::{
-        AT_EMPTY_PATH, AT_FDCWD, AT_REMOVEDIR, UTIME_NOW, UTIME_OMIT, linux_dirent64, timespec,
+        AT_EMPTY_PATH, AT_FDCWD, AT_REMOVEDIR, POSIX_FADV_DONTNEED, POSIX_FADV_NOREUSE,
+        POSIX_FADV_NORMAL, POSIX_FADV_RANDOM, POSIX_FADV_SEQUENTIAL, POSIX_FADV_WILLNEED,
+        UTIME_NOW, UTIME_OMIT, linux_dirent64, timespec,
     },
     ioctl::{FIONREAD, TIOCINQ},
     ioctl::{BLKGETSIZE, BLKGETSIZE64, BLKRAGET, BLKRASET, BLKROGET, BLKROSET},
@@ -239,8 +241,7 @@ pub fn sys_mkdirat(dirfd: i32, path: UserConstPtr<c_char>, mode: u32) -> LinuxRe
     with_fs(dirfd, |fs| {
         let (parent, name) = fs.resolve_nonexistent(Path::new(path))?;
         let fs_stat = parent.filesystem().stat()?;
-        let device = parent.mountpoint().device();
-        if (fs_stat.mount_flags & ST_RDONLY != 0) || is_mount_readonly(device) {
+        if (fs_stat.mount_flags & ST_RDONLY != 0) || is_mount_readonly(&parent) {
             return Err(LinuxError::EROFS);
         }
 
@@ -446,7 +447,7 @@ pub fn sys_linkat(
         return Err(LinuxError::EROFS);
     }
     
-    if crate::imp::fs::mount::is_mount_readonly(new_dir.mountpoint().device()) {
+    if crate::imp::fs::mount::is_mount_readonly(&new_dir) {
         return Err(LinuxError::EROFS);
     }
 
@@ -581,7 +582,7 @@ pub fn sys_unlinkat(dirfd: i32, path: UserConstPtr<c_char>, flags: usize) -> Lin
         }
 
         let fs_stat = parent.filesystem().stat()?;
-        if (fs_stat.mount_flags & 1 != 0) || is_mount_readonly(parent.mountpoint().device()) {
+        if (fs_stat.mount_flags & 1 != 0) || is_mount_readonly(&parent) {
             return Err(LinuxError::EROFS);
         }
 
@@ -725,8 +726,7 @@ pub fn sys_fchownat(
     if uid != no_change_uid || gid != no_change_gid {
         let fs_stat = loc.filesystem().stat()?;
         let mount_flags = fs_stat.mount_flags;
-        let device = loc.mountpoint().device();
-        if (mount_flags & ST_RDONLY != 0) || is_mount_readonly(device) {
+        if (mount_flags & ST_RDONLY != 0) || is_mount_readonly(&loc) {
             return Err(LinuxError::EROFS);
         }
     }
@@ -807,8 +807,7 @@ pub fn sys_fchmodat(
 
     let fs_stat = file.filesystem().stat()?;
     let mount_flags = fs_stat.mount_flags;
-    let device = file.mountpoint().device();
-    if (mount_flags & ST_RDONLY != 0) || is_mount_readonly(device) {
+    if (mount_flags & ST_RDONLY != 0) || is_mount_readonly(&file) {
         return Err(LinuxError::EROFS);
     }
     
@@ -864,8 +863,7 @@ fn update_times(
         .ok_or(LinuxError::EBADF)?;
 
     let fs_stat = file.filesystem().stat()?;
-    let device = file.mountpoint().device();
-    if (fs_stat.mount_flags & ST_RDONLY != 0) || is_mount_readonly(device) {
+    if (fs_stat.mount_flags & ST_RDONLY != 0) || is_mount_readonly(&file) {
         return Err(LinuxError::EROFS);
     }
 
@@ -1025,4 +1023,25 @@ pub fn sys_sync() -> LinuxResult<isize> {
 pub fn sys_syncfs(_fd: i32) -> LinuxResult<isize> {
     info!("Dummy sys_syncfs called");
     Ok(0)
+}
+
+pub fn sys_fadvise64(fd: i32, _offset: i64, _len: i64, advise: i32) -> LinuxResult<isize> {
+    // Validate fd is open
+    let f = get_file_like(fd)?;
+    // fadvise only works on regular files, not pipes/sockets
+    let any = f.into_any();
+    if any.is::<crate::file::Pipe>() {
+        return Err(LinuxError::ESPIPE);
+    }
+    match advise as u32 {
+        POSIX_FADV_NORMAL
+        | POSIX_FADV_RANDOM
+        | POSIX_FADV_SEQUENTIAL
+        | POSIX_FADV_WILLNEED
+        | POSIX_FADV_DONTNEED
+        | POSIX_FADV_NOREUSE => {
+            Ok(0)
+        }
+        _ => Err(LinuxError::EINVAL),
+    }
 }

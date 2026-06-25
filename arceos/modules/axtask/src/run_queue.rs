@@ -397,10 +397,16 @@ impl<G: BaseGuard> CurrentRunQueueRef<'_, G> {
         assert!(curr.is_running());
         assert!(!curr.is_idle());
         // we must not block current task with preemption disabled.
-        // Current expected preempt count is 2.
+        // Expected minimum preempt count is 2:
         // 1 for `NoPreemptIrqSave`, 1 for wait queue's `SpinNoIrq`.
+        // Extra layers from outer NoPreemptIrqSave (e.g. nested wait_until)
+        // are safe — they'll be unwound when returning through outer callers.
         #[cfg(feature = "preempt")]
-        assert!(curr.can_preempt(2));
+        assert!(
+            curr.preempt_count() >= 2,
+            "blocked_resched: preempt_count too low: {}",
+            curr.preempt_count()
+        );
 
         // Mark the task as blocked, this has to be done before adding it to the wait queue
         // while holding the lock of the wait queue.

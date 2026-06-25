@@ -418,6 +418,25 @@ impl ProcMountTable {
         results
     }
 
+    fn latest_targets_by_source_and_propagation(
+        &self,
+        source: &str,
+        propagation: MountPropagation,
+    ) -> Vec<String> {
+        let mut results = Vec::new();
+        for &slot in &self.active_slots {
+            let Some(record) = self.get(slot) else {
+                continue;
+            };
+            if record.source == source && record.propagation == propagation {
+                results.push(record.target.clone());
+            }
+        }
+        results.sort();
+        results.dedup();
+        results
+    }
+
     fn proc_mounts_snapshot(&mut self) -> String {
         if !self.proc_mounts_dirty {
             return self.proc_mounts_cache.clone();
@@ -562,6 +581,20 @@ pub fn peer_targets_by_source_for_proc(peer_group: u64, source: &str) -> Vec<Str
     PROC_MOUNTS
         .read()
         .latest_peer_targets_by_source(peer_group, source)
+}
+
+/// 返回所有 `source` 匹配且传播属性为 slave 的最新挂载目标。
+pub fn slave_targets_by_source_for_proc(source: &str) -> Vec<String> {
+    PROC_MOUNTS
+        .read()
+        .latest_targets_by_source_and_propagation(source, MountPropagation::Slave)
+}
+
+/// 返回所有 `source` 匹配且传播属性为 private 的最新挂载目标。
+pub fn private_targets_by_source_for_proc(source: &str) -> Vec<String> {
+    PROC_MOUNTS
+        .read()
+        .latest_targets_by_source_and_propagation(source, MountPropagation::Private)
 }
 
 /// 为当前挂载分配一个新的 shared peer group。

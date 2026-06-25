@@ -2,6 +2,8 @@
 
 use core::ffi::CStr;
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use alloc::{
     borrow::ToOwned, boxed::Box, collections::btree_map::BTreeMap, string::String, sync::Arc,
     vec::Vec,
@@ -13,7 +15,10 @@ use axhal::{
     mem::virt_to_phys,
     paging::{MappingFlags, PageSize},
 };
-use axmm::AddrSpace;
+use axmm::{AddrSpace, SharedPages};
+
+/// text 页缓存开关。只对 fs_bind 系列测试启用，避免影响其他 LTP 用例。
+pub static ENABLE_TEXT_CACHE: AtomicBool = AtomicBool::new(false);
 use kernel_elf_parser::{ELFParser, app_stack_region};
 use memory_addr::{MemoryAddr, PAGE_SIZE_4K, VirtAddr};
 use spin::lock_api::RwLock;
@@ -61,39 +66,63 @@ pub fn map_trampoline(aspace: &mut AddrSpace) -> AxResult {
 ///
 /// # Returns
 /// - The entry point of the user app.
-fn map_elf<'a>(uspace: &mut AddrSpace, base: usize, elf: &'a ElfFile) -> AxResult<ELFParser<'a>> {
+fn map_elf<'a>(uspace: &mut AddrSpace, base: usize, elf: &'a ElfFile, file_key: (u64, u64)) -> AxResult<ELFParser<'a>> {
     let elf_parser = ELFParser::new(elf, base).map_err(|_| AxError::InvalidData)?;
+    let use_cache = ENABLE_TEXT_CACHE.load(Ordering::Relaxed);
 
     for segement in elf_parser.ph_load() {
-        debug!(
-            "Mapping ELF segment: [{:#x?}, {:#x?}) flags: {:#x?}",
-            segement.vaddr,
-            segement.vaddr + segement.memsz as usize,
-            segement.flags
-        );
         let seg_pad = segement.vaddr.align_offset_4k();
         assert_eq!(seg_pad, segement.offset % PAGE_SIZE_4K);
-
         let seg_align_size =
             (segement.memsz as usize + seg_pad + PAGE_SIZE_4K - 1) & !(PAGE_SIZE_4K - 1);
+        let is_text = use_cache
+            && !segement.flags.contains(MappingFlags::WRITE)
+            // fs_bind 会高频拉起大量短命 glibc helper；过高门槛会让不少
+            // 小型 ELF text 段完全吃不到缓存，这里降到 4 页让批量跑更容易复用。
+            && seg_align_size >= TEXT_CACHE_MIN_SEG_SIZE;
+
+        if is_text {
+            let cache_key = (file_key.0, file_key.1, segement.offset, seg_align_size);
+            if let Some(cached) = TEXT_PAGE_CACHE.read().get(&cache_key) {
+                uspace.map_shared(
+                    segement.vaddr.align_down_4k(), seg_align_size,
+                    segement.flags, Some(cached.clone()), PageSize::Size4K,
+                )?;
+                continue;
+            }
+            let pages = uspace.map_shared(
+                segement.vaddr.align_down_4k(), seg_align_size,
+                segement.flags, None, PageSize::Size4K,
+            )?;
+            let seg_data = elf.input
+                .get(segement.offset..segement.offset + segement.filesz as usize)
+                .ok_or(AxError::InvalidData)?;
+            uspace.write(segement.vaddr, PageSize::Size4K, seg_data)?;
+            TEXT_PAGE_CACHE.write().insert(cache_key, pages);
+            continue;
+        }
         uspace.map_alloc(
-            segement.vaddr.align_down_4k(),
-            seg_align_size,
-            segement.flags,
-            true,
-            PageSize::Size4K,
+            segement.vaddr.align_down_4k(), seg_align_size,
+            segement.flags, true, PageSize::Size4K,
         )?;
-        let seg_data = elf
-            .input
+        let seg_data = elf.input
             .get(segement.offset..segement.offset + segement.filesz as usize)
             .ok_or(AxError::InvalidData)?;
         uspace.write(segement.vaddr, PageSize::Size4K, seg_data)?;
-        // Flush the I-cache on loongarch64 after writing code segments
         #[cfg(target_arch = "loongarch64")]
         axhal::arch::flush_icache_all();
     }
-
     Ok(elf_parser)
+}
+
+/// ELF 只读 text 段物理页缓存。仅在 `ENABLE_TEXT_CACHE` 打开时生效。
+static TEXT_PAGE_CACHE: RwLock<BTreeMap<(u64, u64, usize, usize), Arc<SharedPages>>> =
+    RwLock::new(BTreeMap::new());
+const TEXT_CACHE_MIN_SEG_SIZE: usize = PAGE_SIZE_4K * 4;
+
+/// 清空 text 页缓存，释放所有缓存的物理页面。
+pub fn clear_text_cache() {
+    TEXT_PAGE_CACHE.write().clear();
 }
 
 static CACHED_ELF: RwLock<BTreeMap<usize, Arc<ElfFile>>> = RwLock::new(BTreeMap::new());
@@ -152,7 +181,24 @@ pub fn load_user_app(
         return load_user_app(uspace, None, &new_args, envs);
     }
 
-    let ptr = FS_CONTEXT.lock().resolve(path)?.entry().as_ptr();
+    let (ptr, file_key) = {
+        let loc = FS_CONTEXT.lock().resolve(path)?;
+        let ptr = loc.entry().as_ptr();
+        // 只在 text 页缓存开启时才获取 metadata，避免非 fs_bind 场景
+        // （如 lmbench）每次 exec 都额外走一次昂贵 metadata() 调用。
+        let file_key = if ENABLE_TEXT_CACHE.load(Ordering::Relaxed) {
+            loc.metadata()
+                .ok()
+                .map(|m| (m.device, m.inode))
+                .unwrap_or((0, 0))
+        } else {
+            (0, 0)
+        };
+        // 立即释放 FS_CONTEXT 锁，避免后续 CACHED_ELF miss 路径中
+        // 再次 FS_CONTEXT.lock() 造成递归死锁。
+        drop(loc);
+        (ptr, file_key)
+    };
     let elf_owner = match CACHED_ELF.read().get(&ptr) {
         Some(elf) => Ok(elf.clone()),
         None => {
@@ -195,24 +241,62 @@ pub fn load_user_app(
             .and_then(|it| it.to_str().ok())
             .ok_or(LinuxError::EINVAL)?;
         debug!("Loading dynamic linker: {}", ldso);
-        let mut loader = |elf: &ElfFile| -> LinuxResult<Option<(usize, usize)>> {
-            let ldso_parser = map_elf(uspace, starry_config::USER_INTERP_BASE, elf)?;
-            Ok(Some((ldso_parser.entry(), ldso_parser.base())))
-        };
-        let ptr = FS_CONTEXT.lock().resolve(ldso)?.entry().as_ptr();
-        match CACHED_ELF.read().get(&ptr) {
-            Some(elf) => loader(elf)?,
+
+        let (_ldso_ptr, _ldso_file_key);
+        {
+            let ldso_loc = FS_CONTEXT.lock().resolve(ldso)?;
+            _ldso_ptr = ldso_loc.entry().as_ptr();
+            // ld.so 也需要自己的 file_key，不能复用主二进制的，
+            // 否则 TEXT_PAGE_CACHE 会把 ld.so 的 text 页错存到主二进制 key 下。
+            _ldso_file_key = if ENABLE_TEXT_CACHE.load(Ordering::Relaxed) {
+                ldso_loc
+                    .metadata()
+                    .ok()
+                    .map(|m| (m.device, m.inode))
+                    .unwrap_or((0, 0))
+            } else {
+                (0, 0)
+            };
+            // 立即释放 FS_CONTEXT 锁，避免后续 CACHED_ELF miss 路径中
+            // 再次 FS_CONTEXT.lock() 造成递归死锁。
+            drop(ldso_loc);
+        }
+        let ldso_ptr = _ldso_ptr;
+        let ldso_file_key = _ldso_file_key;
+
+        match CACHED_ELF.read().get(&ldso_ptr) {
+            Some(elf) => {
+                let ldso_parser =
+                    map_elf(uspace, starry_config::USER_INTERP_BASE, elf, ldso_file_key)?;
+                Some((ldso_parser.entry(), ldso_parser.base()))
+            }
             None => {
-                let file_data = FS_CONTEXT.lock().read(ldso)?;
-                let ldso_elf = ElfFile::new(&file_data).map_err(|_| LinuxError::ENOEXEC)?;
-                loader(&ldso_elf)?
+                let file_data: Box<[u8]> =
+                    FS_CONTEXT.lock().read(ldso)?.into_boxed_slice();
+                let len = file_data.len();
+                let data_ptr = Box::into_raw(file_data);
+                CACHED_ELF_DATA
+                    .lock()
+                    .push((data_ptr as *mut u8 as usize, len));
+                let leaked: &'static [u8] = unsafe {
+                    &*core::ptr::slice_from_raw_parts(data_ptr as *const u8, len)
+                };
+                let ldso_elf =
+                    ElfFile::new(leaked).map_err(|_| LinuxError::ENOEXEC)?;
+                let ldso_parser =
+                    map_elf(uspace, starry_config::USER_INTERP_BASE, &ldso_elf, ldso_file_key)?;
+                let result = Some((ldso_parser.entry(), ldso_parser.base()));
+                CACHED_ELF
+                    .write()
+                    .insert(ldso_ptr, Arc::new(ldso_elf));
+                result
             }
         }
     } else {
         None
     };
 
-    let elf_parser = map_elf(uspace, uspace.base().as_usize(), elf)?;
+    let elf_parser = map_elf(uspace, uspace.base().as_usize(), elf, file_key)?;
     let entry = ldso_entry_and_base
         .map(|it| it.0)
         .unwrap_or_else(|| elf_parser.entry());

@@ -568,7 +568,6 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
                     fs.clone(),
                     RwFile::new(|req| match req {
                         SimpleFileOperation::Write(data) => {
-                            // 写 1/2/3 都会触发 tmpfs 文件截断，释放内存
                             if data.first().map_or(false, |&b| b == b'1' || b == b'2' || b == b'3') {
                                 crate::vfs::reclaim_all_tmpfs();
                                 crate::mm::clear_elf_cache();
@@ -576,6 +575,26 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
                             Ok(None)
                         }
                         SimpleFileOperation::Read => Ok(Some(b"0\n".to_vec())),
+                    }),
+                ),
+            );
+            vm_dir.add(
+                "text_page_cache",
+                SimpleFile::new(
+                    fs.clone(),
+                    RwFile::new(|req| match req {
+                        SimpleFileOperation::Write(data) => {
+                            let enable = data.first().map_or(false, |&b| b == b'1');
+                            crate::mm::ENABLE_TEXT_CACHE.store(enable, core::sync::atomic::Ordering::Relaxed);
+                            if !enable {
+                                crate::mm::clear_text_cache();
+                            }
+                            Ok(None)
+                        }
+                        SimpleFileOperation::Read => {
+                            let v = if crate::mm::ENABLE_TEXT_CACHE.load(core::sync::atomic::Ordering::Relaxed) { b"1\n" } else { b"0\n" };
+                            Ok(Some(v.to_vec()))
+                        }
                     }),
                 ),
             );

@@ -385,6 +385,12 @@ impl TaskInner {
 
     #[inline]
     #[cfg(feature = "preempt")]
+    pub(crate) fn preempt_count(&self) -> usize {
+        self.preempt_disable_count.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    #[cfg(feature = "preempt")]
     pub(crate) fn disable_preempt(&self) {
         self.preempt_disable_count.fetch_add(1, Ordering::Relaxed);
     }

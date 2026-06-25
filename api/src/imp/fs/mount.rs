@@ -1,12 +1,6 @@
 use core::ffi::{c_char, c_void};
 
-use alloc::{
-    collections::BTreeSet,
-    format,
-    string::{String, ToString},
-    vec,
-    vec::Vec,
-};
+use alloc::{format, string::{String, ToString}, vec, vec::Vec};
 use axerrno::{LinuxError, LinuxResult};
 use axhal::time::monotonic_time_nanos;
 use axfs_ng::FS_CONTEXT;
@@ -17,19 +11,17 @@ use linux_raw_sys::general::{
     MS_BIND, MS_MOVE, MS_PRIVATE, MS_RDONLY, MS_REC, MS_REMOUNT, MS_SHARED, MS_SLAVE,
     MS_UNBINDABLE,
 };
-use spin::RwLock;
 use starry_core::task::StarryTaskExt;
 use starry_core::vfs::{
     MemoryFs, MountPropagation, ProcMountRecord, allocate_peer_group_for_proc,
     covering_mount_for_proc, dev, has_mount_for_proc, latest_mount_for_proc,
     latest_mount_root_for_proc, move_mounts_for_proc, new_bindfs, peer_targets_by_source_for_proc,
-    peer_targets_for_proc, record_mount_root_with_peer_group_for_proc, remove_mount_for_proc,
+    peer_targets_for_proc, private_targets_by_source_for_proc,
+    record_mount_root_with_peer_group_for_proc, remove_mount_for_proc, slave_targets_by_source_for_proc,
     subtree_mounts_for_proc, update_mount_options_for_proc,
 };
 
 use crate::ptr::{UserConstPtr, nullable};
-
-static RO_MOUNTS: RwLock<BTreeSet<u64>> = RwLock::new(BTreeSet::new());
 
 fn mount_profile_enabled() -> bool {
     let curr = current();
@@ -70,14 +62,10 @@ pub fn sys_mount(
 
     if (flags_u32 & MS_REMOUNT) != 0 {
         let target_loc = FS_CONTEXT.lock().resolve(target)?;
-        let device = target_loc.mountpoint().device();
-        if (flags_u32 & MS_RDONLY) != 0 {
-            RO_MOUNTS.write().insert(device);
-            info!("remount: set read-only for device {}", device);
-        } else {
-            RO_MOUNTS.write().remove(&device);
-            info!("remount: clear read-only for device {}", device);
-        }
+        let target_abs = target_loc.absolute_path()?.to_string();
+        let new_options = remount_options_for_target(&target_abs, (flags_u32 & MS_RDONLY) != 0);
+        update_mount_options_for_proc(&target_abs, &new_options);
+        info!("remount: set options for {} => {}", target_abs, new_options);
         return Ok(0);
     }
 
@@ -111,8 +99,7 @@ pub fn sys_mount(
         let subtree_records = subtree_mounts_for_proc(&source_abs);
         let subtree_done_ns = if profile { monotonic_time_nanos() } else { 0 };
         let bind_fs = new_bindfs(source_loc.clone());
-        let moved_root = target_loc.mount(&bind_fs)?;
-        apply_mount_options(moved_root.device(), "rw,bind");
+        target_loc.mount(&bind_fs)?;
         let mount_done_ns = if profile { monotonic_time_nanos() } else { 0 };
         replay_submounts(&subtree_records, &source_abs, &target_abs, false)?;
         let replay_done_ns = if profile { monotonic_time_nanos() } else { 0 };
@@ -284,12 +271,6 @@ pub fn sys_mount(
     let mnt = target_loc.mount(&fs)?;
     let target_abs = target_loc.absolute_path()?.to_string();
 
-    if (flags_u32 & MS_RDONLY) != 0 {
-        let device = mnt.device();
-        RO_MOUNTS.write().insert(device);
-        info!("mount: set read-only for device {}", device);
-    }
-
     let mut options = String::from(if (flags_u32 & MS_RDONLY) != 0 { "ro" } else { "rw" });
     if let Some(propagation) = propagation_options(flags_u32) {
         options.push(',');
@@ -342,13 +323,6 @@ pub fn sys_umount2(target: UserConstPtr<c_char>, _flags: i32) -> LinuxResult<isi
         } else {
             FS_CONTEXT.lock().resolve(unmount_target.as_str())?
         };
-        let device = loc.mountpoint().device();
-        // 中文注释：fs_bind 测试里基本没有只读挂载，`RO_MOUNTS` 几乎是空的。
-        // 先走读锁检查，只有确实在集合里才升级到写锁删除，避免每次 umount
-        // 都白拿一次写锁。
-        if RO_MOUNTS.read().contains(&device) {
-            RO_MOUNTS.write().remove(&device);
-        }
         if let Err(err) = loc.unmount() {
             return Err(err.into());
         }
@@ -393,8 +367,14 @@ fn shared_unmount_targets(record: &ProcMountRecord) -> LinuxResult<Vec<String>> 
     Ok(targets)
 }
 
-pub fn is_mount_readonly(device: u64) -> bool {
-    RO_MOUNTS.read().contains(&device)
+pub fn is_mount_readonly(loc: &Location<RawMutex>) -> bool {
+    let Ok(path) = loc.absolute_path() else {
+        return false;
+    };
+    latest_mount_for_proc(path.as_str())
+        .or_else(|| covering_mount_for_proc(path.as_str()))
+        .map(|record| mount_options_has(&record.options, "ro"))
+        .unwrap_or(false)
 }
 
 fn propagation_options(flags: u32) -> Option<&'static str> {
@@ -427,19 +407,28 @@ fn bind_mount_options(flags: u32) -> String {
     options
 }
 
-fn apply_mount_options(device: u64, options: &str) {
-    // 中文注释：当前只需要在挂载复制/迁移时继承只读属性，
-    // 其它传播选项只体现在 `/proc/mounts` 文本中即可。
-    // 绝大部分挂载都是 rw，先读锁检查避免无谓的写锁。
-    if mount_options_has(options, "ro") {
-        RO_MOUNTS.write().insert(device);
-    } else if RO_MOUNTS.read().contains(&device) {
-        RO_MOUNTS.write().remove(&device);
-    }
-}
-
 fn mount_options_has(options: &str, key: &str) -> bool {
     options.split(',').any(|item| item == key)
+}
+
+fn remount_options_for_target(target: &str, readonly: bool) -> String {
+    let old_options = latest_mount_for_proc(target)
+        .map(|record| record.options)
+        .unwrap_or_else(|| "rw".into());
+    let mut parts: Vec<&str> = old_options
+        .split(',')
+        .filter(|part| *part != "ro" && *part != "rw")
+        .collect();
+    let mut options = String::from(if readonly { "ro" } else { "rw" });
+    if !parts.is_empty() {
+        options.push(',');
+        options.push_str(parts.remove(0));
+        for part in parts {
+            options.push(',');
+            options.push_str(part);
+        }
+    }
+    options
 }
 
 fn replay_submounts(
@@ -490,10 +479,6 @@ fn unmount_subtree_records(subtree_records: &[ProcMountRecord]) -> LinuxResult<(
         } else {
             FS_CONTEXT.lock().resolve(record.target.as_str())?
         };
-        let device = loc.mountpoint().device();
-        if RO_MOUNTS.read().contains(&device) {
-            RO_MOUNTS.write().remove(&device);
-        }
         loc.unmount()?;
         // 中文注释：和 `sys_umount2` 保持一致，unmount 后立即把对应
         // `ProcMountRecord` 从 `/proc/mounts` 视图中移除，避免重复清理
@@ -543,7 +528,6 @@ fn mount_bind_at_resolved(
     let bind_fs = new_bindfs(source_loc);
     let mnt = target_loc.mount(&bind_fs)?;
     let options = options_for_new_mount(options, peer_group);
-    apply_mount_options(mnt.device(), &options);
     if record_proc {
         record_mount_root_with_peer_group_for_proc(
             source_abs,
@@ -572,13 +556,22 @@ fn infer_new_mount_peer_group(
     // `parent2/child2` 和 `share2/child2` 仍应被一起创建，并共享一个新的组。
     //
     // 但如果 `target` 本身已经是 mount root（例如 `mount --bind parent2 share2`），
-    // 这次操作是在“覆盖一个既有 mount root”，新 mount 应优先继承 source 的
-    // shared peer group，而不是因为 target 当前位置属于 shared 树就另开新组。
+    // 这次操作是在“覆盖一个既有 mount root”。此时需要再区分两种情况：
+    // 1. source 自己已经是 shared mount：新 mount 应继承 source 的 peer group；
+    // 2. source 不是 shared，但 target 这个 mount root 属于 shared 树：
+    //    Linux 仍会把新 mount 复制到同组 peer 上，并为这一批副本分配一个新的
+    //    peer group。`fs_bind10/11/17` 的 `mount --bind disk1 share1` 正是这里。
     if target_has_mount {
         if let Some(record) = source_record {
             if record.propagation == MountPropagation::Shared {
                 return record.peer_group;
             }
+        }
+        if propagation_parent
+            .map(|record| record.propagation == MountPropagation::Shared)
+            .unwrap_or(false)
+        {
+            return Some(allocate_peer_group_for_proc());
         }
         return None;
     }
@@ -642,6 +635,38 @@ fn propagate_bind_to_shared_peers(
             true,
         )?;
     }
+    // 中文注释：shared 树下的 slave 副本也需要接收“从 master 传播下来的新挂载”。
+    // `fs_bind10/11` 的 `mount --bind disk4 share1/c` 就属于这里：`share1` 是
+    // shared master，而 `parent1/child1` / `parent2` 已经被切成 rslave。若不把
+    // 新建的 `share1/c` 复制到这些 slave 副本下，后续 `share1/c` 与
+    // `parent1/child1/c` 的传播检查就会失败。
+    let slave_options = options_for_propagated_slave_mount(options);
+    for slave_target_root in slave_targets_for_propagation_parent(parent_record) {
+        let slave_target = format!("{}{}", slave_target_root, suffix);
+        mount_bind_at(
+            source_abs,
+            slave_target.as_str(),
+            slave_options.as_str(),
+            None,
+            true,
+        )?;
+        // 中文注释：`fs_bind10` 里的 `parent2/child2` 是从 slave 根
+        // `parent1/child1` bind 出来的 private 视图。来自 shared master 的
+        // 子挂载已经传播到 slave (`parent1/child1/c`) 后，private bind 视图
+        // 也要同步看到这个 child mount；但直接挂在 slave 上的新子挂载
+        // （如 `parent1/child1/a`）不应走这条路径。
+        let private_options = options_for_propagated_private_mount(options);
+        for private_target_root in private_targets_by_source_for_proc(slave_target_root.as_str()) {
+            let private_target = format!("{}{}", private_target_root, suffix);
+            mount_bind_at(
+                source_abs,
+                private_target.as_str(),
+                private_options.as_str(),
+                None,
+                true,
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -654,6 +679,22 @@ fn propagation_parent_mount(path: &str) -> Option<ProcMountRecord> {
     // mount root。后续往 `parent1/child1` 再 mount 时，不能因为外层
     // `parent1` 是 shared 就错误传播到 `share1/child1`。
     latest_mount_for_proc(path).or_else(|| covering_mount_for_proc(parent_path(path)))
+}
+
+fn slave_targets_for_propagation_parent(parent_record: &ProcMountRecord) -> Vec<String> {
+    let mut targets = slave_targets_by_source_for_proc(parent_record.target.as_str());
+    // 中文注释：当 shared mount root 自己又被新的 bind mount 覆盖时，
+    // slave 副本的“最新记录”里的 source 会跟着切换到当前可见根的 source，
+    // 不再保留最初 master 的 target 路径。
+    // `fs_bind10` 中 `share1 -> disk1` 之后，`parent1/child1` 的 slave 记录
+    // source 就已经变成 `disk1`，只按 `share1` 查会漏掉它。
+    if parent_record.source != parent_record.target {
+        targets.extend(slave_targets_by_source_for_proc(parent_record.source.as_str()));
+    }
+    targets.sort();
+    targets.dedup();
+    targets.retain(|target| target != &parent_record.target);
+    targets
 }
 
 fn parent_path(path: &str) -> &str {
@@ -672,4 +713,40 @@ fn options_for_new_mount(options: &str, peer_group: Option<u64>) -> String {
     let mut updated = options.to_string();
     updated.push_str(",shared");
     updated
+}
+
+fn options_for_propagated_slave_mount(options: &str) -> String {
+    let mut parts: Vec<&str> = options
+        .split(',')
+        .filter(|part| *part != "shared" && *part != "rshared" && *part != "slave" && *part != "rslave")
+        .collect();
+    let mut updated = if parts.is_empty() {
+        String::from("slave")
+    } else {
+        let mut s = String::from(parts.remove(0));
+        for part in parts {
+            s.push(',');
+            s.push_str(part);
+        }
+        s
+    };
+    updated.push_str(",slave");
+    updated
+}
+
+fn options_for_propagated_private_mount(options: &str) -> String {
+    let parts: Vec<&str> = options
+        .split(',')
+        .filter(|part| *part != "shared" && *part != "rshared" && *part != "slave" && *part != "rslave")
+        .collect();
+    if parts.is_empty() {
+        String::from("rw")
+    } else {
+        let mut updated = String::from(parts[0]);
+        for part in &parts[1..] {
+            updated.push(',');
+            updated.push_str(part);
+        }
+        updated
+    }
 }
