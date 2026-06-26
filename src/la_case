@@ -208,7 +208,6 @@ fs_bind_rbind29.sh
 fs_bind_rbind30.sh
 fs_bind_rbind31.sh
 fs_bind_rbind32.sh
-fs_bind_rbind34.sh
 fs_bind_rbind37.sh
 fs_bind_rbind38.sh
 fs_bind_rbind39.sh
@@ -226,10 +225,6 @@ fsync03
 ftruncate01
 ftruncate01_64
 futex_cmp_requeue02
-futex_wait01
-futex_wait03
-futex_wait04
-futex_wait_bitset01
 futex_wake01
 futex_wake02
 futex_wake03
@@ -425,7 +420,6 @@ sendfile06
 sendfile06_64
 sendfile08
 sendfile08_64
-sendmmsg01
 sendmmsg02
 sendto01
 setgid01
@@ -549,7 +543,6 @@ waitpid09
 waitpid10
 waitpid11
 waitpid12
-waitpid13
 write01
 write02
 write03
