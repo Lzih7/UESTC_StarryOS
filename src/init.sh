@@ -367,7 +367,7 @@ run_one_lmbench_suite() {
     # 测试盘里的 hello 可能是其他架构的二进制，替换成空脚本。
     printf '#!/bin/sh\n' > hello
     chmod +x hello
-    ./lmbench_testcode.sh
+    ENOUGH=50000 ./lmbench_testcode.sh
 }
 
 run_other_tests() {
