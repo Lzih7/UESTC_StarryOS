@@ -149,11 +149,11 @@ __RV_LTP_CASES__
         # 将 PATH 指向当前 bin 目录，使得依赖文件能够被找到
         export PATH="$PWD:$PATH"
 
-        #  glibc 的 fs_bind_move* / fs_bind_rbind* 跳过（跨架构都不跑）
-        if [ "$1" = "glibc" ]; then
+        #  glibc 的 fs_bind_move* / fs_bind_rbind* 在 la 下跳过，rv 放开
+        if [ "$1" = "glibc" ] && [ "$ARCH" = "loongarch64" ]; then
             case "$f" in
                 fs_bind_move*|fs_bind_rbind*)
-                    echo "SKIP LTP CASE $f (glibc)"
+                    echo "SKIP LTP CASE $f (glibc, la)"
                     continue
                     ;;
             esac
