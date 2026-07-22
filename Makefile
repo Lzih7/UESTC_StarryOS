@@ -9,6 +9,7 @@ ARCH ?= riscv64
 MODE ?= release
 LOG ?= off
 CASES ?=
+BOOT_MODE ?= test
 RUSTUP_TOOLCHAIN ?= nightly-2025-05-20
 TEST_DISK_RV ?= ./sdcard-rv.img
 TEST_DISK_LA ?= ./sdcard-la.img
@@ -18,6 +19,8 @@ export NO_AXSTD = y
 export AX_LIB = axfeat
 export BLK = y
 export NET = y
+export BOOT_MODE
+export LTP_CASES
 
 DIR := $(notdir $(CURDIR))
 
@@ -31,6 +34,15 @@ else ifeq ($(ARCH), loongarch64)
 	QEMU_ARGS :=
 else
 	$(error Unsupported ARCH=$(ARCH), expected riscv64 or loongarch64)
+endif
+
+# 中文注释：当显式传入 `EXTRA_DISK` 时，把它直接当作唯一启动盘，
+# 不再额外挂载默认测试盘，避免多块盘下根盘选择被扰乱。
+EXTRA_DISK ?=
+ifeq ($(strip $(EXTRA_DISK)),)
+  BOOT_DISK := $(TEST_DISK)
+else
+  BOOT_DISK := $(EXTRA_DISK)
 endif
 
 all: kernel
@@ -50,21 +62,25 @@ prepare:
 	fi
 
 rv:
-	# 使用 riscv64 测试盘直接进入 QEMU；CASES=other 时只跑 non-LTP 测试组
-	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) LTP_CASES="$(CASES)" $(MAKE) ARCH=riscv64 MODE=$(MODE) LOG=$(LOG) qemu
+	# 使用 riscv64 测试盘直接进入 QEMU；CASES=other 时只跑 non-LTP 测试组。
+	# 当 BOOT_MODE=shell 时，启动后不跑测试，直接进入交互 shell。
+	# 当传入 EXTRA_DISK=... 时，改为使用该镜像作为唯一启动盘。
+	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) LTP_CASES="$(CASES)" BOOT_MODE="$(BOOT_MODE)" $(MAKE) ARCH=riscv64 MODE=$(MODE) LOG=$(LOG) qemu
 
 la:
-	# 使用 loongarch64 测试盘直接进入 QEMU；CASES=other 时只跑 non-LTP 测试组
-	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) LTP_CASES="$(CASES)" $(MAKE) ARCH=loongarch64 MODE=$(MODE) LOG=$(LOG) qemu
+	# 使用 loongarch64 测试盘直接进入 QEMU；CASES=other 时只跑 non-LTP 测试组。
+	# 当 BOOT_MODE=shell 时，启动后不跑测试，直接进入交互 shell。
+	# 当传入 EXTRA_DISK=... 时，改为使用该镜像作为唯一启动盘。
+	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) LTP_CASES="$(CASES)" BOOT_MODE="$(BOOT_MODE)" $(MAKE) ARCH=loongarch64 MODE=$(MODE) LOG=$(LOG) qemu
 
 rv_build:
 	# 构建 riscv64 内核，并导出内核镜像
-	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) LTP_CASES="$(CASES)" $(MAKE) ARCH=riscv64 MODE=$(MODE) LOG=$(LOG) BUS=mmio build
+	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) LTP_CASES="$(CASES)" BOOT_MODE="$(BOOT_MODE)" $(MAKE) ARCH=riscv64 MODE=$(MODE) LOG=$(LOG) BUS=mmio build
 	@cp $(DIR)_riscv64-qemu-virt.bin ./kernel-rv
 
 la_build:
 	# 构建 loongarch64 内核，并导出内核镜像
-	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) LTP_CASES="$(CASES)" $(MAKE) ARCH=loongarch64 MODE=$(MODE) LOG=$(LOG) build
+	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) LTP_CASES="$(CASES)" BOOT_MODE="$(BOOT_MODE)" $(MAKE) ARCH=loongarch64 MODE=$(MODE) LOG=$(LOG) build
 	@cp $(DIR)_loongarch64-qemu-virt.elf ./kernel-la
 
 kernel:
@@ -73,23 +89,27 @@ kernel:
 	@$(MAKE) la_build MODE=$(MODE)
 
 prepare_disk:
-	@if [ -f "$(TEST_DISK)" ]; then \
-		cp "$(TEST_DISK)" arceos/disk.img; \
+	@if [ -f "$(BOOT_DISK)" ]; then \
+		cp "$(BOOT_DISK)" arceos/disk.img; \
 	else \
-		echo "Missing test disk: $(TEST_DISK)"; \
+		echo "Missing boot disk: $(BOOT_DISK)"; \
 		exit 1; \
 	fi
 
+extra_imgs:
+	# 中文注释：一键生成 extra_rv.img / extra_la.img，默认输出到仓库根目录。
+	@bash ./gen_extra_imgs.sh
+
 run: prepare_disk defconfig
 	# 按当前 ARCH / MODE 调用原有 ArceOS 运行流程
-	@PATH="$(PWD)/bin:$$PATH" RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) LTP_CASES="$(CASES)" $(MAKE) -C arceos ARCH=$(ARCH) MODE=$(MODE) LOG=$(LOG) $(QEMU_ARGS) run
+	@PATH="$(PWD)/bin:$$PATH" RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) LTP_CASES="$(CASES)" BOOT_MODE="$(BOOT_MODE)" $(MAKE) -C arceos ARCH=$(ARCH) MODE=$(MODE) LOG=$(LOG) $(QEMU_ARGS) run
 
 qemu: prepare_disk defconfig
 	# 准备测试盘后，按当前 ARCH 启动 QEMU
-	@PATH="$(PWD)/bin:$$PATH" RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) LTP_CASES="$(CASES)" $(MAKE) -C arceos ARCH=$(ARCH) MODE=$(MODE) LOG=$(LOG) $(QEMU_ARGS) run
+	@PATH="$(PWD)/bin:$$PATH" RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) LTP_CASES="$(CASES)" BOOT_MODE="$(BOOT_MODE)" $(MAKE) -C arceos ARCH=$(ARCH) MODE=$(MODE) LOG=$(LOG) $(QEMU_ARGS) run
 
 build justrun debug disasm: prepare defconfig
-	@PATH="$(PWD)/bin:$$PATH" $(MAKE) -C arceos $@
+	@PATH="$(PWD)/bin:$$PATH" BOOT_MODE="$(BOOT_MODE)" $(MAKE) -C arceos $@
 
 defconfig: prepare
 	@PATH="$(PWD)/bin:$$PATH" $(MAKE) -C arceos $@
@@ -115,4 +135,4 @@ get_img:
 		xz -dk sdcard-la.img.xz; \
 	fi
 	
-.PHONY: all prepare rv la rv_build la_build kernel prepare_disk build run justrun debug disasm defconfig qemu clean docker
+.PHONY: all prepare rv la rv_build la_build kernel prepare_disk extra_imgs build run justrun debug disasm defconfig qemu clean docker

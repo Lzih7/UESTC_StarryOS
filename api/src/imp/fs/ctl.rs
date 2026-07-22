@@ -17,7 +17,7 @@ use linux_raw_sys::{
         POSIX_FADV_NORMAL, POSIX_FADV_RANDOM, POSIX_FADV_SEQUENTIAL, POSIX_FADV_WILLNEED,
         UTIME_NOW, UTIME_OMIT, linux_dirent64, timespec,
     },
-    ioctl::{FIONREAD, TIOCINQ},
+    ioctl::{FIONREAD, TIOCINQ, TIOCGPGRP, TIOCSPGRP},
     ioctl::{BLKGETSIZE, BLKGETSIZE64, BLKRAGET, BLKRASET, BLKROGET, BLKROSET},
     loop_device::{LOOP_CLR_FD, LOOP_GET_STATUS, LOOP_SET_FD, LOOP_SET_STATUS},
 };
@@ -76,6 +76,13 @@ pub fn sys_ioctl(fd: i32, op: usize, argp: UserPtr<c_void>) -> LinuxResult<isize
     }
 
     if f.clone().into_any().is::<Stdin>() || f.clone().into_any().is::<Stdout>() {
+        if matches!(op as u32, TIOCGPGRP | TIOCSPGRP) {
+            // 中文注释：当前标准输入输出只是直接连到控制台读写，并没有真正的
+            // tty 前台进程组状态。这里如果假装 ioctl 成功但又不回填 pgrp，
+            // shell 会误判“自己不在前台”，随后不断给自己的进程组发送 SIGTTIN。
+            // 返回 ENOTTY 后，用户态会退化到“无 job control”的兼容分支。
+            return Err(LinuxError::ENOTTY);
+        }
         return Ok(0);
     }
 
@@ -243,6 +250,16 @@ pub fn sys_mkdirat(dirfd: i32, path: UserConstPtr<c_char>, mode: u32) -> LinuxRe
         let fs_stat = parent.filesystem().stat()?;
         if (fs_stat.mount_flags & ST_RDONLY != 0) || is_mount_readonly(&parent) {
             return Err(LinuxError::EROFS);
+        }
+
+        // 中文注释：`resolve_nonexistent()` 只负责把路径拆成父目录和末段名称，
+        // 并不会真的检查末段名字是否已经存在。这里显式补一次 lookup，
+        // 否则对 ext4 上已存在目录再次 mkdir 时，会错误落到 create 路径，
+        // 最终把重复目录项写进目录枚举结果里。
+        match parent.lookup_no_follow(name) {
+            Ok(_) => return Err(LinuxError::EEXIST),
+            Err(LinuxError::ENOENT) => {}
+            Err(err) => return Err(err),
         }
 
         let dir = parent.create(name, NodeType::Directory, mode)?;

@@ -187,12 +187,17 @@ fn main() {
     // 步骤 3：设置环境变量
     // -------------------------------------------------------------------------
     // 设置传给 init.sh 的环境变量。
-    // ARCH 用于区分架构；LTP_CASES 用于在 make 层选择只跑哪些测试项。
-    let mut envs = Vec::with_capacity(2);
+    // ARCH 用于区分架构；LTP_CASES 用于选择测试项；BOOT_MODE 用于切换启动模式。
+    let mut envs = Vec::with_capacity(3);
     envs.push(format!("ARCH={}", option_env!("ARCH").unwrap_or("unknown")));
     if let Some(cases) = option_env!("LTP_CASES") {
         if !cases.is_empty() {
             envs.push(format!("LTP_CASES={cases}"));
+        }
+    }
+    if let Some(boot_mode) = option_env!("BOOT_MODE") {
+        if !boot_mode.is_empty() {
+            envs.push(format!("BOOT_MODE={boot_mode}"));
         }
     }
 

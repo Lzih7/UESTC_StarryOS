@@ -100,6 +100,18 @@ echo "pre-warming glibc pages"
 /glibc/busybox true 2>/dev/null || true
 echo "pre-warm done"
 
+# 中文注释：比赛环境默认开机就跑测试；当 `BOOT_MODE=shell` 时，
+# 这里只完成最基本的 rootfs/链接/环境准备，然后直接进入交互 shell。
+# 为了保证“不要关机”，用户即使在 shell 里执行 `exit`，这里也会自动再拉起一次。
+if [ "$BOOT_MODE" = "shell" ]; then
+    echo "#### BOOT_MODE=shell: skip all tests and enter interactive shell ####"
+    while true; do
+        /bin/sh
+        echo "#### shell exited, restarting ####"
+        sleep 1
+    done
+fi
+
 
 
 run_ltp() {
