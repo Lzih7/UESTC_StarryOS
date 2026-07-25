@@ -59,6 +59,31 @@ make la CASES="other"
 make docker
 ```
 
+### 真实开发板构建
+
+项目当前支持两块真实开发板，均需在 Docker 中构建。
+
+```bash
+# 进入 Docker 环境
+make docker
+
+# ==================== VisionFive 2 (RISC-V, JH7110) ====================
+make rv_vf2           # 产物: kernel-rv-vf2
+# 上板: SD 卡 boot 分区放入内核, U-Boot 中执行:
+#   fatload mmc 0:1 0x40200000 code_riscv64-starfive-vf2.bin
+#   go 0x40200000
+
+# ==================== 龙芯 2K1000LA 星云板 (LoongArch) ====================
+make la_2k            # 产物: kernel-la-2k
+# 上板: U 盘放入内核, PMON 中执行:
+#   load -r -o 0x00200000 /dev/fs/fat@usb0/code_loongarch64-ls2k1000.bin
+#   flush -di
+#   g -e 0x00200000
+#
+# 设置自动启动 (PMON 中执行一次):
+#   set al1 "load -r -o 0x00200000 /dev/fs/fat@usb0/code_loongarch64-ls2k1000.bin; flush -di; g -e 0x00200000"
+```
+
 ## 测试说明
 
 - 所有测试均通过 `src/init.sh` 分发。

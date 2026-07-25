@@ -83,6 +83,28 @@ la_build:
 	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) LTP_CASES="$(CASES)" BOOT_MODE="$(BOOT_MODE)" $(MAKE) ARCH=loongarch64 MODE=$(MODE) LOG=$(LOG) build
 	@cp $(DIR)_loongarch64-qemu-virt.elf ./kernel-la
 
+# ====== 真实开发板构建 ======
+
+rv_vf2_build:
+	# 构建 VisionFive 2 真实板卡内核 (JH7110, riscv64)
+	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) BOOT_MODE="shell" $(MAKE) ARCH=riscv64 PLATFORM=riscv64-starfive-vf2 BLK=y MODE=$(MODE) LOG=$(LOG) build
+	@cp $(DIR)_riscv64-starfive-vf2.bin ./kernel-rv-vf2
+
+la_2k_build:
+	# 构建龙芯 2K1000LA 星云板内核 (LoongArch64)
+	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) BOOT_MODE="shell" $(MAKE) ARCH=loongarch64 PLATFORM=loongarch64-ls2k1000 BLK=y MODE=$(MODE) LOG=$(LOG) build
+	@cp $(DIR)_loongarch64-ls2k1000.bin ./kernel-la-2k
+
+rv_vf2: rv_vf2_build
+	# 构建 VisionFive 2 内核完毕
+	# 上板: SD 卡 boot 分区放入 kernel-rv-vf2, U-Boot 中执行:
+	#   fatload mmc 0:1 0x40200000 code_riscv64-starfive-vf2.bin; go 0x40200000
+
+la_2k: la_2k_build
+	# 构建龙芯 2K1000LA 星云板内核完毕
+	# 上板: U 盘放入 kernel-la-2k, PMON 中执行:
+	#   load -r -o 0x00200000 /dev/fs/fat@usb0/code_loongarch64-ls2k1000.bin; flush -di; g -e 0x00200000
+
 kernel:
 	# 同时生成两种架构的内核文件
 	@$(MAKE) rv_build MODE=$(MODE)
