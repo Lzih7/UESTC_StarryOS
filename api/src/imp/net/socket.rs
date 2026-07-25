@@ -44,7 +44,7 @@ fn normalize_peer_addr(addr: SocketAddr) -> SocketAddr {
         SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
             // 中文注释：LTP 的多组 socket 用例会把目标地址写成 `0.0.0.0:port`，
             // Linux 会把它当成本地监听地址处理；这里收敛到 loopback，避免误判
-            // 成真正的“远端不可达/连接拒绝”。
+            // 成真正的"远端不可达/连接拒绝"。
             SocketAddr::from((Ipv4Addr::LOCALHOST, v4.port()))
         }
         _ => addr,
@@ -53,7 +53,7 @@ fn normalize_peer_addr(addr: SocketAddr) -> SocketAddr {
 
 fn vf2_reject_inet_socket() -> LinuxResult<()> {
     if axconfig::PLATFORM == "riscv64-starfive-vf2" {
-        // 中文注释：VF2 真机当前目标先聚焦“SD rootfs + shell”闭环，没有接通 NIC
+        // 中文注释：VF2 真机当前目标先聚焦"SD rootfs + shell"闭环，没有接通 NIC
         // 和 axnet 初始化；因此把 AF_INET/AF_INET6 明确返回不支持，避免走进
         // 未初始化的网络栈。
         return Err(LinuxError::EAFNOSUPPORT);
@@ -62,11 +62,8 @@ fn vf2_reject_inet_socket() -> LinuxResult<()> {
 }
 
 pub fn sys_socket(domain: u32, raw_ty: u32, proto: u32) -> LinuxResult<isize> {
-    debug!(
-        "sys_socket <= domain: {}, ty: {}, proto: {}",
-        domain, raw_ty, proto
-    );
     let ty = raw_ty & 0xFF;
+    debug!("[SYS_SOCKET] domain={} ty={} proto={}", domain, ty, proto);
 
     match domain {
         AF_INET | AF_INET6 => {
@@ -91,6 +88,7 @@ pub fn sys_socket(domain: u32, raw_ty: u32, proto: u32) -> LinuxResult<isize> {
                 socket.set_nonblocking(true)?;
             }
             let fd = socket.add_to_fd_table()?;
+            debug!("[SYS_SOCKET] created fd={} type={}", fd, if ty == SOCK_STREAM { "TCP" } else { "UDP" });
             if raw_ty & O_CLOEXEC != 0 {
                 // 中文注释：`SOCK_CLOEXEC` 需要把新创建的 socket fd 标记为 close-on-exec。
                 set_fd_cloexec(fd, true)?;
@@ -188,13 +186,14 @@ pub fn sys_bind(fd: i32, addr: UserConstPtr<sockaddr>, addrlen: u32) -> LinuxRes
         }
         AF_INET | AF_INET6 => {
             let addr = SocketAddr::read_from_user(addr, addrlen)?;
-            debug!("sys_bind <= fd: {}, addr: {:?}", fd, addr);
+            debug!("[SYS_BIND] fd={} addr={}", fd, addr);
 
             if !is_local_bind_addr(&addr) {
                 return Err(LinuxError::EADDRNOTAVAIL);
             }
 
             Socket::from_fd(fd)?.bind(addr)?;
+            debug!("[SYS_BIND] fd={} bound to {}", fd, addr);
 
             Ok(0)
         }
@@ -204,30 +203,34 @@ pub fn sys_bind(fd: i32, addr: UserConstPtr<sockaddr>, addrlen: u32) -> LinuxRes
 
 pub fn sys_connect(fd: i32, addr: UserConstPtr<sockaddr>, addrlen: u32) -> LinuxResult<isize> {
     let family = sockaddr_family(addr, addrlen)?;
-    
+
     match family {
         AF_UNIX => {
             let unix_addr = UnixAddr::read_from_user(addr, addrlen)?;
             debug!("sys_connect <= fd: {}, unix_addr: {:?}", fd, unix_addr);
-            
+
             UnixSocket::from_fd(fd)?.connect(unix_addr)?;
             Ok(0)
         }
         AF_INET | AF_INET6 => {
             let addr = normalize_peer_addr(SocketAddr::read_from_user(addr, addrlen)?);
-            debug!("sys_connect <= fd: {}, addr: {:?}", fd, addr);
+            debug!("[SYS_CONNECT] fd={} addr={}", fd, addr);
 
             let result = Socket::from_fd(fd)?.connect(addr).map_err(|e| {
                 if e == LinuxError::EAGAIN {
                     LinuxError::EINPROGRESS
                 } else if e == LinuxError::EEXIST {
                     // 中文注释：TCP 重复 `connect()` 在 Linux 上应返回 `EISCONN`，
-                    // 底层 axnet 目前把“已经连上”映射成了 `AlreadyExists`。
+                    // 底层 axnet 目前把"已经连上"映射成了 `AlreadyExists`。
                     LinuxError::EISCONN
                 } else {
                     e
                 }
             });
+            match &result {
+                Ok(()) => debug!("[SYS_CONNECT] fd={} connected to {}", fd, addr),
+                Err(e) => debug!("[SYS_CONNECT] fd={} connect to {} failed: {:?}", fd, addr, e),
+            }
             result?;
 
             Ok(0)
@@ -258,7 +261,7 @@ pub fn sys_accept4(
 }
 
 pub fn sys_listen(fd: i32, backlog: i32) -> LinuxResult<isize> {
-    debug!("sys_listen <= fd: {}, backlog: {}", fd, backlog);
+    debug!("[SYS_LISTEN] fd={} backlog={}", fd, backlog);
 
     if backlog < 0 {
         return Err(LinuxError::EINVAL);
@@ -270,6 +273,7 @@ pub fn sys_listen(fd: i32, backlog: i32) -> LinuxResult<isize> {
     }
 
     Socket::from_fd(fd)?.listen()?;
+    debug!("[SYS_LISTEN] fd={} now listening", fd);
 
     Ok(0)
 }
@@ -298,6 +302,7 @@ pub fn sys_accept(
         return Ok(fd);
     }
 
+    debug!("[SYS_ACCEPT] fd={} entering blocking accept", fd);
     let socket = Socket::from_fd(fd)?;
     let socket = socket.accept()?;
 
@@ -305,6 +310,7 @@ pub fn sys_accept(
     // 这里之前误用了本地地址，导致用户态看到的客户端地址总是服务端自己。
     let remote_addr = socket.peer_addr()?;
     let fd = socket.add_to_fd_table().map(|fd| fd as isize)?;
+    debug!("[SYS_ACCEPT] fd={} accepted new fd={} from {}", fd, fd, remote_addr);
 
     if !addr.is_null() {
         if let Some(addrlen) = nullable!(addrlen.get_as_mut())? {
