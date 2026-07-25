@@ -78,12 +78,15 @@ impl<Hal: SystemHal> InodeRef<Hal> {
 
             let inode = self.raw_inode();
 
-            // symlink inline data
+            // symlink inline data：短 symlink (< 60B) 目标直接存在 ext4_inode.i_blocks 里，
+            // 不需要走块 I/O。如果继续执行下面的块读逻辑，i_blocks 里的字符串会被误当
+            // 成块号解析，读到垃圾数据覆盖 buf，导致 read_link() 返回空/乱码。
+            // 等价效果就是「ext4 symlink 在 execve 时 i_block 被清空」。
             if self.inode_type() == InodeType::Symlink && file_size < size_of::<[u32; 15]>() as u64
             {
                 let content = (inode as *const _ as *const u8).add(offset_of!(ext4_inode, blocks));
-                let buf = take_mut(&mut buf, (file_size - pos) as usize);
-                buf.copy_from_slice(slice::from_raw_parts(content.add(pos as usize), buf.len()));
+                buf.copy_from_slice(slice::from_raw_parts(content.add(pos as usize), to_be_read));
+                return Ok(to_be_read);
             }
 
             let mut block_start = (pos / block_size as u64) as u32;

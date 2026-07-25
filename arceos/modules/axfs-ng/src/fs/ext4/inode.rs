@@ -133,11 +133,11 @@ impl<M: RawMutex + Send + Sync + 'static> NodeOps<M> for Inode<M> {
 
     fn sync(&self, _data_only: bool) -> VfsResult<()> {
         // ext4 cache 是 fs 级的，刷一次即把整个 rootfs 的脏数据落盘。
-        axlog::warn!("[ext4 sync] ino={}", self.ino);
+        axlog::debug!("[ext4 sync] ino={}", self.ino);
         let t0 = axhal::time::wall_time_nanos();
         let result = self.fs.sync();
         let elapsed = (axhal::time::wall_time_nanos() - t0) as f64 / 1_000_000_000.0;
-        axlog::warn!("[ext4 sync done] ino={} elapsed={:.3}s", self.ino, elapsed);
+        axlog::debug!("[ext4 sync done] ino={} elapsed={:.3}s", self.ino, elapsed);
         result
     }
 
@@ -158,7 +158,7 @@ impl<M: RawMutex + Send + Sync + 'static> FileNodeOps<M> for Inode<M> {
         let len = buf.len();
         // 记录大块写入（>16KB），用于排查 ext4 写入卡顿
         if len > 16384 {
-            axlog::warn!("[ext4 write] ino={} offset={} len={}", self.ino, offset, len);
+            axlog::debug!("[ext4 write] ino={} offset={} len={}", self.ino, offset, len);
         }
         let t0 = axhal::time::wall_time_nanos();
         let result = self.fs
@@ -167,7 +167,7 @@ impl<M: RawMutex + Send + Sync + 'static> FileNodeOps<M> for Inode<M> {
             .map_err(into_vfs_err);
         let elapsed = (axhal::time::wall_time_nanos() - t0) as f64 / 1_000_000_000.0;
         if elapsed > 0.5 || len > 1048576 {
-            axlog::warn!("[ext4 write done] ino={} len={} elapsed={:.3}s", self.ino, len, elapsed);
+            axlog::debug!("[ext4 write done] ino={} len={} elapsed={:.3}s", self.ino, len, elapsed);
         }
         result
     }

@@ -186,29 +186,18 @@ pub fn sys_execve(
         close_file_like(fd)?;
     }
 
-    #[cfg(target_arch = "loongarch64")]
-    {
-        // 中文注释：LoongArch 的 `execve()` 不能继续复用旧 TrapFrame 里的用户寄存器。
-        // 否则新程序会带着上一次 syscall 的参数寄存器和旧线程状态进入 `_start`，
-        // 在 musl/busybox 的早期启动阶段就可能把局部变量和算术状态读坏。
-        let clean_tf = *axhal::arch::UspaceContext::new(entry_point.as_usize(), user_stack_base, 0, 0);
-        *tf = clean_tf;
-    }
-    #[cfg(not(target_arch = "loongarch64"))]
-    {
-        // 中文注释：RISC-V 的 `execve()` 同样必须用干净的 TrapFrame。
-        // 旧实现只设置 ip/sp/tp，保留了 a0-a7/ra/gp 等寄存器，导致：
-        //   - 从 init 继承的 a0=2333(arg0) 残留到 fork 后的子进程
-        //   - 子进程执行间接跳转 `jr a4`(a4=2333=0x91d) → 跳到 0x91c & ~1 = 0x91c
-        //   - 触发 InstructionPageFault (fault_vaddr=0x91c)
-        // 用 clean_tf 完全替换，确保新程序从干净的寄存器状态启动。
-        *tf = *axhal::arch::UspaceContext::new(
-            entry_point.as_usize(),
-            user_stack_base,
-            0,
-            _tp,
-        );
-    }
+    // 中文注释：LoongArch 和 RISC-V 的 `execve()` 都不能继续复用旧
+    // TrapFrame 里的用户寄存器。否则新程序会带着上一次 syscall 的参数
+    // 寄存器和旧线程状态进入 `_start`，可能导致：
+    //   - 从 init 继承的脏寄存器残留到 fork 后的子进程
+    //   - 子进程执行间接跳转 `jr a4`(a4=残留值) → page fault
+    // 用干净的 TrapFrame 完全替换，确保新程序从干净状态启动。
+    *tf = *axhal::arch::UspaceContext::new(
+        entry_point.as_usize(),
+        user_stack_base,
+        0,
+        _tp,
+    );
     debug!(
         "[execve ok] path='{}' entry={:#x} sp={:#x} tp={:#x}",
         path, entry_point.as_usize(), user_stack_base.as_usize(), _tp

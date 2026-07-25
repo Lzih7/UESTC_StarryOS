@@ -240,11 +240,18 @@ fn main() {
         if !ld_src.is_empty() {
             // 删除旧的残废 symlink（如果有），忽略错误
             let _ = fs.remove_file(&ld_dst);
-            let data = fs.read(ld_src)
-                .unwrap_or_else(|e| panic!("failed to read ld.so from {ld_src}: {e:?}"));
-            fs.write(&ld_dst, &data)
-                .unwrap_or_else(|e| panic!("failed to write ld.so to {ld_dst}: {e:?}"));
-            warn!("[kernel] installed ld.so: {ld_dst} ({} bytes)", data.len());
+            match fs.read(ld_src) {
+                Ok(data) => {
+                    if let Err(e) = fs.write(&ld_dst, &data) {
+                        warn!("[kernel] failed to write ld.so to {ld_dst}: {e:?}");
+                    } else {
+                        warn!("[kernel] installed ld.so: {ld_dst} ({} bytes)", data.len());
+                    }
+                }
+                Err(e) => {
+                    warn!("[kernel] ld.so not found at {ld_src}: {e:?} — skipping, init.sh will handle");
+                }
+            }
         }
     }
 

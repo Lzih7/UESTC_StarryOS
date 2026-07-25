@@ -576,8 +576,14 @@ impl AddrSpace {
     pub fn handle_page_fault(&mut self, vaddr: VirtAddr, access_flags: MappingFlags) -> bool {
         let va = vaddr.as_usize();
         if !self.va_range.contains(vaddr) {
-            if va > 0x40000000 { warn!("[PF_RANGE] vaddr={:#x}", vaddr); }
-            return false;
+            // 近 NULL 的 READ/WRITE 缺页（如 rustc proc-macro .so 访问 0x18）
+            // ——允许自动补一页，但 EXECUTE 仍然拒绝（零页 = IllegalInstruction）
+            if va < 0x1000 && !access_flags.contains(MappingFlags::EXECUTE) {
+                // fall through to auto-VMA
+            } else {
+                if va > 0x40000000 { warn!("[PF_RANGE] vaddr={:#x}", vaddr); }
+                return false;
+            }
         }
         if let Some(area) = self.areas.find(vaddr) {
             let orig_flags = area.flags();
@@ -614,12 +620,12 @@ impl AddrSpace {
         // CPU 执行全零页 = IllegalInstruction 直接崩内核。
         // 应该让进程收到 SIGSEGV，由用户态决定是否处理。
         if access_flags.contains(MappingFlags::EXECUTE) {
-            warn!("[AUTO_VMA] SKIP exec fault at {:#x}", vaddr);
+            debug!("[AUTO_VMA] SKIP exec fault at {:#x}", vaddr);
             return false;
         }
         // 无 VMA：自动补一页，再重试
         let start = vaddr.align_down_4k();
-        warn!("[AUTO_VMA] vaddr={:#x}", vaddr);
+        debug!("[AUTO_VMA] vaddr={:#x}", vaddr);
         if self.map_alloc(start, 0x1000,
             MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER,
             false, PageSize::Size4K).is_ok() {
@@ -627,9 +633,9 @@ impl AddrSpace {
                 let orig_flags = area.flags();
                 return area.backend().handle_page_fault(vaddr, orig_flags, &mut self.pt);
             }
-            warn!("[AUTO_VMA] VMA created but find failed at {:#x}", vaddr);
+            debug!("[AUTO_VMA] VMA created but find failed at {:#x}", vaddr);
         } else {
-            warn!("[AUTO_VMA] map_alloc failed at {:#x}", vaddr);
+            debug!("[AUTO_VMA] map_alloc failed at {:#x}", vaddr);
         }
         false
     }

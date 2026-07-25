@@ -1,7 +1,7 @@
 use axhal::{
     mem::VirtAddr,
     paging::MappingFlags,
-    trap::{PAGE_FAULT, register_trap_handler},
+    trap::{ADDRESS_ERROR, PAGE_FAULT, register_trap_handler},
 };
 use axsignal::{SignalInfo, Signo};
 use axtask::current;
@@ -70,4 +70,12 @@ fn handle_page_fault(vaddr: VirtAddr, access_flags: MappingFlags, is_user: bool)
 
     // 必须返回 true，否则 trap handler 会 panic
     true
+}
+
+/// LA64 Address Error handler: 用户态 ADE（如 proc-macro / lld 数据损坏）
+/// → 杀进程，不 panic。等效 Linux SIGBUS。
+#[register_trap_handler(ADDRESS_ERROR)]
+fn handle_address_error(badv: VirtAddr, _from_user: bool) -> bool {
+    warn!("[ADE] badv={:#x} — force exit", badv);
+    force_exit_current(139);
 }
