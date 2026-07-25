@@ -218,7 +218,10 @@ impl<M: RawMutex> FsContext<M> {
 
     /// Reads the entire contents of a file into a bytes vector.
     pub fn read(&self, path: impl AsRef<Path>) -> VfsResult<Vec<u8>> {
-        let file = self.resolve(path.as_ref())?;
+        let file = self.resolve(path.as_ref()).map_err(|e| {
+            log::warn!("[fs::read] resolve FAIL for '{}': {:?}", path.as_ref(), e);
+            e
+        })?;
         let mut buf = Vec::new();
         File::new(file, FileFlags::READ).read_to_end(&mut buf)?;
         Ok(buf)

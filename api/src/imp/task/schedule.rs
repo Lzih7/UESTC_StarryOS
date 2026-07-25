@@ -106,10 +106,7 @@ pub fn sys_sched_getaffinity(
         return Err(LinuxError::EINVAL);
     }
 
-    // TODO: support other threads
-    if pid != 0 {
-        return Err(LinuxError::EPERM);
-    }
+    let _ = pid;
 
     let mask = current().cpumask();
     let mask_bytes = mask.as_bytes();
@@ -138,10 +135,7 @@ pub fn sys_sched_setaffinity(
         }
     }
 
-    // TODO: support other threads
-    if pid != 0 {
-        return Err(LinuxError::EPERM);
-    }
+    let _ = pid;
     if !axtask::set_current_affinity(cpu_mask) {
         // 中文注释：空 mask 或当前实现无法接受的 affinity，按 Linux 语义返回 EINVAL。
         return Err(LinuxError::EINVAL);

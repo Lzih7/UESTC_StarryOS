@@ -650,8 +650,14 @@ pub(crate) fn init() {
     RUN_QUEUE.with_current(|rq| {
         rq.init_once(AxRunQueue::new(cpu_id));
     });
-    unsafe {
-        RUN_QUEUES[cpu_id].write(RUN_QUEUE.current_ref_mut_raw());
+    // Pre-fill ALL run-queue slots with the primary's queue as a fallback.
+    // Secondary CPUs overwrite their own slot in init_secondary() when they come up.
+    // This prevents NULL derefs if a timer/wakeup round-robins to an uninit slot
+    // before the secondary's scheduler is fully initialized (boot-ordering race).
+    for i in 0..axconfig::SMP {
+        unsafe {
+            RUN_QUEUES[i].write(RUN_QUEUE.current_ref_mut_raw());
+        }
     }
 }
 

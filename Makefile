@@ -4,6 +4,8 @@ LA_LIBGCC_S_SO = /opt/gcc-13.2.0-loongarch64-linux-gnu/loongarch64-linux-gnu/lib
 
 
 ARCH ?= riscv64
+SMP ?= 1
+MEM ?= 1G
 MODE ?= release
 LOG ?= off
 CASES ?=
@@ -59,10 +61,10 @@ prepare:
 	fi
 
 rv:
-	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) LTP_CASES="$(CASES)" BOOT_MODE="$(BOOT_MODE)" INIT_SH="$(INIT_SH)" $(DISK_IMG_ARG) $(MAKE) ARCH=riscv64 MODE=$(MODE) LOG=$(LOG) FEATURES="net fs" qemu
+	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) LTP_CASES="$(CASES)" BOOT_MODE="$(BOOT_MODE)" INIT_SH="$(INIT_SH)" $(DISK_IMG_ARG) $(MAKE) ARCH=riscv64 MODE=$(MODE) LOG=$(LOG) SMP=$(SMP) MEM=$(MEM) FEATURES="net fs" qemu
 
 la:
-	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) LTP_CASES="$(CASES)" BOOT_MODE="$(BOOT_MODE)" INIT_SH="$(INIT_SH)" $(DISK_IMG_ARG) $(MAKE) ARCH=loongarch64 MODE=$(MODE) LOG=$(LOG) FEATURES="net fs" qemu
+	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) LTP_CASES="$(CASES)" BOOT_MODE="$(BOOT_MODE)" INIT_SH="$(INIT_SH)" $(DISK_IMG_ARG) $(MAKE) ARCH=loongarch64 MODE=$(MODE) LOG=$(LOG) SMP=$(SMP) MEM=$(MEM) FEATURES="net fs" qemu
 
 rv_build:
 	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) LTP_CASES="$(CASES)" BOOT_MODE="$(BOOT_MODE)" INIT_SH="$(INIT_SH)" $(MAKE) ARCH=riscv64 MODE=$(MODE) LOG=$(LOG) BUS=mmio build
@@ -111,16 +113,16 @@ extra_imgs:
 	@bash ./gen_extra_imgs.sh
 
 run: prepare_disk defconfig
-	@PATH="$(PWD)/bin:$$PATH" RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) LTP_CASES="$(CASES)" BOOT_MODE="$(BOOT_MODE)" INIT_SH="$(INIT_SH)" $(DISK_IMG_ARG) $(MAKE) -C arceos ARCH=$(ARCH) MODE=$(MODE) LOG=$(LOG) FEATURES="$(FEATURES)" $(QEMU_ARGS) run
+	@PATH="$(PWD)/bin:$$PATH" RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) LTP_CASES="$(CASES)" BOOT_MODE="$(BOOT_MODE)" INIT_SH="$(INIT_SH)" $(DISK_IMG_ARG) $(MAKE) -C arceos ARCH=$(ARCH) MODE=$(MODE) LOG=$(LOG) SMP=$(SMP) MEM=$(MEM) FEATURES="$(FEATURES)" $(QEMU_ARGS) run
 
 qemu: prepare_disk defconfig
-	@PATH="$(PWD)/bin:$$PATH" RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) LTP_CASES="$(CASES)" BOOT_MODE="$(BOOT_MODE)" INIT_SH="$(INIT_SH)" $(DISK_IMG_ARG) $(MAKE) -C arceos ARCH=$(ARCH) MODE=$(MODE) LOG=$(LOG) FEATURES="$(FEATURES)" $(QEMU_ARGS) run
+	@PATH="$(PWD)/bin:$$PATH" RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) LTP_CASES="$(CASES)" BOOT_MODE="$(BOOT_MODE)" INIT_SH="$(INIT_SH)" $(DISK_IMG_ARG) $(MAKE) -C arceos ARCH=$(ARCH) MODE=$(MODE) LOG=$(LOG) SMP=$(SMP) MEM=$(MEM) FEATURES="$(FEATURES)" $(QEMU_ARGS) run
 
 build justrun debug disasm: prepare defconfig
 	@PATH="$(PWD)/bin:$$PATH" BOOT_MODE="$(BOOT_MODE)" INIT_SH="$(INIT_SH)" $(MAKE) -C arceos $@
 
 defconfig: prepare
-	@PATH="$(PWD)/bin:$$PATH" $(MAKE) -C arceos $@
+	@PATH="$(PWD)/bin:$$PATH" $(MAKE) -C arceos ARCH=$(ARCH) SMP=$(SMP) MEM=$(MEM) $@
 
 clean:
 	@rm -f ./kernel-rv ./kernel-la

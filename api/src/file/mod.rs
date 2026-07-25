@@ -1,4 +1,5 @@
 mod fs;
+mod eventfd;
 mod net;
 mod pipe;
 mod stdio;
@@ -21,6 +22,7 @@ use spin::RwLock;
 use starry_core::{resources::AX_FILE_LIMIT, task::StarryTaskExt, vfs::Device};
 
 pub use self::{
+    eventfd::EventFd,
     fs::{
         Directory, File, ResolveAtResult, metadata_to_kstat, register_special_file_rdev, resolve_at,
         with_fs,

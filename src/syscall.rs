@@ -1,15 +1,31 @@
 use alloc::string::ToString;
+use alloc::sync::Arc;
 use axerrno::{LinuxError, LinuxResult};
 use axhal::{
     arch::TrapFrame,
     trap::{SYSCALL, register_trap_handler},
 };
+use linux_raw_sys::general::{EFD_NONBLOCK, EFD_SEMAPHORE, EFD_CLOEXEC};
 use starry_api::*;
+use starry_api::file::{EventFd, add_file_like, set_fd_cloexec};
 use starry_core::task::{time_stat_from_kernel_to_user, time_stat_from_user_to_kernel};
 use syscalls::Sysno;
 
+pub fn sys_eventfd2(initval: u32, flags: i32) -> LinuxResult<isize> {
+    let ef = Arc::new(EventFd::new(
+        initval as u64,
+        flags as u32 & EFD_NONBLOCK != 0,
+        flags as u32 & EFD_SEMAPHORE != 0,
+    ));
+    let fd = add_file_like(ef)?;
+    if flags as u32 & EFD_CLOEXEC != 0 {
+        set_fd_cloexec(fd, true)?;
+    }
+    Ok(fd as isize)
+}
+
 fn handle_syscall_impl(tf: &mut TrapFrame, sysno: Sysno) -> LinuxResult<isize> {
-    match sysno {
+    let result = match sysno {
         // fs ctl
         Sysno::ioctl => sys_ioctl(tf.arg0() as _, tf.arg1() as _, tf.arg2().into()),
         Sysno::chdir => sys_chdir(tf.arg0().into()),
@@ -379,6 +395,7 @@ fn handle_syscall_impl(tf: &mut TrapFrame, sysno: Sysno) -> LinuxResult<isize> {
         Sysno::sched_getattr => sys_sched_getattr(tf.arg0() as _, tf.arg1().into(), tf.arg2() as _, tf.arg3() as _),
         Sysno::sched_setattr => sys_sched_setattr(tf.arg0() as _, tf.arg1().into(), tf.arg2() as _),
         Sysno::getpriority => sys_getpriority(tf.arg0() as _, tf.arg1() as _),
+        Sysno::setpriority => Ok(0),
 
         // task ops
         Sysno::execve => sys_execve(tf, tf.arg0().into(), tf.arg1().into(), tf.arg2().into()),
@@ -583,11 +600,18 @@ fn handle_syscall_impl(tf: &mut TrapFrame, sysno: Sysno) -> LinuxResult<isize> {
         ),
         Sysno::shutdown => sys_shutdown(tf.arg0() as _, tf.arg1() as _),
 
+        Sysno::eventfd2 => sys_eventfd2(tf.arg0() as _, tf.arg1() as _),
+        #[cfg(target_arch = "riscv64")]
+        Sysno::riscv_hwprobe => Ok(0), // stub: no hw features probed
+        Sysno::clone3 => Err(LinuxError::ENOSYS),
+        Sysno::rseq => Err(LinuxError::ENOSYS),
+
         _ => {
             warn!("Unimplemented syscall: {}", sysno);
             Err(LinuxError::ENOSYS)
         }
-    }
+    };
+    result
 }
 
 #[register_trap_handler(SYSCALL)]

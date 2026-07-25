@@ -264,7 +264,6 @@ dependencies = [
 [[package]]
 name = "axfs-ng-vfs"
 version = "0.1.0"
-source = "git+https://github.com/Starry-Mix-THU/axfs-ng-vfs?rev=0247038#0247038deef8e6c8a466a67689bcad66ca7a28e0"
 dependencies = [
  "axerrno",
  "bitflags 2.9.0",
@@ -1414,6 +1413,7 @@ dependencies = [
  "axfs-ng",
  "axfs-ng-vfs",
  "axhal",
+ "axio",
  "axlog",
  "axprocess",
  "axruntime",

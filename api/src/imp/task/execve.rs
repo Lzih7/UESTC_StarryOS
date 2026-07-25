@@ -75,7 +75,23 @@ pub fn sys_execve(
         return Err(LinuxError::EAGAIN);
     }
 
-    let metadata = FS_CONTEXT.lock().resolve(path.as_str())?.metadata()?;
+    let metadata = {
+        let resolve_result = FS_CONTEXT.lock().resolve(path.as_str());
+        match resolve_result {
+            Ok(loc) => loc.metadata(),
+            Err(LinuxError::ENOENT) => {
+                // LA64 上 ext4 write-back 缓存的目录块可能被 fork 页表分配覆盖，
+                // sync 落盘后重试一次 resolve，避免误报 ENOENT。
+                // 注意：必须先 drop FS_CONTEXT 锁再 sync，否则 sync 内部会尝试获取
+                // ext4 fs 锁导致递归死锁。
+                drop(resolve_result);
+                warn!("[execve] first resolve ENOENT for '{}', syncing and retrying...", path);
+                axfs_ng::sync_all();
+                FS_CONTEXT.lock().resolve(path.as_str())?.metadata()
+            }
+            Err(e) => return Err(e),
+        }
+    }?;
     check_exec_permission(
         metadata.mode,
         metadata.uid,

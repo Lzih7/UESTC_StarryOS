@@ -163,6 +163,7 @@ fn is_epoll_target_supported(file: Arc<dyn FileLike>) -> bool {
         || any.is::<UnixSocket>()
         || any.is::<Stdin>()
         || any.is::<Stdout>()
+        || any.is::<crate::file::EventFd>()
 }
 
 fn wait_epoll(

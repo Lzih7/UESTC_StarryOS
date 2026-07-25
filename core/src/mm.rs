@@ -182,7 +182,13 @@ pub fn load_user_app(
     }
 
     let (ptr, file_key) = {
-        let loc = FS_CONTEXT.lock().resolve(path)?;
+        let loc = match FS_CONTEXT.lock().resolve(path) {
+            Ok(loc) => loc,
+            Err(e) => {
+                axlog::warn!("[load_user_app] resolve ENOENT for '{}': {:?}", path, e);
+                return Err(e.into());
+            }
+        };
         let ptr = loc.entry().as_ptr();
         // 只在 text 页缓存开启时才获取 metadata，避免非 fs_bind 场景
         // （如 lmbench）每次 exec 都额外走一次昂贵 metadata() 调用。
@@ -202,7 +208,14 @@ pub fn load_user_app(
     let elf_owner = match CACHED_ELF.read().get(&ptr) {
         Some(elf) => Ok(elf.clone()),
         None => {
-            let file_data = FS_CONTEXT.lock().read(path)?;
+            axlog::warn!("[load_user_app] CACHED_ELF miss for '{}', calling read", path);
+            let file_data = match FS_CONTEXT.lock().read(path) {
+                Ok(data) => data,
+                Err(e) => {
+                    axlog::warn!("[load_user_app] read FAIL for '{}': err={:?}", path, e);
+                    return Err(e.into());
+                }
+            };
             if file_data.starts_with(b"#!") {
                 let head = &file_data[2..file_data.len().min(256)];
                 let pos = head.iter().position(|c| *c == b'\n').unwrap_or(head.len());

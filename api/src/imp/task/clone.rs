@@ -100,6 +100,9 @@ pub fn sys_clone(
     tls: usize,
     #[cfg(not(any(target_arch = "x86_64", target_arch = "loongarch64")))] child_tid: usize,
 ) -> LinuxResult<isize> {
+    warn!("[sys_clone] fork start: flags={:#x}, stack={:#x}, pid={}",
+        flags, stack, current().id().as_u64());
+
     // 预判式回收：fork 频繁时主动释放 tmpfs 避免 OOM
     let n = FORK_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     if n % FORK_RECLAIM_INTERVAL == 0 {
