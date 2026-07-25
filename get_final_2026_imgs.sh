@@ -13,7 +13,8 @@ FORCE="${FORCE:-0}"
 IMG_DIR="${ROOT_DIR}/arceos"
 mkdir -p "${IMG_DIR}"
 
-for arch in rv la; do
+# // la 
+for arch in rv; do
 	img="${IMG_DIR}/sdcard-${arch}-pub.img"
 	gz="${ROOT_DIR}/sdcard-${arch}-pub.img.gz"
 

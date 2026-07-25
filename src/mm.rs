@@ -61,26 +61,13 @@ fn handle_page_fault(vaddr: VirtAddr, access_flags: MappingFlags, is_user: bool)
 
     if !handle_user_page_fault(ext, vaddr, access_flags) {
         let tid = curr.id().as_u64();
-        let va = vaddr.as_usize() as u64;
-        let prev_tid = LAST_SEGV_TID.swap(tid, Ordering::Relaxed);
-        let prev_va = LAST_SEGV_VADDR.swap(va, Ordering::Relaxed);
-        // 同一线程、同一 vaddr 连续触发 → SIGSEGV 死循环，直接终止进程
-        if tid == prev_tid && va == prev_va && va != 0 {
-            warn!("SIGSEGV loop: pid={}, vaddr={:#x}, force kill",
-                ext.thread.process().pid(), va);
-            force_exit_current(139);
-        } else {
-            warn!(
-                "segmentation fault: task_id={}, tid={}, pid={}, fault_vaddr={:#x}",
-                tid, ext.thread.tid(), ext.thread.process().pid(), va
-            );
-            send_signal_process(
-                ext.thread.process(),
-                SignalInfo::new(Signo::SIGSEGV, SI_KERNEL as _),
-            )
-            .expect("Failed to send SIGSEGV");
-        }
+        let pid = ext.thread.process().pid();
+        warn!("[PF_FAIL] pid={} tid={} vaddr={:#x} flags={:?}", pid, tid, vaddr.as_usize(), access_flags);
+        // 无法处理的页错误 → 直接杀进程，避免无限重试。
+        // 不能在 user 态发 SIGSEGV——进程可能已经在信号处理中，传回去也是死循环。
+        force_exit_current(139);
     }
 
+    // 必须返回 true，否则 trap handler 会 panic
     true
 }

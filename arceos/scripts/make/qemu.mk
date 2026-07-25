@@ -46,9 +46,16 @@ qemu_args-loongarch64 := \
 
 qemu_args-y := -m $(MEM) -smp $(SMP) $(qemu_args-$(ARCH))
 
+# SNAPSHOT=y 时磁盘写入进临时文件，镜像本体永不被修改（防止 guest 异常退出损坏 ext4）
+ifeq ($(SNAPSHOT), y)
+  disk_snapshot := ,snapshot=on
+else
+  disk_snapshot :=
+endif
+
 qemu_args-$(BLK) += \
   -device virtio-blk-$(vdev-suffix),drive=disk0 \
-  -drive id=disk0,if=none,format=raw,file=$(DISK_IMG)
+  -drive id=disk0,if=none,format=raw,file=$(DISK_IMG)$(disk_snapshot)
 
 qemu_args-$(NET) += \
   -device virtio-net-$(vdev-suffix),netdev=net0

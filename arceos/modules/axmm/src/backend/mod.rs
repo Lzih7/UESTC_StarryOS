@@ -2,7 +2,7 @@
 
 use core::ops::Deref;
 
-use ::alloc::{sync::Arc, vec::Vec};
+use ::alloc::{boxed::Box, sync::Arc, vec::Vec};
 use axhal::paging::{MappingFlags, PageSize, PageTable};
 use memory_addr::{PhysAddr, VirtAddr};
 use memory_set::MappingBackend;
@@ -34,6 +34,13 @@ impl Drop for SharedPages {
         }
     }
 }
+
+/// Callback to fill a newly allocated page with data (e.g., from a file).
+///
+/// Called during page fault handling for `Alloc`-backed mappings that have
+/// a file backing. The callback receives the faulting virtual address and a
+/// mutable slice representing the page content to fill.
+pub type PageFiller = Arc<dyn Fn(VirtAddr, &mut [u8]) + Send + Sync>;
 
 /// A unified enum type for different memory mapping backends.
 ///
@@ -67,6 +74,9 @@ pub enum Backend {
         populate: bool,
         /// Alignment parameters for the starting address and memory range.
         align: PageSize,
+        /// Optional callback to fill newly allocated pages with data
+        /// (e.g., from a file). If `None`, pages are zero-filled.
+        page_filler: Option<PageFiller>,
     },
     Shared {
         pages: Arc<SharedPages>,
@@ -83,7 +93,7 @@ impl MappingBackend for Backend {
                 pa_va_offset,
                 align: _,
             } => Self::map_linear(start, size, flags, pt, pa_va_offset),
-            Self::Alloc { populate, align } => {
+            Self::Alloc { populate, align, .. } => {
                 Self::map_alloc(start, size, flags, pt, populate, align)
             }
             Self::Shared { ref pages } => Self::map_shared(start, pages, flags, pt),
@@ -96,7 +106,7 @@ impl MappingBackend for Backend {
                 pa_va_offset,
                 align: _,
             } => Self::unmap_linear(start, size, pt, pa_va_offset),
-            Self::Alloc { populate, align } => Self::unmap_alloc(start, size, pt, populate, align),
+            Self::Alloc { populate, align, .. } => Self::unmap_alloc(start, size, pt, populate, align),
             Self::Shared { ref pages } => Self::unmap_shared(start, pages, pt),
         }
     }
@@ -124,9 +134,14 @@ impl Backend {
     ) -> bool {
         match *self {
             // Linear & shared mappings should not trigger page faults.
-            Self::Linear { .. } | Self::Shared { .. } => false,
-            Self::Alloc { populate, align } => {
-                Self::handle_page_fault_alloc(vaddr, orig_flags, page_table, populate, align)
+            Self::Linear { .. } | Self::Shared { .. } => {
+                if vaddr.as_usize() > 0x40000000 {
+                    warn!("[PF_BAD_BACKEND] vaddr={:#x} backend=Linear/Shared", vaddr);
+                }
+                false
+            }
+            Self::Alloc { populate, align, ref page_filler } => {
+                Self::handle_page_fault_alloc(vaddr, orig_flags, page_table, populate, align, page_filler.as_ref())
             }
         }
     }

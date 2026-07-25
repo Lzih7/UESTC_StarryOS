@@ -129,7 +129,7 @@ clean:
 	@PATH="$(PWD)/bin:$$PATH" $(MAKE) -C arceos clean
 
 docker:
-	docker run --rm -it --platform linux/amd64 -v .:/code --entrypoint bash -w /code --privileged $(DOCKER) -lc 'export PATH=/code/bin:$$PATH; exec bash'
+	docker run --rm -it --platform linux/amd64 -v .:/code --entrypoint bash -w /code --privileged --shm-size=16g $(DOCKER) -lc 'export PATH=/code/bin:$$PATH; exec bash'
 
 get_auto_test_img:
 	@for arch in rv la; do \

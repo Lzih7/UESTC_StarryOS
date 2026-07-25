@@ -135,7 +135,8 @@ pub fn sys_socketpair(
     if proto != 0 {
         return Err(LinuxError::EPROTONOSUPPORT);
     }
-    if ty != SOCK_STREAM {
+    // SOCK_SEQPACKET = 5 not in linux_raw_sys
+    if ty != SOCK_STREAM && ty != SOCK_DGRAM && ty != 5 {
         return Err(LinuxError::EOPNOTSUPP);
     }
 

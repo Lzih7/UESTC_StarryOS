@@ -86,13 +86,12 @@ const CACHED_ELFS: &[&str] = &[
     "/glibc/busybox",
     "/musl/lib/libc.so",
     "/glibc/lib/ld-linux-riscv64-lp64d.so.1",
-    // 中文注释：glibc libc.so.6 约 2MB，每次 fork+exec 时 ld-linux
-    // 都要重新 open+read+mmap 它。启动时预读进内核缓冲区可以避免
-    // 测试期间反复从 ext4 磁盘读取，显著降低 glibc 测例的冷启动开销。
     "/glibc/lib/libc.so.6",
     "/glibc/lib/libm.so.6",
     "/glibc/lib/libgcc_s.so.1",
+    "/bin/bash",
 ];
+
 
 /// 预缓存 ELF 文件列表（loongarch64 架构）
 ///
@@ -121,6 +120,10 @@ const EMBEDDED_LIBGCC_S_SO: &[u8] = include_bytes!(
 const EMBEDDED_LIBGCC_S_SO: &[u8] = &[];
 
 fn ensure_libgcc_runtime() {
+    // 2026-init.sh 走 ext4 原版 libgcc_s.so.1，不需要内核嵌入的
+    if option_env!("INIT_SH") == Some("2026-init.sh") {
+        return;
+    }
     // 中文注释：评测盘是系统提供的，不能直接修改；
     // 这里把当前架构的 `libgcc_s.so.1` 编进内核，并在 rootfs 挂好后立刻落盘。
     let fs = FS_CONTEXT.lock();
@@ -152,7 +155,7 @@ fn ensure_libgcc_runtime() {
 
 fn build_init_script() -> (&'static str, String) {
     match option_env!("INIT_SH") {
-        Some("2026-init.sh") => ("/bin/busybox", include_str!("2026-init.sh").to_string()),
+        Some("2026-init.sh") => ("/musl/busybox", include_str!("2026-init.sh").to_string()),
         Some(init_sh) if !init_sh.is_empty() && init_sh != "init.sh" => {
             warn!("unknown INIT_SH={init_sh}, fallback to contest init.sh");
             (
@@ -205,6 +208,47 @@ fn main() {
     ensure_libgcc_runtime();
 
     // -------------------------------------------------------------------------
+    // 步骤 2.5：2026-init.sh 场景下，内核阶段确保 ld.so 就绪
+    // -------------------------------------------------------------------------
+    // 跨文件系统 symlink（ext4 /lib → tmpfs /tmp/lib）在 VFS 层可能
+    // 解析失败。直接把 ld.so 复制到 /lib/ 下作为普通文件更可靠。
+    // 此逻辑仅在 INIT_SH=2026-init.sh 时编译，不影响原有 LTP 路径。
+    if option_env!("INIT_SH") == Some("2026-init.sh") {
+        let fs = FS_CONTEXT.lock();
+
+        if fs.metadata("/lib").is_err() {
+            fs.create_dir("/lib", NodePermission::from_bits_truncate(0o755))
+                .expect("failed to create /lib");
+        }
+
+        #[cfg(target_arch = "riscv64")]
+        let (ld_src, ld_name) = (
+            "/usr/lib/riscv64-linux-gnu/ld-linux-riscv64-lp64d.so.1",
+            "ld-linux-riscv64-lp64d.so.1",
+        );
+        #[cfg(target_arch = "loongarch64")]
+        let (ld_src, ld_name) = (
+            "/usr/lib/loongarch64-linux-gnu/ld-linux-loongarch-lp64d.so.1",
+            "ld-linux-loongarch-lp64d.so.1",
+        );
+        #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
+        let (ld_src, ld_name) = ("", "");
+
+        // 直接把 ld.so 复制到 /lib/ 下（普通文件，不依赖 symlink）。
+        // 先 unlink 旧的残废 symlink（如果有），再 write 普通文件。
+        let ld_dst = alloc::format!("/lib/{ld_name}");
+        if !ld_src.is_empty() {
+            // 删除旧的残废 symlink（如果有），忽略错误
+            let _ = fs.remove_file(&ld_dst);
+            let data = fs.read(ld_src)
+                .unwrap_or_else(|e| panic!("failed to read ld.so from {ld_src}: {e:?}"));
+            fs.write(&ld_dst, &data)
+                .unwrap_or_else(|e| panic!("failed to write ld.so to {ld_dst}: {e:?}"));
+            warn!("[kernel] installed ld.so: {ld_dst} ({} bytes)", data.len());
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // 步骤 3：设置环境变量
     // -------------------------------------------------------------------------
     // 设置传给 init.sh 的环境变量。
@@ -249,13 +293,18 @@ fn main() {
     // -------------------------------------------------------------------------
     // 将常用 ELF 文件解析结果缓存到内存。
     // 避免每次执行 busybox/sh 时重新解析 ELF 头，加速启动。
+    warn!("pre-warming {} ELF files...", CACHED_ELFS.len());
+    let pw_t0 = axhal::time::wall_time_nanos();
     for elf in CACHED_ELFS {
+        warn!("  caching: {elf}");
         // 中文注释：这里的预缓存只是启动优化，个别文件缺失不应该直接把整机拉死。
         // 特别是不同测试盘的布局略有差异时，先打印告警并继续进入真正的功能测试。
         if let Err(err) = insert_elf_cache(elf) {
-            warn!("skip elf cache for {elf}: {:?}", err);
+            warn!("    skip: {elf}: {:?}", err);
         }
     }
+    let pw_t1 = axhal::time::wall_time_nanos();
+    warn!("pre-warm done in {:.2}s", (pw_t1 - pw_t0) as f64 / 1_000_000_000.0);
 
     // -------------------------------------------------------------------------
     // 步骤 6：执行 init 脚本
@@ -271,12 +320,9 @@ fn main() {
     } else {
         init_runner
     };
-    let exit_code = if option_env!("INIT_SH") == Some("2026-init.sh") && busybox_path == "/bin/busybox" {
-        // 中文注释：2025 路线需要先跑一小段初始化脚本，补 `/etc/resolv.conf`
-        // 等最基本的用户态环境，然后再 `exec sh -i` 进入交互 shell。
-        // 这里不能像之前那样直接跳进交互 shell，否则脚本内容根本不会执行。
-        info!("Running 2025 init script via /bin/busybox");
-        let args = ["/bin/busybox", "sh", "-c", init.as_str()]
+    let exit_code = if option_env!("INIT_SH") == Some("2026-init.sh") {
+        warn!("Running 2026 init script via {}", init_runner);
+        let args = [init_runner, "sh", "-c", init.as_str()]
             .map(|s| s.to_string())
             .to_vec();
         entry::run_user_app(&args, &envs)

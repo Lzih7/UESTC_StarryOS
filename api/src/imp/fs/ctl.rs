@@ -167,7 +167,7 @@ pub fn sys_ioctl(fd: i32, op: usize, argp: UserPtr<c_void>) -> LinuxResult<isize
                 *argp.cast::<i32>().get_as_mut()? = pipe.available_read_len() as i32;
                 return Ok(0);
             }
-            _ => return Err(LinuxError::ENOTTY),
+            _ => return Ok(0),
         }
     }
 
@@ -1148,9 +1148,9 @@ pub fn sys_renameat2(
 ) -> LinuxResult<isize> {
     let old_path = old_path.get_as_str()?;
     let new_path = new_path.get_as_str()?;
-    debug!(
-        "sys_renameat2 <= old_dirfd: {}, old_path: {:?}, new_dirfd: {}, new_path: {}, flags: {}",
-        old_dirfd, old_path, new_dirfd, new_path, flags
+    warn!(
+        "[rename] {} -> {}",
+        old_path, new_path
     );
 
     let (old_dir, old_name) = with_fs(old_dirfd, |fs| fs.resolve_parent(Path::new(old_path)))?;

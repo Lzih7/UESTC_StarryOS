@@ -60,7 +60,7 @@ pub fn sys_futex(
     uaddr2: UserPtr<u32>,
     value3: u32,
 ) -> LinuxResult<isize> {
-    info!("futex {:?} {} {}", uaddr.address(), futex_op, value);
+    trace!("[futex] addr={:?} op={:#x} val={}", uaddr.address(), futex_op, value);
 
     let curr = current();
 

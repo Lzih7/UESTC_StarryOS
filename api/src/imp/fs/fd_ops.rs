@@ -6,7 +6,8 @@ use axfs_ng_vfs::{MetadataUpdate, NodePermission, NodeType, path::Path};
 use axsync::RawMutex;
 use linux_raw_sys::general::{
     __kernel_mode_t, flock, AT_FDCWD, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_GETLK,
-    F_GETPIPE_SZ, F_SETFD, F_SETFL, F_SETLEASE, F_SETPIPE_SZ, F_UNLCK, FD_CLOEXEC, O_APPEND,
+    F_GETPIPE_SZ, F_SETFD, F_SETFL, F_SETLK, F_SETLKW, F_SETLEASE, F_SETOWN, F_GETOWN,
+    F_SETPIPE_SZ, F_UNLCK, FD_CLOEXEC, O_APPEND,
     O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOATIME, O_NOFOLLOW, O_NONBLOCK,
     O_PATH, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
 };
@@ -160,6 +161,13 @@ pub fn sys_openat(
             Ok(loc) => {
                 if flags_u32 & O_NOFOLLOW != 0 && loc.node_type() == NodeType::Symlink {
                     return Err(LinuxError::ELOOP);
+                }
+
+                // 追踪文件打开：仅对普通文件记录 fs 类型，方便排查启动性能。
+                // 目录/symlink/fifo/socket 等不记录，减少噪音。
+                if loc.is_file() {
+                    let fs_name = loc.filesystem().name();
+                    trace!("[FILE_OPEN] '{}'  fs={}", path, fs_name);
                 }
 
                 let meta = loc.metadata()?;
@@ -400,6 +408,18 @@ pub fn sys_fcntl(fd: c_int, cmd: c_int, arg: usize) -> LinuxResult<isize> {
             // 中文注释：当前未实现 file lease 语义，先按 LTP `fcntl27`
             // 的期望返回 EAGAIN，避免把未支持能力误报为成功。
             Err(LinuxError::EAGAIN)
+        }
+        F_SETLK | F_SETLKW => {
+            // cargo/rustc 频繁用 POSIX 文件锁（F_SETLK/F_SETLKW）锁
+            // registry cache。内核未实现真正的 record lock，
+            // 这里直接返回成功（无冲突），让程序继续。
+            get_file_like(fd)?;
+            Ok(0)
+        }
+        F_SETOWN | F_GETOWN => {
+            // SIGIO 相关，内核不支持 SIGIO，返回成功即可。
+            get_file_like(fd)?;
+            Ok(0)
         }
         _ => {
             warn!("unsupported fcntl parameters: cmd: {}", cmd);

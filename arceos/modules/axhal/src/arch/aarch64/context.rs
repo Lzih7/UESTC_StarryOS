@@ -108,6 +108,9 @@ impl TrapFrame {
         self.r[0] = r0 as _;
     }
 
+    /// Zero args for fork/vfork child.
+    pub const fn zero_args(&mut self) {}
+
     /// Sets the return address.
     pub const fn set_ra(&mut self, lr: usize) {
         self.r[30] = lr as _;
@@ -137,7 +140,7 @@ impl UspaceContext {
 
     /// Creates a new context with the given entry point, user stack pointer,
     /// and the argument.
-    pub fn new(entry: usize, ustack_top: VirtAddr, arg0: usize) -> Self {
+    pub fn new(entry: usize, ustack_top: VirtAddr, arg0: usize, _tp: usize) -> Self {
         use aarch64_cpu::registers::SPSR_EL1;
         let mut regs = [0; 31];
         regs[0] = arg0 as _;

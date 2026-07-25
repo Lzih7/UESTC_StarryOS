@@ -485,6 +485,15 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
         SimpleFile::new(fs.clone(), || Ok("hwpoison_inject 0 0 - Live 0x0\n")),
     );
     root.add("meminfo", SimpleFile::new(fs.clone(), || Ok(DUMMY_MEMINFO)));
+    // /proc/uptime — 返回真实的 wall time（秒）和 idle time（0）。
+    // BuildStorm 用它做编译计时（T0/T1 = cut -d' ' -f1 /proc/uptime）。
+    root.add(
+        "uptime",
+        SimpleFile::new(fs.clone(), || {
+            let secs = axhal::time::wall_time_nanos() as f64 / 1_000_000_000.0;
+            Ok(format!("{:.2} 0.00\n", secs))
+        }),
+    );
     root.add(
         "meminfo2",
         SimpleFile::new(fs.clone(), || {

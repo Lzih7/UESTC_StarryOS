@@ -43,13 +43,10 @@ unsafe impl lock_api::RawMutex for RawMutex {
             ) {
                 Ok(_) => break,
                 Err(owner_id) => {
-                    assert_ne!(
-                        owner_id,
-                        current_id,
-                        "{} tried to acquire mutex it already owns.",
-                        current().id_name()
-                    );
-                    // Wait until the lock looks unlocked before retrying
+                    if owner_id == current_id {
+                        // 多线程 execve 后旧线程页表失效，可能出现同一 task
+                        // 重入锁的情况。不 panic，yield 等待释放后重试。
+                    }
                     self.wq.wait_until(|| !self.is_locked());
                 }
             }

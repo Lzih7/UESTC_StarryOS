@@ -265,12 +265,15 @@ pub(crate) struct WritebackGuard {
 }
 impl WritebackGuard {
     pub fn new(bdev: *mut ext4_blockdev) -> Self {
-        unsafe { ext4_block_cache_write_back(bdev, 1) };
+        // LA64 调试：暂时禁用 write-back，排查目录项丢失。
+        // unsafe { ext4_block_cache_write_back(bdev, 1) };
         Self { bdev }
     }
 }
 impl Drop for WritebackGuard {
     fn drop(&mut self) {
-        unsafe { ext4_block_cache_write_back(self.bdev, 0) };
+        // LA64 调试：暂时禁用 write-back。
+        // unsafe { ext4_block_cache_write_back(self.bdev, 0) };
+        let _ = self.bdev;
     }
 }

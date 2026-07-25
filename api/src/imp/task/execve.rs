@@ -5,7 +5,7 @@ use axerrno::{LinuxError, LinuxResult};
 use axfs_ng::FS_CONTEXT;
 use axfs_ng_vfs::NodePermission;
 use axhal::arch::TrapFrame;
-use axtask::current;
+use axtask::{current, yield_now};
 use starry_core::{
     mm::{copy_from_kernel, load_user_app, map_trampoline, new_user_aspace_empty},
     task::StarryTaskExt,
@@ -54,6 +54,7 @@ pub fn sys_execve(
     envp: UserConstPtr<UserConstPtr<c_char>>,
 ) -> LinuxResult<isize> {
     let path = path.get_as_str()?.to_string();
+    trace!("[execve] path='{}'", path);
 
     let args = nullable!(argv.get_as_null_terminated())?
         .unwrap_or(&[])
@@ -70,9 +71,26 @@ pub fn sys_execve(
     let ext = StarryTaskExt::of(&curr);
 
     if ext.thread.process().threads().len() > 1 {
-        // TODO: handle multi-thread case
-        error!("sys_execve: multi-thread not supported");
-        return Err(LinuxError::EAGAIN);
+        let process = ext.thread.process().clone();
+        let my_tid = ext.thread.tid();
+        let n = process.threads().len();
+        // 逐个通知其他线程退出（从线程组移除，防止 execve 后它们争抢锁）
+        for thread in process.threads() {
+            if thread.tid() != my_tid {
+                thread.exit(0);
+            }
+        }
+        // yield 等待它们实际停止执行（它们的下一条指令 fault → SIGSEGV → kill）
+        let mut yield_count = 0;
+        while process.threads().len() > 1 && yield_count < 1000 {
+            yield_now();
+            yield_count += 1;
+        }
+        warn!(
+            "sys_execve: de-threaded {} of {} threads, proceeding",
+            n - process.threads().len(),
+            n
+        );
     }
 
     let metadata = {
@@ -80,12 +98,12 @@ pub fn sys_execve(
         match resolve_result {
             Ok(loc) => loc.metadata(),
             Err(LinuxError::ENOENT) => {
-                // LA64 上 ext4 write-back 缓存的目录块可能被 fork 页表分配覆盖，
+                // ext4 write-back 缓存的目录块可能被 fork 页表分配覆盖，
                 // sync 落盘后重试一次 resolve，避免误报 ENOENT。
                 // 注意：必须先 drop FS_CONTEXT 锁再 sync，否则 sync 内部会尝试获取
                 // ext4 fs 锁导致递归死锁。
                 drop(resolve_result);
-                warn!("[execve] first resolve ENOENT for '{}', syncing and retrying...", path);
+                trace!("[execve] first resolve ENOENT for '{}', syncing and retrying...", path);
                 axfs_ng::sync_all();
                 FS_CONTEXT.lock().resolve(path.as_str())?.metadata()
             }
@@ -105,7 +123,7 @@ pub fn sys_execve(
     let mut new_aspace = new_user_aspace_empty()?;
     copy_from_kernel(&mut new_aspace)?;
     map_trampoline(&mut new_aspace)?;
-    let (entry_point, user_stack_base) =
+    let (entry_point, user_stack_base, _tp) =
         load_user_app(&mut new_aspace, Some(&path), &args, &envs).map_err(|err| {
             error!("Failed to load app {path}: {err:?}");
             err
@@ -130,7 +148,10 @@ pub fn sys_execve(
     let name = path
         .rsplit_once('/')
         .map_or(path.as_str(), |(_, name)| name);
-    let exec_path = path.clone();
+    let exec_path = FS_CONTEXT.lock().resolve(&path)
+        .and_then(|loc| loc.absolute_path())
+        .map(|p| p.to_string())
+        .unwrap_or_else(|_| path.clone());
     curr.set_name(name);
     *ext.process_data().exe_path.write() = exec_path;
 
@@ -150,13 +171,27 @@ pub fn sys_execve(
         // 中文注释：LoongArch 的 `execve()` 不能继续复用旧 TrapFrame 里的用户寄存器。
         // 否则新程序会带着上一次 syscall 的参数寄存器和旧线程状态进入 `_start`，
         // 在 musl/busybox 的早期启动阶段就可能把局部变量和算术状态读坏。
-        let clean_tf = *axhal::arch::UspaceContext::new(entry_point.as_usize(), user_stack_base, 0);
+        let clean_tf = *axhal::arch::UspaceContext::new(entry_point.as_usize(), user_stack_base, 0, 0);
         *tf = clean_tf;
     }
     #[cfg(not(target_arch = "loongarch64"))]
     {
-        tf.set_ip(entry_point.as_usize());
-        tf.set_sp(user_stack_base.as_usize());
+        // 中文注释：RISC-V 的 `execve()` 同样必须用干净的 TrapFrame。
+        // 旧实现只设置 ip/sp/tp，保留了 a0-a7/ra/gp 等寄存器，导致：
+        //   - 从 init 继承的 a0=2333(arg0) 残留到 fork 后的子进程
+        //   - 子进程执行间接跳转 `jr a4`(a4=2333=0x91d) → 跳到 0x91c & ~1 = 0x91c
+        //   - 触发 InstructionPageFault (fault_vaddr=0x91c)
+        // 用 clean_tf 完全替换，确保新程序从干净的寄存器状态启动。
+        *tf = *axhal::arch::UspaceContext::new(
+            entry_point.as_usize(),
+            user_stack_base,
+            0,
+            _tp,
+        );
     }
+    debug!(
+        "[execve ok] path='{}' entry={:#x} sp={:#x} tp={:#x}",
+        path, entry_point.as_usize(), user_stack_base.as_usize(), _tp
+    );
     Ok(0)
 }

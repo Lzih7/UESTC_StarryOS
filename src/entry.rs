@@ -27,10 +27,10 @@ pub fn run_user_app(args: &[String], envs: &[String]) -> Option<i32> {
         .name()
         .to_owned();
 
-    let (entry_vaddr, ustack_top) = load_user_app(&mut uspace, None, args, envs)
+    let (entry_vaddr, ustack_top, tp) = load_user_app(&mut uspace, None, args, envs)
         .unwrap_or_else(|e| panic!("Failed to load user app: {}", e));
 
-    let uctx = UspaceContext::new(entry_vaddr.into(), ustack_top, 2333);
+    let uctx = UspaceContext::new(entry_vaddr.into(), ustack_top, 2333, tp);
 
     let mut task = new_user_task(&name, uctx, None);
     task.ctx_mut().set_page_table_root(uspace.page_table_root());

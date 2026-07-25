@@ -143,7 +143,10 @@ impl<M: RawMutex> FsContext<M> {
                     dir = self.root_dir.clone();
                 }
                 Component::Normal(name) => {
-                    dir = self.lookup(&dir, name, follow_count)?;
+                    dir = self.lookup(&dir, name, follow_count).map_err(|e| {
+                        log::debug!("[VFS_LOOKUP_FAIL] name='{}' parent='{}' err={:?}", name, dir.name(), e);
+                        e
+                    })?;
                 }
             }
         }

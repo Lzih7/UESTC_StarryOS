@@ -124,11 +124,11 @@ extern "C" {
 #endif
 
 /**@brief   Cache size of block device.
- * 原值 8 太小：write-back=1 下脏块不自动刷盘，lat_fs 这类高频创建/删除
- * 会很快弄脏 >8 个不同元数据块（目录块、inode 位图、inode 表、组描述符、
- * 超级块…），cache 满后无法淘汰，creat 卡死。调大到 64 给元数据足够余量。 */
+ * BuildStorm 需要 rustc/cargo（~80MB）+ libc.so.6(~2MB) + ld-linux + 大量源码。
+ * 64 个缓冲(256KB) 远远不够——每次 execve 都要从 15GB ext4 重新读取代码页和
+ * 共享库。调大到 1024 (4MB) 让共享库和热点代码留在 RAM，避免反复磁盘 I/O。 */
 #ifndef CONFIG_BLOCK_DEV_CACHE_SIZE
-#define CONFIG_BLOCK_DEV_CACHE_SIZE 64
+#define CONFIG_BLOCK_DEV_CACHE_SIZE 1024
 #endif
 
 

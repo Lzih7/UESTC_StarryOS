@@ -180,11 +180,12 @@ pub fn sys_readv(fd: i32, iov: UserPtr<iovec>, iovcnt: usize) -> LinuxResult<isi
 /// Return the written size if success.
 pub fn sys_write(fd: i32, buf: UserConstPtr<u8>, len: usize) -> LinuxResult<isize> {
     if len == 0 {
-        // 中文注释：Linux 允许 `write(fd, NULL, 0)` 直接成功返回 0，
-        // 不能因为空指针去提前做用户内存访问检查。
         return Ok(0);
     }
     let buf = buf.get_as_slice(len)?;
+    if len >= 4096 {
+        trace!("[WRITE] fd={} len={}", fd, len);
+    }
     debug!(
         "sys_write <= fd: {}, buf: {:p}, len: {}",
         fd,
@@ -215,7 +216,11 @@ pub fn sys_write(fd: i32, buf: UserConstPtr<u8>, len: usize) -> LinuxResult<isiz
         }
     }
     
-    Ok(get_file_like(fd)?.write(buf)? as _)
+    let result = get_file_like(fd)?.write(buf);
+    if result.is_err() {
+        trace!("[WRITE_FAIL] fd={} len={} err={:?}", fd, len, result);
+    }
+    Ok(result? as _)
 }
 
 pub fn sys_writev(fd: i32, iov: UserConstPtr<iovec>, iovcnt: usize) -> LinuxResult<isize> {
