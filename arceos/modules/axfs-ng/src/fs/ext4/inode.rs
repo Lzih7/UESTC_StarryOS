@@ -116,7 +116,8 @@ impl<M: RawMutex + Send + Sync + 'static> NodeOps<M> for Inode<M> {
     }
 
     fn sync(&self, _data_only: bool) -> VfsResult<()> {
-        Ok(())
+        // ext4 cache 是 fs 级的，刷一次即把整个 rootfs 的脏数据落盘。
+        self.fs.sync()
     }
 
     fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {

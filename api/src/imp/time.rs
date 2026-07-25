@@ -4,8 +4,9 @@ use axtask::current;
 use linux_raw_sys::general::{
     __kernel_clockid_t, CLOCK_BOOTTIME, CLOCK_BOOTTIME_ALARM, CLOCK_MONOTONIC,
     CLOCK_MONOTONIC_COARSE, CLOCK_MONOTONIC_RAW, CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME,
-    CLOCK_REALTIME_ALARM, CLOCK_REALTIME_COARSE, CLOCK_THREAD_CPUTIME_ID, TFD_CLOEXEC,
-    TFD_NONBLOCK, itimerval, timespec, timeval, timezone,
+    CLOCK_REALTIME_ALARM, CLOCK_REALTIME_COARSE, CLOCK_THREAD_CPUTIME_ID,
+    TFD_CLOEXEC, TFD_NONBLOCK, itimerspec, itimerval, sigevent,
+    timespec, timeval, timezone,
 };
 use starry_core::{ITimerType, task::StarryTaskExt};
 
@@ -13,6 +14,8 @@ use crate::{
     ptr::{UserConstPtr, UserPtr, nullable},
     time::TimeValueLike,
 };
+
+const SIMPLE_POSIX_TIMER_ID: i32 = 1;
 
 pub fn sys_clock_gettime(
     clock_id: __kernel_clockid_t,
@@ -169,4 +172,95 @@ pub fn sys_timerfd_create(clockid: i32, flags: i32) -> LinuxResult<isize> {
     }
     // Timerfd creation not yet implemented
     Err(LinuxError::ENOSYS)
+}
+
+pub fn sys_timer_create(
+    clock_id: __kernel_clockid_t,
+    sevp: UserPtr<sigevent>,
+    timerid: UserPtr<i32>,
+) -> LinuxResult<isize> {
+    match clock_id as u32 {
+        CLOCK_REALTIME | CLOCK_MONOTONIC => {}
+        _ => return Err(LinuxError::EINVAL),
+    }
+
+    if let Some(_sevp) = nullable!(sevp.get_as_mut())? {
+        // 当前 timer 实现始终使用 SIGALRM 通知（与 SIGEV_SIGNAL 默认行为一致），
+        // 不依赖 sevp 的具体字段。因此接受所有 sigev_notify 值，避免因 vim
+        // 等程序传 SIGEV_THREAD_ID 或其他合法类型而返回 EINVAL。
+    }
+
+    *timerid.get_as_mut()? = SIMPLE_POSIX_TIMER_ID;
+    Ok(0)
+}
+
+pub fn sys_timer_settime(
+    timerid: i32,
+    flags: i32,
+    new_value: UserConstPtr<itimerspec>,
+    old_value: UserPtr<itimerspec>,
+) -> LinuxResult<isize> {
+    const TIMER_ABSTIME: i32 = 1;
+
+    if timerid != SIMPLE_POSIX_TIMER_ID {
+        return Err(LinuxError::EINVAL);
+    }
+    if flags != 0 && flags != TIMER_ABSTIME {
+        return Err(LinuxError::EINVAL);
+    }
+
+    let curr = current();
+    let new_value = new_value.get_as_ref()?;
+    let interval_ns = new_value.it_interval.try_into_time_value()?.as_nanos() as usize;
+    let remained_ns = new_value.it_value.try_into_time_value()?.as_nanos() as usize;
+
+    let old = StarryTaskExt::of(&curr)
+        .thread_data()
+        .time
+        .borrow_mut()
+        .set_itimer(ITimerType::Real, interval_ns, remained_ns);
+
+    if let Some(old_value) = nullable!(old_value.get_as_mut())? {
+        old_value.it_interval = timespec::from_time_value(old.0);
+        old_value.it_value = timespec::from_time_value(old.1);
+    }
+    Ok(0)
+}
+
+pub fn sys_timer_gettime(timerid: i32, curr_value: UserPtr<itimerspec>) -> LinuxResult<isize> {
+    if timerid != SIMPLE_POSIX_TIMER_ID {
+        return Err(LinuxError::EINVAL);
+    }
+
+    let (it_interval, it_value) = StarryTaskExt::of(&current())
+        .thread_data()
+        .time
+        .borrow()
+        .get_itimer(ITimerType::Real);
+
+    *curr_value.get_as_mut()? = itimerspec {
+        it_interval: timespec::from_time_value(it_interval),
+        it_value: timespec::from_time_value(it_value),
+    };
+    Ok(0)
+}
+
+pub fn sys_timer_delete(timerid: i32) -> LinuxResult<isize> {
+    if timerid != SIMPLE_POSIX_TIMER_ID {
+        return Err(LinuxError::EINVAL);
+    }
+
+    StarryTaskExt::of(&current())
+        .thread_data()
+        .time
+        .borrow_mut()
+        .set_itimer(ITimerType::Real, 0, 0);
+    Ok(0)
+}
+
+pub fn sys_timer_getoverrun(timerid: i32) -> LinuxResult<isize> {
+    if timerid != SIMPLE_POSIX_TIMER_ID {
+        return Err(LinuxError::EINVAL);
+    }
+    Ok(0)
 }

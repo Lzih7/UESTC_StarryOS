@@ -82,6 +82,48 @@ cfg_if::cfg_if! {
 }
 
 cfg_if::cfg_if! {
+    if #[cfg(block_dev = "jh7110-sd")]{
+        pub struct Jh7110SdDriver;
+        register_block_driver!(Jh7110SdDriver, crate::dw_mmc::Vf2SdRootfsBlock);
+
+        impl DriverProbe for Jh7110SdDriver {
+            fn probe_global() -> Option<AxDeviceEnum> {
+                if axconfig::PLATFORM != "riscv64-starfive-vf2" {
+                    // 中文注释：这个驱动目前只给 VF2 真机使用，避免误开到 qemu
+                    // 或其它平台后去访问固定的 MMC1 MMIO 地址。
+                    return None;
+                }
+                use axhal::mem::phys_to_virt;
+
+                // SD card slot is on MMC1 (sdio1) at 0x16020000
+                const MMC1_BASE: usize = 0x1602_0000;
+                let vaddr = phys_to_virt(MMC1_BASE.into());
+
+                let mut dev = unsafe { crate::dw_mmc::DwMmcSd::new(vaddr.as_usize()) };
+                unsafe {
+                    if dev.init().is_err() {
+                        warn!("SD: controller init failed");
+                        return None;
+                    }
+                    if dev.init_card().is_err() {
+                        warn!("SD: card init failed (no card inserted?)");
+                        return None;
+                    }
+                }
+                info!("SD card detected on MMC1");
+                match crate::dw_mmc::Vf2SdRootfsBlock::from_whole_disk(dev) {
+                    Ok(rootfs_dev) => Some(AxDeviceEnum::from_block(rootfs_dev)),
+                    Err(_) => {
+                        warn!("VF2 SD: failed to expose partition 2 as rootfs block device");
+                        None
+                    }
+                }
+            }
+        }
+    }
+}
+
+cfg_if::cfg_if! {
     if #[cfg(net_dev = "ixgbe")] {
         use crate::ixgbe::IxgbeHalImpl;
         use axhal::mem::phys_to_virt;

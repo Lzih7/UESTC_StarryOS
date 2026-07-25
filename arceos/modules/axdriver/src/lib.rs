@@ -78,6 +78,9 @@ mod virtio;
 #[cfg(feature = "ixgbe")]
 mod ixgbe;
 
+#[cfg(block_dev = "jh7110-sd")]
+mod dw_mmc;
+
 pub mod prelude;
 
 #[allow(unused_imports)]

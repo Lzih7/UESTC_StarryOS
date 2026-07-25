@@ -84,6 +84,10 @@ fn config_pci_device(
 
 impl AllDevices {
     pub(crate) fn probe_bus_devices(&mut self) {
+        // Skip PCI probe when ECAM base is 0 (no PCIe on this platform)
+        if axconfig::devices::PCI_ECAM_BASE == 0 || axconfig::devices::PCI_BUS_END == 0 {
+            return;
+        }
         let base_vaddr = phys_to_virt(axconfig::devices::PCI_ECAM_BASE.into());
         let mut root = unsafe { PciRoot::new(base_vaddr.as_mut_ptr(), Cam::Ecam) };
 

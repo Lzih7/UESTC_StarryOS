@@ -23,7 +23,17 @@ unsafe extern "C" {
     fn rust_main_secondary(cpu_id: usize);
 }
 
-unsafe extern "C" fn rust_entry(cpu_id: usize, dtb: usize) {
+/// Map physical hartid to logical CPU index.
+///
+/// JH7110 has 5 harts: hart 0 is S7 monitor (M-mode only), harts 1-4
+/// are U74 application cores. OpenSBI boots from hart 1.
+/// We map hart 1..4 → CPU 0..3.
+fn hartid_to_cpu_id(hartid: usize) -> usize {
+    hartid.saturating_sub(1)
+}
+
+unsafe extern "C" fn rust_entry(hartid: usize, dtb: usize) {
+    let cpu_id = hartid_to_cpu_id(hartid);
     crate::mem::clear_bss();
     crate::cpu::init_primary(cpu_id);
     #[cfg(feature = "uspace")]
@@ -33,7 +43,8 @@ unsafe extern "C" fn rust_entry(cpu_id: usize, dtb: usize) {
 }
 
 #[cfg(feature = "smp")]
-unsafe extern "C" fn rust_entry_secondary(cpu_id: usize) {
+unsafe extern "C" fn rust_entry_secondary(hartid: usize) {
+    let cpu_id = hartid_to_cpu_id(hartid);
     crate::cpu::init_secondary(cpu_id);
     #[cfg(feature = "uspace")]
     riscv::register::sstatus::set_sum();

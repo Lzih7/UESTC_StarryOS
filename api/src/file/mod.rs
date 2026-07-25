@@ -27,7 +27,7 @@ pub use self::{
     },
     net::Socket,
     pipe::Pipe,
-    stdio::{Stdin, Stdout},
+    stdio::{CONSOLE_INPUT_FLAGS, Stdin, Stdout},
     unix::UnixSocket,
 };
 

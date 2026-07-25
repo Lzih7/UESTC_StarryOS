@@ -221,6 +221,20 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
             block_size: get_block_size(sb),
         })
     }
+
+    /// 把 lwext4 block cache 里所有脏块强制刷到块设备。
+    /// 挂载时全局 write-back 被置 1（blockdev.rs），正常写入路径永远不会
+    /// 自动刷盘；这是让 rootfs 写入真正落盘（VF2 上落到 SD 卡）的唯一可靠入口。
+    pub fn sync(&mut self) -> Ext4Result<()> {
+        unsafe {
+            let bdev = self.bdev.inner.as_mut();
+            let r = ext4_block_cache_flush(bdev);
+            if r != 0 {
+                return Err(Ext4Error::new(r, "ext4_block_cache_flush"));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl<Hal: SystemHal, Dev: BlockDevice> Drop for Ext4Filesystem<Hal, Dev> {

@@ -3,9 +3,13 @@
 set -eu
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-OUT_DIR_INPUT="${1:-$ROOT_DIR}"
+# 中文注释：默认输出到 arceos/ 目录。docker 的工作目录挂 /code，
+# QEMU 也从 arceos/ 下找盘（DISK_IMG 默认 disk.img），extra*.img 放这里
+# 方便直接用 DISK_IMG=arceos/extra_rv.img 启动，无需额外复制。
+OUT_DIR_INPUT="${1:-$ROOT_DIR/arceos}"
 OUT_DIR=$(CDPATH= cd -- "$OUT_DIR_INPUT" 2>/dev/null && pwd || true)
-FORCE="${FORCE:-0}"
+# 默认覆盖已存在的镜像（原来有就覆盖）
+FORCE="${FORCE:-1}"
 IMG_SIZE_MB="${IMG_SIZE_MB:-256}"
 DOCKER_IMAGE="${DOCKER_IMAGE:-zhouzhouyi/os-contest:20260510}"
 
@@ -44,42 +48,18 @@ generate_image() {
 
     rm -f "$dst_img"
 
-    docker run --rm -i --platform linux/amd64 \
+    docker run --rm --platform linux/amd64 \
         -v "$ROOT_DIR:/code" \
         -v "$OUT_DIR:/out" \
         -w /code \
         --privileged \
+        -e SRC_IMG="/code/$src_name" \
+        -e DST_IMG="/out/$dst_name" \
+        -e IMG_SIZE_MB="$IMG_SIZE_MB" \
+        -e LOADER_NAME="$loader_name" \
+        -e ARCH="$arch" \
         "$DOCKER_IMAGE" \
-        bash -s -- "/code/$src_name" "/out/$dst_name" "$IMG_SIZE_MB" "$loader_name" "$arch" <<'EOF'
-set -eu
-
-src_img="$1"
-dst_img="$2"
-img_size_mb="$3"
-loader_name="$4"
-arch="$5"
-
-workdir=$(mktemp -d)
-rootfs="$workdir/rootfs"
-mkdir -p "$rootfs/musl/lib" "$rootfs/glibc/lib"
-
-# 中文注释：这里只抽取 init.sh 当前启动路径一定会碰到的最小文件集。
-# 目标是保证内核能执行 /musl/busybox、完成初始化脚本里的软链接和预热步骤，
-# 并在 BOOT_MODE=shell 下稳定进入交互 shell，而不是保留整套测试盘内容。
-debugfs -R "dump /musl/busybox $rootfs/musl/busybox" "$src_img" >/dev/null 2>&1
-debugfs -R "dump /musl/lib/libc.so $rootfs/musl/lib/libc.so" "$src_img" >/dev/null 2>&1
-debugfs -R "dump /glibc/busybox $rootfs/glibc/busybox" "$src_img" >/dev/null 2>&1
-debugfs -R "dump /glibc/lib/libc.so.6 $rootfs/glibc/lib/libc.so.6" "$src_img" >/dev/null 2>&1
-debugfs -R "dump /glibc/lib/libm.so.6 $rootfs/glibc/lib/libm.so.6" "$src_img" >/dev/null 2>&1
-debugfs -R "dump /glibc/lib/$loader_name $rootfs/glibc/lib/$loader_name" "$src_img" >/dev/null 2>&1
-
-chmod 755 "$rootfs/musl/busybox" "$rootfs/musl/lib/libc.so"
-chmod 755 "$rootfs/glibc/busybox" "$rootfs/glibc/lib/libc.so.6" "$rootfs/glibc/lib/libm.so.6" "$rootfs/glibc/lib/$loader_name"
-
-dd if=/dev/zero of="$dst_img" bs=1M count="$img_size_mb" status=none
-mkfs.ext4 -F -d "$rootfs" -O ^metadata_csum "$dst_img" >/dev/null
-rm -rf "$workdir"
-EOF
+        sh /code/scripts/build_extra_img.sh
 
     echo "$(basename "$dst_img") ($arch, ${IMG_SIZE_MB}M) 生成完成: $dst_img"
 }

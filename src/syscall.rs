@@ -61,6 +61,20 @@ fn handle_syscall_impl(tf: &mut TrapFrame, sysno: Sysno) -> LinuxResult<isize> {
             tf.arg3() as _,
         ),
 
+        // xattr — 文件系统不支持扩展属性
+        Sysno::setxattr => sys_setxattr(tf.arg0().into(), tf.arg1().into(), tf.arg2().into(), tf.arg3() as _, tf.arg4() as _),
+        Sysno::lsetxattr => sys_lsetxattr(tf.arg0().into(), tf.arg1().into(), tf.arg2().into(), tf.arg3() as _, tf.arg4() as _),
+        Sysno::fsetxattr => sys_fsetxattr(tf.arg0() as _, tf.arg1().into(), tf.arg2().into(), tf.arg3() as _, tf.arg4() as _),
+        Sysno::getxattr => sys_getxattr(tf.arg0().into(), tf.arg1().into(), tf.arg2().into(), tf.arg3() as _),
+        Sysno::lgetxattr => sys_lgetxattr(tf.arg0().into(), tf.arg1().into(), tf.arg2().into(), tf.arg3() as _),
+        Sysno::fgetxattr => sys_fgetxattr(tf.arg0() as _, tf.arg1().into(), tf.arg2().into(), tf.arg3() as _),
+        Sysno::listxattr => sys_listxattr(tf.arg0().into(), tf.arg1().into(), tf.arg2() as _),
+        Sysno::llistxattr => sys_llistxattr(tf.arg0().into(), tf.arg1().into(), tf.arg2() as _),
+        Sysno::flistxattr => sys_flistxattr(tf.arg0() as _, tf.arg1().into(), tf.arg2() as _),
+        Sysno::removexattr => sys_removexattr(tf.arg0().into(), tf.arg1().into()),
+        Sysno::lremovexattr => sys_lremovexattr(tf.arg0().into(), tf.arg1().into()),
+        Sysno::fremovexattr => sys_fremovexattr(tf.arg0() as _, tf.arg1().into()),
+
         // file ops
         Sysno::fchown => sys_fchown(tf.arg0() as _, tf.arg1() as _, tf.arg2() as _),
         Sysno::fchownat => sys_fchownat(
@@ -113,6 +127,7 @@ fn handle_syscall_impl(tf: &mut TrapFrame, sysno: Sysno) -> LinuxResult<isize> {
         Sysno::dup2 => sys_dup2(tf.arg0() as _, tf.arg1() as _),
         Sysno::dup3 => sys_dup3(tf.arg0() as _, tf.arg1() as _, tf.arg2() as _),
         Sysno::fcntl => sys_fcntl(tf.arg0() as _, tf.arg1() as _, tf.arg2() as _),
+        Sysno::flock => sys_flock(tf.arg0() as _, tf.arg1() as _),
 
         // io
         Sysno::read => sys_read(tf.arg0() as _, tf.arg1().into(), tf.arg2() as _),
@@ -482,6 +497,18 @@ fn handle_syscall_impl(tf: &mut TrapFrame, sysno: Sysno) -> LinuxResult<isize> {
         Sysno::times => sys_times(tf.arg0().into()),
         Sysno::clock_gettime => sys_clock_gettime(tf.arg0() as _, tf.arg1().into()),
         Sysno::clock_getres => sys_clock_getres(tf.arg0() as _, tf.arg1().into()),
+        Sysno::timer_create => {
+            sys_timer_create(tf.arg0() as _, tf.arg1().into(), tf.arg2().into())
+        }
+        Sysno::timer_settime => sys_timer_settime(
+            tf.arg0() as _,
+            tf.arg1() as _,
+            tf.arg2().into(),
+            tf.arg3().into(),
+        ),
+        Sysno::timer_gettime => sys_timer_gettime(tf.arg0() as _, tf.arg1().into()),
+        Sysno::timer_delete => sys_timer_delete(tf.arg0() as _),
+        Sysno::timer_getoverrun => sys_timer_getoverrun(tf.arg0() as _),
         Sysno::timerfd_create => sys_timerfd_create(tf.arg0() as _, tf.arg1() as _),
         Sysno::getitimer => sys_getitimer(tf.arg0() as _, tf.arg1().into()),
         Sysno::setitimer => sys_setitimer(tf.arg0() as _, tf.arg1().into(), tf.arg2().into()),

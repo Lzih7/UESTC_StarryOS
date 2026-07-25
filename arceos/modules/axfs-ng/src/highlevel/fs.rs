@@ -19,6 +19,23 @@ pub const SYMLINKS_MAX: usize = 40;
 
 pub static ROOT_FS_CONTEXT: spin::Once<FsContext<axsync::RawMutex>> = spin::Once::new();
 
+/// Returns true if the root filesystem context has been initialized.
+/// When `fs` feature is disabled or no block device is found, this returns false.
+pub fn is_rootfs_ready() -> bool {
+    ROOT_FS_CONTEXT.get().is_some()
+}
+
+/// 把根文件系统的脏数据强制刷到底层块设备。
+/// lwext4 挂载时开启了全局 write-back 缓存，常规写入只停留在内存，
+/// 必须显式 sync 才能落到 SD 卡——这是 rootfs 持久化的关键入口。
+pub fn sync_all() {
+    if let Some(ctx) = ROOT_FS_CONTEXT.get() {
+        if let Err(e) = ctx.root_dir().sync(false) {
+            log::warn!("rootfs sync failed: {:?}", e);
+        }
+    }
+}
+
 scope_local::scope_local! {
     pub static FS_CONTEXT: Arc<axsync::Mutex<FsContext<axsync::RawMutex>>> =
         Arc::new(axsync::Mutex::new(
@@ -266,6 +283,13 @@ impl<M: RawMutex> FsContext<M> {
         mode: NodePermission,
     ) -> VfsResult<Location<M>> {
         let (dir, name) = self.resolve_nonexistent(path.as_ref())?;
+        // 中文注释：`resolve_nonexistent()` 只拆父目录和末段名字，不会保证
+        // 末段真的不存在。像启动阶段 `mount_all()` 每次都会先 `create_dir("/dev")`
+        // 再挂载，如果这里不补显式检查，就会把同名目录反复写进 ext4，
+        // 最终在真机上出现 `/dev /proc /tmp /etc` 重复目录项。
+        if dir.lookup_no_follow(name).is_ok() {
+            return Err(VfsError::EEXIST);
+        }
         dir.create(name, NodeType::Directory, mode)
     }
 

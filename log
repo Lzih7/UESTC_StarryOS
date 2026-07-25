@@ -1,0 +1,128 @@
+make[1]: Entering directory '/code'
+make[2]: Entering directory '/code/arceos'
+[37maxconfig-gen[0m [90mconfigs/defconfig.toml configs/platforms/riscv64-qemu-virt.toml  -w smp=1 -w arch=riscv64 -w platform=riscv64-qemu-virt -o "/code/.axconfig.toml"[0m
+make[2]: Leaving directory '/code/arceos'
+make[2]: Entering directory '/code/arceos'
+[37maxconfig-gen[0m [90mconfigs/defconfig.toml configs/platforms/riscv64-qemu-virt.toml  -w smp=1 -w arch=riscv64 -w platform=riscv64-qemu-virt -o "/code/.axconfig.toml" -c "/code/.axconfig.toml"[0m
+    [92;1mBuilding[0m App: code, Arch: riscv64, Platform: riscv64-qemu-virt, App type: rust
+[37mcargo -C /code build[0m [90m-Z unstable-options --target riscv64gc-unknown-none-elf --target-dir /code/target --release  --features "axfeat/log-level-warn axfeat/bus-mmio"[0m
+[37mrust-objcopy --binary-architecture=riscv64[0m [90m/code/code_riscv64-qemu-virt.elf --strip-all -O binary /code/code_riscv64-qemu-virt.bin[0m
+    [96;1mRunning[0m on qemu...
+[37mqemu-system-riscv64[0m [90m-m 1G -smp 1 -machine virt -bios default -kernel /code/code_riscv64-qemu-virt.bin -device virtio-blk-device,drive=disk0 -drive id=disk0,if=none,format=raw,file=alpine-linux-riscv64-ext4fs.img -device virtio-net-device,netdev=net0 -netdev user,id=net0,hostfwd=tcp::5555-:5555,hostfwd=udp::5555-:5555 -nographic[0m
+
+OpenSBI v1.5.1
+   ____                    _____ ____ _____
+  / __ \                  / ____|  _ \_   _|
+ | |  | |_ __   ___ _ __ | (___ | |_) || |
+ | |  | | '_ \ / _ \ '_ \ \___ \|  _ < | |
+ | |__| | |_) |  __/ | | |____) | |_) || |_
+  \____/| .__/ \___|_| |_|_____/|____/_____|
+        | |
+        |_|
+
+Platform Name             : riscv-virtio,qemu
+Platform Features         : medeleg
+Platform HART Count       : 1
+Platform IPI Device       : aclint-mswi
+Platform Timer Device     : aclint-mtimer @ 10000000Hz
+Platform Console Device   : uart8250
+Platform HSM Device       : ---
+Platform PMU Device       : ---
+Platform Reboot Device    : syscon-reboot
+Platform Shutdown Device  : syscon-poweroff
+Platform Suspend Device   : ---
+Platform CPPC Device      : ---
+Firmware Base             : 0x80000000
+Firmware Size             : 327 KB
+Firmware RW Offset        : 0x40000
+Firmware RW Size          : 71 KB
+Firmware Heap Offset      : 0x49000
+Firmware Heap Size        : 35 KB (total), 2 KB (reserved), 11 KB (used), 21 KB (free)
+Firmware Scratch Size     : 4096 B (total), 416 B (used), 3680 B (free)
+Runtime SBI Version       : 2.0
+
+Domain0 Name              : root
+Domain0 Boot HART         : 0
+Domain0 HARTs             : 0*
+Domain0 Region00          : 0x0000000000100000-0x0000000000100fff M: (I,R,W) S/U: (R,W)
+Domain0 Region01          : 0x0000000010000000-0x0000000010000fff M: (I,R,W) S/U: (R,W)
+Domain0 Region02          : 0x0000000002000000-0x000000000200ffff M: (I,R,W) S/U: ()
+Domain0 Region03          : 0x0000000080040000-0x000000008005ffff M: (R,W) S/U: ()
+Domain0 Region04          : 0x0000000080000000-0x000000008003ffff M: (R,X) S/U: ()
+Domain0 Region05          : 0x000000000c400000-0x000000000c5fffff M: (I,R,W) S/U: (R,W)
+Domain0 Region06          : 0x000000000c000000-0x000000000c3fffff M: (I,R,W) S/U: (R,W)
+Domain0 Region07          : 0x0000000000000000-0xffffffffffffffff M: () S/U: (R,W,X)
+Domain0 Next Address      : 0x0000000080200000
+Domain0 Next Arg1         : 0x00000000bfe00000
+Domain0 Next Mode         : S-mode
+Domain0 SysReset          : yes
+Domain0 SysSuspend        : yes
+
+Boot HART ID              : 0
+Boot HART Domain          : root
+Boot HART Priv Version    : v1.12
+Boot HART Base ISA        : rv64imafdch
+Boot HART ISA Extensions  : sstc,zicntr,zihpm,zicboz,zicbom,sdtrig,svadu
+Boot HART PMP Count       : 16
+Boot HART PMP Granularity : 2 bits
+Boot HART PMP Address Bits: 54
+Boot HART MHPM Info       : 16 (0x0007fff8)
+Boot HART Debug Triggers  : 2 triggers
+Boot HART MIDELEG         : 0x0000000000001666
+Boot HART MEDELEG         : 0x0000000000f0b509
+
+       d8888                            .d88888b.   .d8888b.
+      d88888                           d88P" "Y88b d88P  Y88b
+     d88P888                           888     888 Y88b.
+    d88P 888 888d888  .d8888b  .d88b.  888     888  "Y888b.
+   d88P  888 888P"   d88P"    d8P  Y8b 888     888     "Y88b.
+  d88P   888 888     888      88888888 888     888       "888
+ d8888888888 888     Y88b.    Y8b.     Y88b. .d88P Y88b  d88P
+d88P     888 888      "Y8888P  "Y8888   "Y88888P"   "Y8888P"
+
+arch = riscv64
+platform = riscv64-qemu-virt
+target = riscv64gc-unknown-none-elf
+build_mode = release
+log_level = warn
+smp = 1
+
+[37m[  0.539002 0:2 starry:256] [33mskip elf cache for /musl/busybox: ENOENT[m
+[m[37m[  0.556590 0:2 starry:256] [33mskip elf cache for /glibc/busybox: ENOENT[m
+[m[37m[  0.560347 0:2 starry:256] [33mskip elf cache for /musl/lib/libc.so: ENOENT[m
+[m[37m[  0.562009 0:2 starry:256] [33mskip elf cache for /glibc/lib/ld-linux-riscv64-lp64d.so.1: ENOENT[m
+[m[37m[  0.563190 0:2 starry:256] [33mskip elf cache for /glibc/lib/libc.so.6: ENOENT[m
+[m[37m[  0.564545 0:2 starry:256] [33mskip elf cache for /glibc/lib/libm.so.6: ENOENT[m
+[msh: can't access tty; job control turned off
+/ # [6nls
+[0;0m1.c[m         [1;34metc[m         [1;34mlost+found[m  [1;34mproc[m        [1;34msrv[m         [1;34mvar[m
+[0;0m1.c~[m        [1;34mglibc[m       [1;34mmedia[m       [1;34mroot[m        [1;34msys[m
+[1;34mbin[m         [1;34mhome[m        [1;34mmnt[m         [1;34mrun[m         [1;34mtmp[m
+[1;34mdev[m         [1;34mlib[m         [1;34mopt[m         [1;34msbin[m        [1;34musr[m
+/ # [6n避免[J[Jvim 1.c
+[?1006;1000h[?1002h[>4;2m[?1h=[?2004h[?1004h[1;24r[?12h[?12l[22;2t[22;1t[29m[m[H[2J[?25l[24;1H"1.c" 10L, 30B[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[2;1H▽[6n[2;1H  [3;1HPzz\[0%m[6n[3;1H           [1;1H[>c]10;?]11;?[2;1H[K[3;1H[K[5;1Hkllsdfjlsklfkslf
+
+
+sfsf
+
+
+[1m~
+~
+~
+~
+~
+~
+~
+~
+~
+~
+~
+~
+~[m[24;63H1,0-1[9CAll[1;1H[?25h[?4mP+q436f\P+q6b75\P+q6b64\P+q6b72\P+q6b6c\P+q2332\P+q2334\P+q2569\P+q2a37\P+q6b31\[?12$p[?25l[24;53Hj[1;1H[24;53H [2;1H[24;63H2[2;1H[?25h[?25l[24;53Hj[2;1H[24;53H [3;1H[24;63H3[3;1H[?25h[?25l[24;53Hj[3;1H[24;53H [4;1H[24;63H4[4;1H[?25h[?25l[24;53Hk[4;1H[24;53H [3;1H[24;63H3[3;1H[?25h[?25l[24;53Hk[3;1H[24;53H [2;1H[24;63H2[2;1H[?25h[?25l[24;53Hj[2;1H[24;53H [3;1H[24;63H3[3;1H[?25h[?25l[24;53Hj[3;1H[24;53H [4;1H[24;63H4[4;1H[?25h[?25l[24;53Hj[4;1H[24;53H [5;1H[24;63H5,1  [5;1H[?25h[?25l[24;53Hj[5;1H[24;53H [6;1H[24;63H6,0-1[6;1H[?25h[?25l[24;53Hj[6;1H[24;53H [7;1H[24;63H7[7;1H[?25h[?25l[24;53Hj[7;1H[24;53H [8;1H[24;63H8,1  [8;1H[?25h[?25l[24;53Hj[8;1H[24;53H [9;1H[24;63H9,0-1[9;1H[?25h[?25l[24;53Hj[9;1H[24;53H [10;1H[24;63H10,0-1[10;1H[?25h[?25l[24;53Hj[10;1H[24;53H [10;1H[?25h[?25l[24;53Hi[10;1H[24;53H [10;1H[24;1H[1m-- INSERT --[m[24;13H[K[24;63H10,1[10CAll[10;1H[?25h[?25ls[24;66H2[10;2H[?25h[?25ld[24;66H3[10;3H[?25h[?25la[24;66H4[10;4H[?25h[?25ld[24;66H5[10;5H[?25h[?25la[24;66H6[10;6H[?25h[?25ld[24;66H7[10;7H[?25h[?25la[24;66H8[10;8H[?25h[?25ld[24;66H9[10;9H[?25h[24;1H[K[10;8H[?25l[24;53H^[[10;8H[24;53H  [10;9H[24;63H10,8[10CAll[10;8H[?25h[?25l[24;53H:[10;8H[24;53H[K[24;1H:[?25hwq[?25l[?1006;1000l[?1002l[?2004l[>4;m"1.c" 10L, 38B written[23;2t[23;1t[?1004l[?2004l[?1l>[?25h[>4;m
+/ # [6nls
+[0;0m1.c[m         [1;34metc[m         [1;34mlost+found[m  [1;34mproc[m        [1;34msrv[m         [1;34mvar[m
+[0;0m1.c~[m        [1;34mglibc[m       [1;34mmedia[m       [1;34mroot[m        [1;34msys[m
+[1;34mbin[m         [1;34mhome[m        [1;34mmnt[m         [1;34mrun[m         [1;34mtmp[m
+[1;34mdev[m         [1;34mlib[m         [1;34mopt[m         [1;34msbin[m        [1;34musr[m
+/ # [6nsync
+/ # [6n

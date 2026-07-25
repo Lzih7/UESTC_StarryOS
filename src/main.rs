@@ -43,7 +43,7 @@ extern crate axruntime;
 // 导入依赖
 // ============================================================================
 
-use alloc::{format, string::ToString, vec::Vec};
+use alloc::{format, string::{String, ToString}, vec::Vec};
 use axfs_ng::FS_CONTEXT;
 use axfs_ng_vfs::NodePermission;
 // 从 alloc 库导入字符串相关工具。
@@ -150,6 +150,27 @@ fn ensure_libgcc_runtime() {
     );
 }
 
+fn build_init_script() -> (&'static str, String) {
+    match option_env!("INIT_SH") {
+        Some("2026-init.sh") => ("/bin/busybox", include_str!("2026-init.sh").to_string()),
+        Some(init_sh) if !init_sh.is_empty() && init_sh != "init.sh" => {
+            warn!("unknown INIT_SH={init_sh}, fallback to contest init.sh");
+            (
+                "/musl/busybox",
+                include_str!("init.sh")
+                    .replace("__RV_LTP_CASES__", include_str!("rv_case"))
+                    .replace("__LA_LTP_CASES__", include_str!("la_case")),
+            )
+        }
+        _ => (
+            "/musl/busybox",
+            include_str!("init.sh")
+                .replace("__RV_LTP_CASES__", include_str!("rv_case"))
+                .replace("__LA_LTP_CASES__", include_str!("la_case")),
+        ),
+    }
+}
+
 // ============================================================================
 // 内核主函数
 // ============================================================================
@@ -187,8 +208,9 @@ fn main() {
     // 步骤 3：设置环境变量
     // -------------------------------------------------------------------------
     // 设置传给 init.sh 的环境变量。
-    // ARCH 用于区分架构；LTP_CASES 用于选择测试项；BOOT_MODE 用于切换启动模式。
-    let mut envs = Vec::with_capacity(3);
+    // ARCH 用于区分架构；LTP_CASES 用于选择测试项；BOOT_MODE 用于切换启动模式；
+    // INIT_SH 用于切换启动脚本。
+    let mut envs = Vec::with_capacity(7);
     envs.push(format!("ARCH={}", option_env!("ARCH").unwrap_or("unknown")));
     if let Some(cases) = option_env!("LTP_CASES") {
         if !cases.is_empty() {
@@ -200,18 +222,27 @@ fn main() {
             envs.push(format!("BOOT_MODE={boot_mode}"));
         }
     }
+    if let Some(init_sh) = option_env!("INIT_SH") {
+        if !init_sh.is_empty() {
+            envs.push(format!("INIT_SH={init_sh}"));
+            if init_sh == "2026-init.sh" {
+                // 中文注释：2025 路线当前走的是最小串口 shell，
+                // 这里先把最基本的终端环境补齐，避免 `vim`/`less`
+                // 一上来就因为 `TERM` 或窗口大小缺失退化。
+                envs.push("TERM=xterm-256color".to_string());
+                envs.push("LINES=24".to_string());
+                envs.push("COLUMNS=80".to_string());
+            }
+        }
+    }
 
     // -------------------------------------------------------------------------
     // 步骤 4：读取 init 脚本
     // -------------------------------------------------------------------------
-    // 在编译时将 init.sh 内容嵌入内核二进制。
-    // init.sh 包含测试套件启动命令：
-    // - LTP 测试（300+ syscall 测试）
-    // - busybox 测试
-    // - iozone/lmbench 性能测试
-    let init = include_str!("init.sh")
-        .replace("__RV_LTP_CASES__", include_str!("rv_case"))
-        .replace("__LA_LTP_CASES__", include_str!("la_case"));
+    // 中文注释：默认沿用比赛专用 `init.sh`；若外部 `make` 显式传入
+    // `INIT_SH=2026-init.sh`，这里就切到对应脚本。这样比赛路径保持不变，
+    // 后续扩展 2026 也只需要在这里补一个分支。
+    let (init_runner, init) = build_init_script();
 
     // -------------------------------------------------------------------------
     // 步骤 5：预缓存 ELF 文件
@@ -229,14 +260,40 @@ fn main() {
     // -------------------------------------------------------------------------
     // 步骤 6：执行 init 脚本
     // -------------------------------------------------------------------------
-    // 使用 busybox sh 解释执行 init.sh。
-    // run_user_app() 创建新的用户态进程，加载 ELF，设置上下文，启动执行。
-    info!("Running init script");
-    let args = ["/musl/busybox", "sh", "-c", &init]
-        .map(|s| s.to_string())
-        .to_vec();
-    let exit_code = entry::run_user_app(&args, &envs);
-    
+    // Runtime detection: try busybox paths in order, avoid panic if
+    // compile-time INIT_SH doesn't match the actual disk image.
+    let busybox_path = if FS_CONTEXT.lock().resolve("/bin/busybox").is_ok() {
+        "/bin/busybox"
+    } else if FS_CONTEXT.lock().resolve("/musl/busybox").is_ok() {
+        "/musl/busybox"
+    } else if FS_CONTEXT.lock().resolve("/glibc/busybox").is_ok() {
+        "/glibc/busybox"
+    } else {
+        init_runner
+    };
+    let exit_code = if option_env!("INIT_SH") == Some("2026-init.sh") && busybox_path == "/bin/busybox" {
+        // 中文注释：2025 路线需要先跑一小段初始化脚本，补 `/etc/resolv.conf`
+        // 等最基本的用户态环境，然后再 `exec sh -i` 进入交互 shell。
+        // 这里不能像之前那样直接跳进交互 shell，否则脚本内容根本不会执行。
+        info!("Running 2025 init script via /bin/busybox");
+        let args = ["/bin/busybox", "sh", "-c", init.as_str()]
+            .map(|s| s.to_string())
+            .to_vec();
+        entry::run_user_app(&args, &envs)
+    } else if busybox_path == "/bin/busybox" {
+        info!("Running busybox interactive shell");
+        let args = ["/bin/busybox", "sh", "-i"]
+            .map(|s| s.to_string())
+            .to_vec();
+        entry::run_user_app(&args, &envs)
+    } else {
+        info!("Running init script via {busybox_path}");
+        let args = [busybox_path, "sh", "-c", init.as_str()]
+            .map(|s| s.to_string())
+            .to_vec();
+        entry::run_user_app(&args, &envs)
+    };
+
     // -------------------------------------------------------------------------
     // 步骤 7：报告执行结果
     // -------------------------------------------------------------------------

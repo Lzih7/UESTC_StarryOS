@@ -175,7 +175,15 @@ pub extern "C" fn rust_main(cpu_id: usize, dtb: usize) -> ! {
         }
 
         #[cfg(feature = "net")]
-        axnet::init_network(all_devices.net);
+        {
+            // 中文注释：VF2 当前没有接入可用 NIC。为了不影响 QEMU 的 rv/la
+            // 网络路径，只在 VF2 且确实没有探测到网卡时跳过 axnet 初始化。
+            if axconfig::PLATFORM == "riscv64-starfive-vf2" && all_devices.net.is_empty() {
+                info!("Skip network subsystem initialization on VF2: no NIC device found");
+            } else {
+                axnet::init_network(all_devices.net);
+            }
+        }
 
         #[cfg(feature = "display")]
         axdisplay::init_display(all_devices.display);

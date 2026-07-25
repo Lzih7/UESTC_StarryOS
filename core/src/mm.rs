@@ -90,14 +90,20 @@ fn map_elf<'a>(uspace: &mut AddrSpace, base: usize, elf: &'a ElfFile, file_key: 
                 )?;
                 continue;
             }
+            let load_flags = segement.flags | MappingFlags::WRITE;
             let pages = uspace.map_shared(
                 segement.vaddr.align_down_4k(), seg_align_size,
-                segement.flags, None, PageSize::Size4K,
+                load_flags, None, PageSize::Size4K,
             )?;
             let seg_data = elf.input
                 .get(segement.offset..segement.offset + segement.filesz as usize)
                 .ok_or(AxError::InvalidData)?;
             uspace.write(segement.vaddr, PageSize::Size4K, seg_data)?;
+            uspace.protect(
+                segement.vaddr.align_down_4k(),
+                seg_align_size,
+                segement.flags,
+            )?;
             TEXT_PAGE_CACHE.write().insert(cache_key, pages);
             continue;
         }
@@ -240,7 +246,6 @@ pub fn load_user_app(
             .ok()
             .and_then(|it| it.to_str().ok())
             .ok_or(LinuxError::EINVAL)?;
-        debug!("Loading dynamic linker: {}", ldso);
 
         let (_ldso_ptr, _ldso_file_key);
         {

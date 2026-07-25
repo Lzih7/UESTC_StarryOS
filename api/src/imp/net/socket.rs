@@ -51,6 +51,16 @@ fn normalize_peer_addr(addr: SocketAddr) -> SocketAddr {
     }
 }
 
+fn vf2_reject_inet_socket() -> LinuxResult<()> {
+    if axconfig::PLATFORM == "riscv64-starfive-vf2" {
+        // 中文注释：VF2 真机当前目标先聚焦“SD rootfs + shell”闭环，没有接通 NIC
+        // 和 axnet 初始化；因此把 AF_INET/AF_INET6 明确返回不支持，避免走进
+        // 未初始化的网络栈。
+        return Err(LinuxError::EAFNOSUPPORT);
+    }
+    Ok(())
+}
+
 pub fn sys_socket(domain: u32, raw_ty: u32, proto: u32) -> LinuxResult<isize> {
     debug!(
         "sys_socket <= domain: {}, ty: {}, proto: {}",
@@ -60,6 +70,7 @@ pub fn sys_socket(domain: u32, raw_ty: u32, proto: u32) -> LinuxResult<isize> {
 
     match domain {
         AF_INET | AF_INET6 => {
+            vf2_reject_inet_socket()?;
             let socket = match ty {
                 SOCK_STREAM => {
                     if proto != 0 && proto != IPPROTO_TCP as _ {

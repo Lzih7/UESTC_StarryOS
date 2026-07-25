@@ -59,6 +59,36 @@ make la CASES="other"
 make docker
 ```
 
+### 直接进入交互 Shell
+
+默认情况下 `make rv` / `make la` 会启动后自动跑测试集。传入 `BOOT_MODE=shell` 可跳过测试，启动后直接进入交互 shell，便于手动调试与功能验证：
+
+```bash
+make rv BOOT_MODE=shell    # riscv64 直接进入 shell
+make la BOOT_MODE=shell    # loongarch64 直接进入 shell
+
+# 如需观察内核日志，可追加 LOG=info / LOG=debug
+make rv BOOT_MODE=shell LOG=info
+```
+
+### 使用自定义扩展盘
+
+默认启动盘是 `sdcard-rv.img` / `sdcard-la.img`（通过 `make get_img` 获取）。若想用自己定制的镜像作为**唯一启动盘**，传入 `EXTRA_DISK=<镜像路径>` 即可，此时不再额外挂载默认测试盘，避免多块盘下根盘选择被扰乱：
+
+```bash
+# 1) 生成扩展盘（输出 extra_rv.img / extra_la.img 到仓库根目录）
+make extra_imgs
+
+# 2) 用自定义扩展盘启动（直接进入 shell）
+make rv BOOT_MODE=shell EXTRA_DISK=extra_rv.img
+make la BOOT_MODE=shell EXTRA_DISK=extra_la.img
+
+# 也可使用任意绝对/相对路径的镜像
+make rv BOOT_MODE=shell EXTRA_DISK=/path/to/your.img
+```
+
+> 说明：`EXTRA_DISK` 作为命令行变量会自动透传给子 make，无需额外配置。当 `EXTRA_DISK` 为空时回退到默认测试盘。
+
 ### 真实开发板构建
 
 项目当前支持两块真实开发板，均需在 Docker 中构建。

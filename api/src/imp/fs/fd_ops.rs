@@ -23,6 +23,10 @@ use crate::{
 };
 
 const O_EXEC: u32 = O_PATH;
+const LOCK_SH: c_int = 1;
+const LOCK_EX: c_int = 2;
+const LOCK_NB: c_int = 4;
+const LOCK_UN: c_int = 8;
 
 fn check_open_mode_bits(mode: NodePermission, file_uid: u32, file_gid: u32, uid: u32, gid: u32, flags: u32) -> LinuxResult<()> {
     if uid == 0 || flags & O_PATH != 0 {
@@ -394,4 +398,20 @@ pub fn sys_fcntl(fd: c_int, cmd: c_int, arg: usize) -> LinuxResult<isize> {
             Ok(0)
         }
     }
+}
+
+pub fn sys_flock(fd: c_int, operation: c_int) -> LinuxResult<isize> {
+    debug!("sys_flock <= fd: {} operation: {}", fd, operation);
+
+    get_file_like(fd)?;
+
+    let lock_op = operation & !LOCK_NB;
+    if !matches!(lock_op, LOCK_SH | LOCK_EX | LOCK_UN) {
+        return Err(LinuxError::EINVAL);
+    }
+
+    // 中文注释：当前先实现 `vim` 需要的最小 flock 兼容层。
+    // 这里不维护真正的 BSD advisory lock 状态，只要 fd 合法且参数合法就返回成功，
+    // 让依赖 `flock()` 做交换文件/探测的用户态程序继续执行。
+    Ok(0)
 }
