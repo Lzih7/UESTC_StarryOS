@@ -610,6 +610,13 @@ impl AddrSpace {
             }
             return ok;
         }
+        // 无 VMA：如果缺页是 EXECUTE 引起的，不能自动补零页——
+        // CPU 执行全零页 = IllegalInstruction 直接崩内核。
+        // 应该让进程收到 SIGSEGV，由用户态决定是否处理。
+        if access_flags.contains(MappingFlags::EXECUTE) {
+            warn!("[AUTO_VMA] SKIP exec fault at {:#x}", vaddr);
+            return false;
+        }
         // 无 VMA：自动补一页，再重试
         let start = vaddr.align_down_4k();
         warn!("[AUTO_VMA] vaddr={:#x}", vaddr);

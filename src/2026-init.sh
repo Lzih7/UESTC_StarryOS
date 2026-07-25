@@ -35,7 +35,7 @@ esac
 
 
 
-
+export PREWARM=1
 
 # ================================================================
 # 工具链 -> tmpfs
@@ -46,52 +46,56 @@ RUSTC_LIB="$RUSTC_DIR/lib"
 if [ "${PREWARM:-0}" = "1" ] && [ -d "$RUSTC_BIN" ]; then
     echo "[prewarm] copying toolchain to tmpfs..."
 
-    # 二进制：cp 到 /tmp/bin/，原地 symlink → /tmp/bin/
-    # 测试脚本 PATH 不含 /tmp/bin，替换原路径确保命中 tmpfs
-    echo "[prewarm]   cp rustc -> /tmp/bin/"
-    /musl/busybox cp "$RUSTC_BIN/rustc" /tmp/bin/rustc
-    /musl/busybox rm -f "$RUSTC_BIN/rustc"
-    /musl/busybox ln -sf /tmp/bin/rustc "$RUSTC_BIN/rustc"
-
-    echo "[prewarm]   cp cargo -> /tmp/bin/"
-    /musl/busybox cp "$RUSTC_BIN/cargo" /tmp/bin/cargo
-    /musl/busybox rm -f "$RUSTC_BIN/cargo"
-    /musl/busybox ln -sf /tmp/bin/cargo "$RUSTC_BIN/cargo"
-
-    echo "[prewarm]   cp rustfmt -> /tmp/bin/"
-    if /musl/busybox cp "$RUSTC_BIN/rustfmt" /tmp/bin/rustfmt 2>/dev/null; then
-        /musl/busybox rm -f "$RUSTC_BIN/rustfmt"
-        /musl/busybox ln -sf /tmp/bin/rustfmt "$RUSTC_BIN/rustfmt"
-    else
-        echo "[prewarm]     (skip, not found)"
-    fi
-
-    # rustup proxy 也替换（/root/.cargo/bin/ 在测试脚本 PATH 里）
-    for bin in rustc cargo rustfmt; do
-        proxy="/root/.cargo/bin/$bin"
-        if [ -f "$proxy" ] && [ ! -L "$proxy" ]; then
-            /musl/busybox cp "$proxy" "/tmp/bin/.proxy-$bin" 2>/dev/null
-            /musl/busybox rm -f "$proxy"
-            /musl/busybox ln -sf "/tmp/bin/.proxy-$bin" "$proxy"
-            echo "[prewarm]   rustup proxy $bin -> /tmp/bin/"
+    # $RUSTC_BIN 下的工具搬到 /tmp/bin/，原位置替换成 symlink。
+    # 同时把 /root/.cargo/bin/{rustc,cargo} 的相对 symlink (->rustup) 改为
+    # 直接指向 /tmp/bin/，绕过 15.5MB rustup 多线程启动路径。
+    for bin in rustc cargo; do
+        src="$RUSTC_BIN/$bin"
+        dst="/tmp/bin/$bin"
+        if [ -f "$src" ] && [ ! -L "$src" ]; then
+            sz=$(/musl/busybox stat -c%s "$src" 2>/dev/null || echo "?")
+            printf "[prewarm]   cp %s (%s bytes) -> %s ... " "$bin" "$sz" "$dst"
+            if /musl/busybox cp "$src" "$dst" 2>/dev/null; then
+                dst_sz=$(/musl/busybox stat -c%s "$dst" 2>/dev/null || echo "?")
+                echo "ok (dst=${dst_sz} bytes)"
+                /musl/busybox rm -f "$src"
+                /musl/busybox ln -sf "$dst" "$src"
+            else
+                echo "FAIL"
+            fi
+        elif [ -L "$src" ]; then
+            tgt=$(/musl/busybox readlink "$src" 2>/dev/null || echo "?")
+            echo "[prewarm]   skip $bin in RUSTC_BIN (symlink -> $tgt)"
         fi
     done
 
-    # 所有 .so：cp → /tmp/lib/，原地 symlink → /tmp/lib/
-    # ld.so 走 RUNPATH 或 LD_LIBRARY_PATH 都能命中 tmpfs
+    # 重写 /root/.cargo/bin/ 下的 rustc/cargo symlink，绕过 rustup
+    for bin in rustc cargo; do
+        link="/root/.cargo/bin/$bin"
+        if [ -L "$link" ]; then
+            /musl/busybox rm -f "$link"
+            /musl/busybox ln -sf "/tmp/bin/$bin" "$link"
+            echo "[prewarm]   rewrite $link -> /tmp/bin/$bin"
+        fi
+    done
+
+    # 所有 .so：cp 到 /tmp/lib/，原位置替换成 symlink
     echo "[prewarm]   copying *.so -> /tmp/lib/"
     for so in "$RUSTC_LIB"/*.so; do
+        so_name=$(/musl/busybox basename "$so")
         if [ -f "$so" ] && [ ! -L "$so" ]; then
-            so_name=$(/musl/busybox basename "$so")
-            printf "[prewarm]     %s" "$so_name"
-            if /musl/busybox cp "$so" /tmp/lib/ 2>/dev/null; then
-                sz=$(/musl/busybox stat -c%s "/tmp/lib/$so_name" 2>/dev/null)
+            printf "[prewarm]     %-40s" "$so_name"
+            if /musl/busybox cp "$so" "/tmp/lib/$so_name" 2>/dev/null; then
+                dst_sz=$(/musl/busybox stat -c%s "/tmp/lib/$so_name" 2>/dev/null || echo "?")
                 /musl/busybox rm -f "$so"
                 /musl/busybox ln -sf "/tmp/lib/$so_name" "$so"
-                echo " ok (${sz} bytes, ext4->tmpfs)"
+                echo "ok (${dst_sz} bytes)"
             else
-                echo " FAIL"
+                echo "FAIL"
             fi
+        elif [ -L "$so" ]; then
+            tgt=$(/musl/busybox readlink "$so" 2>/dev/null || echo "?")
+            echo "[prewarm]     ${so_name} (skip symlink -> ${tgt})"
         fi
     done
 
@@ -178,9 +182,14 @@ export CARGO_NET_OFFLINE=true
 export LD_LIBRARY_PATH="/tmp/lib:${RUSTC_LIB}:${SYSLIB_DIR}"
 export CARGO_BUILD_JOBS=1
 
-echo "==== shell ready (arch=$ARCH) ===="
-cd /musl
+echo 'nameserver 10.0.2.3' > /etc/resolv.conf
+echo '127.0.0.1 localhost' > /etc/hosts
 
+echo "==== shell ready (arch=$ARCH) ===="
+cd /glibc
+./cagent_testcode.sh
+
+# ./buildstorm_testcode.sh 
 
 # echo "==== done ===="
 # /musl/busybox poweroff -f 2>/dev/null
