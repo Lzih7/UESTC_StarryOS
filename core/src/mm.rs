@@ -90,20 +90,14 @@ fn map_elf<'a>(uspace: &mut AddrSpace, base: usize, elf: &'a ElfFile, file_key: 
                 )?;
                 continue;
             }
-            let load_flags = segement.flags | MappingFlags::WRITE;
             let pages = uspace.map_shared(
                 segement.vaddr.align_down_4k(), seg_align_size,
-                load_flags, None, PageSize::Size4K,
+                segement.flags, None, PageSize::Size4K,
             )?;
             let seg_data = elf.input
                 .get(segement.offset..segement.offset + segement.filesz as usize)
                 .ok_or(AxError::InvalidData)?;
             uspace.write(segement.vaddr, PageSize::Size4K, seg_data)?;
-            uspace.protect(
-                segement.vaddr.align_down_4k(),
-                seg_align_size,
-                segement.flags,
-            )?;
             TEXT_PAGE_CACHE.write().insert(cache_key, pages);
             continue;
         }
@@ -269,10 +263,11 @@ pub fn load_user_app(
         let ldso_ptr = _ldso_ptr;
         let ldso_file_key = _ldso_file_key;
 
-        match CACHED_ELF.read().get(&ldso_ptr) {
+        let cached_ldso = CACHED_ELF.read().get(&ldso_ptr).cloned();
+        match cached_ldso {
             Some(elf) => {
                 let ldso_parser =
-                    map_elf(uspace, starry_config::USER_INTERP_BASE, elf, ldso_file_key)?;
+                    map_elf(uspace, starry_config::USER_INTERP_BASE, elf.as_ref(), ldso_file_key)?;
                 Some((ldso_parser.entry(), ldso_parser.base()))
             }
             None => {

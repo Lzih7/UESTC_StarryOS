@@ -324,8 +324,7 @@ impl AddrSpace {
                                     && !Self::handle_cow_fault(
                                         addr,
                                         paddr,
-                                        // Add write to flags (area.flags contains write)
-                                        area.flags(),
+                                        area.flags() | MappingFlags::WRITE,
                                         page_size,
                                         &mut self.pt,
                                     )
@@ -561,7 +560,7 @@ impl AddrSpace {
                     return Self::handle_cow_fault(
                         vaddr,
                         paddr,
-                        orig_flags,
+                        orig_flags | MappingFlags::WRITE,
                         page_size,
                         &mut self.pt,
                     );

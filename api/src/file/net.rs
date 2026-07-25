@@ -1,4 +1,7 @@
-use core::{ffi::c_int, net::SocketAddr};
+use core::{
+    ffi::c_int,
+    net::{Ipv4Addr, SocketAddr},
+};
 
 use alloc::sync::Arc;
 use axerrno::{AxError, LinuxError, LinuxResult};
@@ -15,6 +18,10 @@ use crate::file::get_file_like;
 use crate::signal::have_signals;
 
 use super::{FileLike, Kstat};
+
+fn current_ipv4_addr() -> Option<Ipv4Addr> {
+    axnet::configured_ipv4_addr().map(|ip| Ipv4Addr::from(ip.0))
+}
 
 pub enum Socket {
     Udp(Mutex<UdpSocket>),
@@ -75,10 +82,21 @@ impl Socket {
                 }
                 if inner.local_addr().is_err() {
                     // 中文注释：Linux 允许未显式 `bind()` 的 UDP socket 直接
-                    // `sendto()`；内核会在真正发送前自动补一个临时端口。
-                    // 这里保留自动绑定语义，但不再像之前那样吞掉失败，避免
-                    // 后面继续以 `ENOTCONN` 的状态走到发送路径。
-                    inner.bind(SocketAddr::from(([0, 0, 0, 0], 0)))?;
+                    // `sendto()`；内核会在真正发送前自动补一个临时端口和可用本地 IP。
+                    // 之前统一绑成 `0.0.0.0:ephemeral`，对 DNS 这类外发 UDP 来说，
+                    // smoltcp 后续不一定能替我们补出真实源地址，结果就是报文入队了
+                    // 但迟迟看不到真正的 `ETH0 TX`。这里按目标地址选择本地 IP：
+                    // - loopback -> 127.0.0.1
+                    // - 其他 IPv4 -> AX_IP
+                    // 这样尽量贴近 Linux 的自动选源地址语义。
+                    let bind_addr = if addr.ip().is_loopback() {
+                        SocketAddr::from((Ipv4Addr::LOCALHOST, 0))
+                    } else if let Some(ip) = current_ipv4_addr() {
+                        SocketAddr::from((ip, 0))
+                    } else {
+                        SocketAddr::from(([0, 0, 0, 0], 0))
+                    };
+                    inner.bind(bind_addr)?;
                 }
                 Ok(inner.send_to(buf, addr)?)
             }

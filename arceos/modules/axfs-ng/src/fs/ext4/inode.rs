@@ -28,12 +28,24 @@ impl<M: RawMutex + Send + Sync + 'static> Inode<M> {
         Arc::new(Self { fs, ino, this })
     }
 
-    fn create_entry(&self, entry: &lwext4_rust::DirEntry, name: impl Into<String>) -> DirEntry<M> {
+    fn create_entry(
+        &self,
+        entry: &lwext4_rust::DirEntry,
+        name: impl Into<String>,
+        fs: &mut LwExt4Filesystem,
+    ) -> DirEntry<M> {
         let reference = Reference::new(
             self.this.as_ref().and_then(WeakDirEntry::upgrade),
             name.into(),
         );
-        if entry.inode_type() == InodeType::Directory {
+        let mut node_type = entry.inode_type();
+        if node_type == InodeType::Unknown {
+            let mut attr = lwext4_rust::FileAttr::default();
+            if fs.get_attr(entry.ino(), &mut attr).is_ok() {
+                node_type = attr.node_type;
+            }
+        }
+        if node_type == InodeType::Directory {
             DirEntry::new_dir(
                 |this| DirNode::new(Inode::new(self.fs.clone(), entry.ino(), Some(this))),
                 reference,
@@ -41,7 +53,7 @@ impl<M: RawMutex + Send + Sync + 'static> Inode<M> {
         } else {
             DirEntry::new_file(
                 FileNode::new(Inode::new(self.fs.clone(), entry.ino(), None)),
-                into_vfs_type(entry.inode_type()),
+                into_vfs_type(node_type),
                 reference,
             )
         }
@@ -50,7 +62,7 @@ impl<M: RawMutex + Send + Sync + 'static> Inode<M> {
     fn lookup_locked(&self, fs: &mut LwExt4Filesystem, name: &str) -> VfsResult<DirEntry<M>> {
         let mut result = fs.lookup(self.ino, name).map_err(into_vfs_err)?;
         let entry = result.entry();
-        Ok(self.create_entry(&entry, name))
+        Ok(self.create_entry(&entry, name, fs))
     }
 }
 
@@ -165,6 +177,7 @@ impl<M: RawMutex + Send + Sync + 'static> DirNodeOps<M> for Inode<M> {
         let mut fs = self.fs.lock();
         let mut reader = fs.read_dir(self.ino, offset).map_err(into_vfs_err)?;
         let mut count = 0;
+        const MAX_DIR_ENTRIES: usize = 100000;
         while let Some(entry) = reader.current() {
             let name = core::str::from_utf8(entry.name())
                 .map_err(|_| VfsError::EINVAL)?
@@ -176,6 +189,10 @@ impl<M: RawMutex + Send + Sync + 'static> DirNodeOps<M> for Inode<M> {
                 break;
             }
             count += 1;
+            if count >= MAX_DIR_ENTRIES {
+                log::warn!("ext4 read_dir: exceeded {} entries, breaking to avoid infinite loop", MAX_DIR_ENTRIES);
+                break;
+            }
         }
         Ok(count)
     }

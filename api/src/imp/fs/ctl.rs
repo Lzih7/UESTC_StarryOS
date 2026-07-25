@@ -28,7 +28,7 @@ use starry_core::{
 
 use crate::{
     file::{
-        Directory, FileLike, Stdin, Stdout, UnixSocket, cast_file_like_to_device,
+        Directory, DevTty, FileLike, Stdin, Stdout, UnixSocket, cast_file_like_to_device,
         get_file_like, register_special_file_rdev, resolve_at, with_fs,
     },
     imp::fs::mount::is_mount_readonly,
@@ -171,7 +171,7 @@ pub fn sys_ioctl(fd: i32, op: usize, argp: UserPtr<c_void>) -> LinuxResult<isize
         }
     }
 
-    if f.clone().into_any().is::<Stdin>() || f.clone().into_any().is::<Stdout>() {
+    if f.clone().into_any().is::<Stdin>() || f.clone().into_any().is::<Stdout>() || f.clone().into_any().is::<DevTty>() {
         let op = op as u32;
         match op {
             _ if op == TCGETS => {

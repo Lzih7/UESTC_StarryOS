@@ -138,6 +138,11 @@ fn post_trap_callback(tf: &mut TrapFrame, from_user: bool) {
     check_signals(tf, None);
 }
 
+/// 直接终止当前进程，不通过信号机制。用于 SIGSEGV 死循环等无法正常处理信号的情况。
+pub fn force_exit_current(exit_code: i32) -> ! {
+    do_exit(exit_code, true)
+}
+
 pub fn send_signal_thread(thr: &Thread, sig: SignalInfo) -> LinuxResult<()> {
     info!("Send signal {:?} to thread {}", sig.signo(), thr.tid());
     let Some(thr) = thr.data::<ThreadData>() else {

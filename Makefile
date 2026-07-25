@@ -1,6 +1,4 @@
 DOCKER ?= zhouzhouyi/os-contest:20260510
-RV_IMG_URL = https://github.com/oscomp/testsuits-for-oskernel/releases/download/pre-20250615/sdcard-rv.img.xz
-LA_IMG_URL = https://github.com/oscomp/testsuits-for-oskernel/releases/download/pre-20250615/sdcard-la.img.xz
 RV_LIBGCC_S_SO = /usr/riscv64-linux-gnu/lib/libgcc_s.so.1
 LA_LIBGCC_S_SO = /opt/gcc-13.2.0-loongarch64-linux-gnu/loongarch64-linux-gnu/lib64/libgcc_s.so.1
 
@@ -14,6 +12,9 @@ INIT_SH ?=
 RUSTUP_TOOLCHAIN ?= nightly-2025-05-20
 TEST_DISK_RV ?= ./sdcard-rv.img
 TEST_DISK_LA ?= ./sdcard-la.img
+# 比赛自动测试盘（含 LTP 测试用例的完整盘）下载源；本地无 .xz 时从这里下载
+RV_IMG_URL ?= https://github.com/oscomp/testsuits-for-oskernel/releases/download/pre-20250615/sdcard-rv.img.xz
+LA_IMG_URL ?= https://github.com/oscomp/testsuits-for-oskernel/releases/download/pre-20250615/sdcard-la.img.xz
 
 export A = $(PWD)
 export NO_AXSTD = y
@@ -40,14 +41,7 @@ else
 	$(error Unsupported ARCH=$(ARCH), expected riscv64 or loongarch64)
 endif
 
-# DISK_IMG: 如果指定了就用绝对路径传给 QEMU；否则走默认测试盘
-ifneq ($(strip $(DISK_IMG)),)
-  _QEMU_DISK := $(abspath $(DISK_IMG))
-  _COPY_TEST_DISK :=
-else
-  _QEMU_DISK := disk.img
-  _COPY_TEST_DISK := 1
-endif
+DISK_IMG_ARG := $(if $(strip $(DISK_IMG)),DISK_IMG="$(DISK_IMG)",)
 
 all: kernel
 
@@ -65,10 +59,10 @@ prepare:
 	fi
 
 rv:
-	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) LTP_CASES="$(CASES)" BOOT_MODE="$(BOOT_MODE)" INIT_SH="$(INIT_SH)" DISK_IMG="$(_QEMU_DISK)" $(MAKE) ARCH=riscv64 MODE=$(MODE) LOG=$(LOG) qemu
+	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) LTP_CASES="$(CASES)" BOOT_MODE="$(BOOT_MODE)" INIT_SH="$(INIT_SH)" $(DISK_IMG_ARG) $(MAKE) ARCH=riscv64 MODE=$(MODE) LOG=$(LOG) FEATURES="net fs" qemu
 
 la:
-	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) LTP_CASES="$(CASES)" BOOT_MODE="$(BOOT_MODE)" INIT_SH="$(INIT_SH)" DISK_IMG="$(_QEMU_DISK)" $(MAKE) ARCH=loongarch64 MODE=$(MODE) LOG=$(LOG) qemu
+	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) LTP_CASES="$(CASES)" BOOT_MODE="$(BOOT_MODE)" INIT_SH="$(INIT_SH)" $(DISK_IMG_ARG) $(MAKE) ARCH=loongarch64 MODE=$(MODE) LOG=$(LOG) FEATURES="net fs" qemu
 
 rv_build:
 	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) LTP_CASES="$(CASES)" BOOT_MODE="$(BOOT_MODE)" INIT_SH="$(INIT_SH)" $(MAKE) ARCH=riscv64 MODE=$(MODE) LOG=$(LOG) BUS=mmio build
@@ -94,18 +88,33 @@ kernel:
 	@$(MAKE) la_build MODE=$(MODE)
 
 prepare_disk:
-	@if [ "$(DISK_IMG)" = "disk.img" ] && [ -f "$(TEST_DISK)" ]; then \
-		cp "$(TEST_DISK)" arceos/disk.img; \
+	@if [ -n "$(strip $(DISK_IMG))" ]; then \
+		if [ ! -f "$(DISK_IMG)" ] && [ ! -f "arceos/$(DISK_IMG)" ]; then \
+			echo "Missing DISK_IMG: $(DISK_IMG)"; \
+			exit 1; \
+		fi; \
+	else \
+		src="$(TEST_DISK)"; \
+		if [ ! -f "$$src" ]; then \
+			echo "Missing test disk image: $$src"; \
+			exit 1; \
+		fi; \
+		case "$$src" in \
+			*.gz) echo "Decompressing $$src -> arceos/disk.img"; \
+			      gzip -dc "$$src" > arceos/disk.img ;; \
+			*)    echo "Copying $$src -> arceos/disk.img"; \
+			      cp "$$src" arceos/disk.img ;; \
+		esac; \
 	fi
 
 extra_imgs:
 	@bash ./gen_extra_imgs.sh
 
 run: prepare_disk defconfig
-	@PATH="$(PWD)/bin:$$PATH" RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) LTP_CASES="$(CASES)" BOOT_MODE="$(BOOT_MODE)" INIT_SH="$(INIT_SH)" DISK_IMG="$(DISK_IMG)" $(MAKE) -C arceos ARCH=$(ARCH) MODE=$(MODE) LOG=$(LOG) $(QEMU_ARGS) run
+	@PATH="$(PWD)/bin:$$PATH" RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) LTP_CASES="$(CASES)" BOOT_MODE="$(BOOT_MODE)" INIT_SH="$(INIT_SH)" $(DISK_IMG_ARG) $(MAKE) -C arceos ARCH=$(ARCH) MODE=$(MODE) LOG=$(LOG) FEATURES="$(FEATURES)" $(QEMU_ARGS) run
 
 qemu: prepare_disk defconfig
-	@PATH="$(PWD)/bin:$$PATH" RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) LTP_CASES="$(CASES)" BOOT_MODE="$(BOOT_MODE)" INIT_SH="$(INIT_SH)" DISK_IMG="$(DISK_IMG)" $(MAKE) -C arceos ARCH=$(ARCH) MODE=$(MODE) LOG=$(LOG) $(QEMU_ARGS) run
+	@PATH="$(PWD)/bin:$$PATH" RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) LTP_CASES="$(CASES)" BOOT_MODE="$(BOOT_MODE)" INIT_SH="$(INIT_SH)" $(DISK_IMG_ARG) $(MAKE) -C arceos ARCH=$(ARCH) MODE=$(MODE) LOG=$(LOG) FEATURES="$(FEATURES)" $(QEMU_ARGS) run
 
 build justrun debug disasm: prepare defconfig
 	@PATH="$(PWD)/bin:$$PATH" BOOT_MODE="$(BOOT_MODE)" INIT_SH="$(INIT_SH)" $(MAKE) -C arceos $@
@@ -120,14 +129,26 @@ clean:
 docker:
 	docker run --rm -it --platform linux/amd64 -v .:/code --entrypoint bash -w /code --privileged $(DOCKER) -lc 'export PATH=/code/bin:$$PATH; exec bash'
 
-get_img:
-	@if [ ! -f sdcard-rv.img ]; then \
-		curl -L "$(RV_IMG_URL)" -o sdcard-rv.img.xz; \
-		xz -dk sdcard-rv.img.xz; \
-	fi
-	@if [ ! -f sdcard-la.img ]; then \
-		curl -L "$(LA_IMG_URL)" -o sdcard-la.img.xz; \
-		xz -dk sdcard-la.img.xz; \
-	fi
+get_auto_test_img:
+	@for arch in rv la; do \
+		dst="sdcard-$$arch.img"; \
+		xz="sdcard-$$arch.img.xz"; \
+		if [ ! -f "$$dst" ]; then \
+			if [ ! -f "$$xz" ]; then \
+				case "$$arch" in \
+					rv) url="$(RV_IMG_URL)" ;; \
+					la) url="$(LA_IMG_URL)" ;; \
+				esac; \
+				echo "Downloading $$xz from $$url"; \
+				curl -L "$$url" -o "$$xz" || { rm -f "$$xz"; echo "Download failed: $$url" >&2; exit 1; }; \
+			else \
+				echo "Using existing $$xz"; \
+			fi; \
+			echo "Decompressing $$xz -> $$dst"; \
+			xz -dk "$$xz"; \
+		else \
+			echo "$$dst already exists, skip"; \
+		fi; \
+	done
 
-.PHONY: all prepare rv la rv_build la_build kernel prepare_disk extra_imgs build run justrun debug disasm defconfig qemu clean docker
+.PHONY: all prepare rv la rv_build la_build kernel prepare_disk extra_imgs build run justrun debug disasm defconfig qemu clean docker get_auto_test_img

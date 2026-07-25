@@ -619,10 +619,6 @@ pub fn sys_mmap(
                     file: file.clone_inner(),
                 });
             }
-            // NOTE: 原 text cache 拦截路径已移除。
-            // ENABLE_TEXT_CACHE 仅影响 map_elf 中的 TEXT_PAGE_CACHE（主二进制/ld.so），
-            // 不再拦截 sys_mmap 的 PRIVATE+EXEC 映射以避免内存泄漏。
-            // glibc 动态库的 text 页按普通 Alloc 方式分配，进程退出时正确释放。
         }
     }
 

@@ -337,6 +337,8 @@ cleanup_background_test_processes() {
             esac
         done
     done
+
+    print_runtime_storage_and_memory "after cleanup"
 }
 
 cleanup_lmbench_tmp_artifacts() {
@@ -407,6 +409,15 @@ run_other_tests() {
     # timeout 60 ./libctest_testcode.sh
     timeout 60 ./libcbench_testcode.sh
 
+    cd /tmp
+    ln -v -sf /musl/busybox busybox
+    ln -v -sf /musl/iozone iozone
+    timeout 300 /musl/iozone_testcode.sh
+
+    ln -v -sf /glibc/busybox busybox
+    ln -v -sf /glibc/iozone iozone
+    timeout 300 /glibc/iozone_testcode.sh
+
     cd /musl
     run_one_iperf_suite musl
     cleanup_background_test_processes
@@ -425,14 +436,7 @@ run_other_tests() {
     _run_cyclictest_suite glibc
     cleanup_background_test_processes
 
-    cd /tmp
-    ln -v -s /musl/busybox busybox
     
-    ln -v -s /musl/iozone iozone
-    timeout 300 /musl/iozone_testcode.sh
-
-    ln -v -s /glibc/iozone iozone
-    timeout 300 /glibc/iozone_testcode.sh
 
     cleanup_background_test_processes
 

@@ -123,9 +123,12 @@ extern "C" {
 #define CONFIG_BLOCK_DEV_ENABLE_STATS 1
 #endif
 
-/**@brief   Cache size of block device.*/
+/**@brief   Cache size of block device.
+ * 原值 8 太小：write-back=1 下脏块不自动刷盘，lat_fs 这类高频创建/删除
+ * 会很快弄脏 >8 个不同元数据块（目录块、inode 位图、inode 表、组描述符、
+ * 超级块…），cache 满后无法淘汰，creat 卡死。调大到 64 给元数据足够余量。 */
 #ifndef CONFIG_BLOCK_DEV_CACHE_SIZE
-#define CONFIG_BLOCK_DEV_CACHE_SIZE 8
+#define CONFIG_BLOCK_DEV_CACHE_SIZE 64
 #endif
 
 

@@ -133,6 +133,14 @@ pub fn sys_openat(
         dirfd, path, flags, mode
     );
 
+    // `/dev/tty` 不走文件系统，直接返回一个指向
+    // stdin/stdout 的 FileLike，避免 devtmpfs 设备节点的阻塞问题。
+    if path == "/dev/tty" && flags as u32 & O_PATH == 0 {
+        let devtty = crate::file::DevTty;
+        let fd = devtty.add_to_fd_table()?;
+        return Ok(fd as isize);
+    }
+
     let mode = mode & !current_umask();
     let flags_u32 = flags as u32;
     let euid = sys_geteuid()? as u32;

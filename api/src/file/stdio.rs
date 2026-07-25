@@ -198,3 +198,42 @@ impl super::FileLike for Stdout {
         })
     }
 }
+
+/// `/dev/tty` – delegates to stdin/stdout so interactive prompts
+/// (e.g. git credential) work without a separate device node.
+pub struct DevTty;
+
+impl super::FileLike for DevTty {
+    fn read(&self, buf: &mut [u8]) -> LinuxResult<usize> {
+        stdin().read(buf)
+    }
+
+    fn write(&self, buf: &[u8]) -> LinuxResult<usize> {
+        stdout().write(buf)
+    }
+
+    fn stat(&self) -> LinuxResult<Kstat> {
+        Ok(Kstat {
+            mode: S_IFCHR | 0o620u32,
+            ..Default::default()
+        })
+    }
+
+    fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+
+    fn poll(&self) -> LinuxResult<PollState> {
+        stdin().poll()
+    }
+
+    fn close(self: Arc<Self>) -> LinuxResult {
+        use core::sync::atomic::Ordering;
+        const ICRNL: u32 = 0x0000_0100;
+        let flags = CONSOLE_INPUT_FLAGS.load(Ordering::Relaxed);
+        if flags & ICRNL == 0 {
+            CONSOLE_INPUT_FLAGS.store(flags | ICRNL, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+}

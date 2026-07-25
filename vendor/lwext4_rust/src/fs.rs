@@ -123,6 +123,19 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
     pub fn set_symlink(&mut self, ino: u32, buf: &[u8]) -> Ext4Result<()> {
         self.inode_ref(ino)?.set_symlink(buf)
     }
+    /// Read inline symlink target directly from ext4_inode.i_blocks.
+    /// Needed because ext4_fread may not handle symlink i_blocks correctly.
+    pub fn read_symlink(&mut self, ino: u32) -> Ext4Result<alloc::vec::Vec<u8>> {
+        use core::mem::offset_of;
+        let inode_ref = self.inode_ref(ino)?;
+        let sz = inode_ref.size() as usize;
+        if sz >= 60 {
+            return Err(Ext4Error::new(22, None));
+        }
+        let raw = unsafe { &*inode_ref.inner.inode };
+        let ptr = unsafe { (raw as *const _ as *const u8).add(offset_of!(ext4_inode, blocks)) };
+        Ok(unsafe { core::slice::from_raw_parts(ptr, sz) }.to_vec())
+    }
     pub fn lookup(&mut self, parent: u32, name: &str) -> Ext4Result<DirLookupResult<Hal>> {
         self.inode_ref(parent)?.lookup(name)
     }
