@@ -606,6 +606,38 @@ fn handle_syscall_impl(tf: &mut TrapFrame, sysno: Sysno) -> LinuxResult<isize> {
         Sysno::clone3 => Err(LinuxError::ENOSYS),
         Sysno::rseq => Err(LinuxError::ENOSYS),
 
+        // reboot(2): magic1=LINUX_REBOOT_MAGIC1, arg3=cmd
+        //   RB_AUTOBOOT      = 0x01234567  (restart)
+        //   RB_POWER_OFF     = 0x4321FEDC  (poweroff)
+        //   RB_HALT_SYSTEM   = 0xCDEF0123  (halt)
+        //   RB_SW_SUSPEND    = 0xD000FCE2  (suspend, not supported)
+        Sysno::reboot => {
+            let magic1 = tf.arg0() as u32;
+            let magic2 = tf.arg1() as u32;
+            let cmd = tf.arg3() as u32;
+            const MAGIC1: u32 = 0xfee1dead;
+            const MAGIC2A: u32 = 0x28121969;
+            const MAGIC2B: u32 = 0x05121996;
+            const MAGIC2C: u32 = 0x16041998;
+            const RB_AUTOBOOT: u32 = 0x01234567;
+            const RB_POWER_OFF: u32 = 0x4321fedc;
+            const RB_HALT_SYSTEM: u32 = 0xcdef0123;
+            if magic1 != MAGIC1 || (magic2 != MAGIC2A && magic2 != MAGIC2B && magic2 != MAGIC2C) {
+                warn!("reboot: bad magic {:#x} {:#x}", magic1, magic2);
+                return Err(LinuxError::EINVAL);
+            }
+            match cmd {
+                RB_AUTOBOOT | RB_POWER_OFF | RB_HALT_SYSTEM => {
+                    info!("reboot: cmd={:#x}, shutting down", cmd);
+                    axhal::misc::terminate();
+                }
+                _ => {
+                    warn!("reboot: unsupported cmd {:#x}", cmd);
+                    Err(LinuxError::EINVAL)
+                }
+            }
+        }
+
         _ => {
             warn!("Unimplemented syscall: {}", sysno);
             Err(LinuxError::ENOSYS)
