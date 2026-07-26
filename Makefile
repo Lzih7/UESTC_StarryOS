@@ -76,7 +76,7 @@ rv_build:
 	@cp $(DIR)_riscv64-qemu-virt.bin ./kernel-rv
 
 la_build:
-	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) LTP_CASES="$(CASES)" BOOT_MODE="$(BOOT_MODE)" INIT_SH="$(INIT_SH)"  $(MAKE) ARCH=loongarch64 MODE=$(MODE) LOG=$(LOG) SMP=$(LA_SMP) MEM=$(LA_MEM)FEATURES="$(FEATURES)" build
+	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) LTP_CASES="$(CASES)" BOOT_MODE="$(BOOT_MODE)" INIT_SH="$(INIT_SH)"  $(MAKE) ARCH=loongarch64 MODE=$(MODE) LOG=$(LOG) SMP=$(LA_SMP) MEM=$(LA_MEM) FEATURES="$(FEATURES)" build
 	@cp $(DIR)_loongarch64-qemu-virt.elf ./kernel-la
 
 rv_vf2_build:
