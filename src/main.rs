@@ -120,8 +120,8 @@ const EMBEDDED_LIBGCC_S_SO: &[u8] = include_bytes!(
 const EMBEDDED_LIBGCC_S_SO: &[u8] = &[];
 
 fn ensure_libgcc_runtime() {
-    // 2026-init.sh 走 ext4 原版 libgcc_s.so.1，不需要内核嵌入的
-    if option_env!("INIT_SH") == Some("2026-init.sh") {
+    // 2026-init.sh / vf2_2k1000.sh 不需要内核嵌入的 libgcc_s.so.1
+    if option_env!("INIT_SH") == Some("2026-init.sh") || option_env!("INIT_SH") == Some("vf2_2k1000.sh") {
         return;
     }
     // 中文注释：评测盘是系统提供的，不能直接修改；
@@ -156,6 +156,7 @@ fn ensure_libgcc_runtime() {
 fn build_init_script() -> (&'static str, String) {
     match option_env!("INIT_SH") {
         Some("2026-init.sh") => ("/musl/busybox", include_str!("2026-init.sh").to_string()),
+        Some("vf2_2k1000.sh") => ("/musl/busybox", include_str!("vf2_2k1000.sh").to_string()),
         Some(init_sh) if !init_sh.is_empty() && init_sh != "init.sh" => {
             warn!("unknown INIT_SH={init_sh}, fallback to contest init.sh");
             (
@@ -213,7 +214,7 @@ fn main() {
     // 跨文件系统 symlink（ext4 /lib → tmpfs /tmp/lib）在 VFS 层可能
     // 解析失败。直接把 ld.so 复制到 /lib/ 下作为普通文件更可靠。
     // 此逻辑仅在 INIT_SH=2026-init.sh 时编译，不影响原有 LTP 路径。
-    if option_env!("INIT_SH") == Some("2026-init.sh") {
+    if option_env!("INIT_SH") == Some("2026-init.sh") || option_env!("INIT_SH") == Some("vf2_2k1000.sh") {
         let fs = FS_CONTEXT.lock();
 
         if fs.metadata("/lib").is_err() {
@@ -276,7 +277,7 @@ fn main() {
     if let Some(init_sh) = option_env!("INIT_SH") {
         if !init_sh.is_empty() {
             envs.push(format!("INIT_SH={init_sh}"));
-            if init_sh == "2026-init.sh" {
+            if init_sh == "2026-init.sh" || init_sh == "vf2_2k1000.sh" {
                 // 中文注释：2025 路线当前走的是最小串口 shell，
                 // 这里先把最基本的终端环境补齐，避免 `vim`/`less`
                 // 一上来就因为 `TERM` 或窗口大小缺失退化。
@@ -327,9 +328,10 @@ fn main() {
     } else {
         init_runner
     };
-    let exit_code = if option_env!("INIT_SH") == Some("2026-init.sh") {
-        warn!("Running 2026 init script via {}", init_runner);
-        let args = [init_runner, "sh", "-c", init.as_str()]
+    let exit_code = if option_env!("INIT_SH") == Some("2026-init.sh") || option_env!("INIT_SH") == Some("vf2_2k1000.sh") {
+        let runner = if option_env!("INIT_SH") == Some("vf2_2k1000.sh") { busybox_path } else { init_runner };
+        warn!("Running {} init script via {}", option_env!("INIT_SH").unwrap_or(""), runner);
+        let args = [runner, "sh", "-c", init.as_str()]
             .map(|s| s.to_string())
             .to_vec();
         entry::run_user_app(&args, &envs)

@@ -82,6 +82,7 @@ la_build:
 rv_vf2_build:
 	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) BOOT_MODE="shell" INIT_SH="vf2_2k1000.sh" FEATURES="$(FEATURES) driver-jh7110-sd" IP=$(VF2_IP) GW=$(VF2_GW) $(MAKE) ARCH=riscv64 PLATFORM=riscv64-starfive-vf2 SMP=1 MEM=2G BLK=y MODE=$(MODE) LOG=$(LOG) build
 	@cp $(DIR)_riscv64-starfive-vf2.bin ./kernel-rv-vf2
+	@mkdir -p ./tftpboot && cp $(DIR)_riscv64-starfive-vf2.bin ./tftpboot/starryos.bin
 
 la_2k_build:
 	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) BOOT_MODE="shell" INIT_SH="$(INIT_SH)" $(MAKE) ARCH=loongarch64 PLATFORM=loongarch64-ls2k1000 BLK=y MODE=$(MODE) LOG=$(LOG) FEATURES="$(FEATURES)" build

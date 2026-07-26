@@ -81,11 +81,11 @@ if [ "${PREWARM:-0}" = "1" ] && [ -d "$RUSTC_BIN" ]; then
         fi
     done
 
-    # 所有 .so：并发 cp 到 /tmp/lib/，原位置替换成 symlink
+    # 所有 .so：frontground cp 到 /tmp/lib/，原位置替换成 symlink
     echo "[prewarm]   copying *.so -> /tmp/lib/"
     for so in "$RUSTC_LIB"/*.so; do
         if [ -f "$so" ] && [ ! -L "$so" ]; then
-            (
+
                 so_name="${so##*/}"
                 sz=$(/musl/busybox stat -c%s "$so" 2>/dev/null || echo "?")
                 if /musl/busybox cp "$so" "/tmp/lib/$so_name" 2>/dev/null; then
@@ -96,13 +96,13 @@ if [ "${PREWARM:-0}" = "1" ] && [ -d "$RUSTC_BIN" ]; then
                 else
                     printf "[prewarm]     %-40s FAIL\n" "${so##*/}"
                 fi
-            ) &
+            
         elif [ -L "$so" ]; then
             tgt=$(/musl/busybox readlink "$so" 2>/dev/null || echo "?")
             echo "[prewarm]     ${so##*/} (skip symlink -> ${tgt})"
         fi
     done
-    wait  # 等所有 .so 复制完成
+echo "[prewarm]   .so copy done"
 
     # rustlib — cp -r 有 bug，直接用 symlink，src 在 ext4 上不变
     RUSTLIB_SRC="$RUSTC_LIB/rustlib/${RUSTLIB_TRIPLE}"
@@ -144,11 +144,10 @@ if [ "${PREWARM:-0}" = "1" ] && [ -d "$RUSTC_BIN" ]; then
         echo "[prewarm]   cp libgcc_s.so.1 -> libgcc_s.so"
         /musl/busybox cp "$SYSLIB_DIR/libgcc_s.so.1" "$SYSLIB_DIR/libgcc_s.so" 2>/dev/null
         /musl/busybox cp "$SYSLIB_DIR/libgcc_s.so.1" /tmp/lib/libgcc_s.so 2>/dev/null
-        # 并发预热：.so 复制、lld、系统库一起读，充分利用多核 I/O
-        echo "[prewarm]   warming rust-lld block cache (parallel)..."
-        ( /musl/busybox cat "$RUST_LLD" > /dev/null && \
-          echo "[prewarm]   rust-lld warm done" ) &
-        LLD_WARM_PID=$!
+        # frontground预热：.so 复制、lld、系统库一起读，充分利用多核 I/O
+        echo "[prewarm]   warming rust-lld block cache (foreground)..."
+        /musl/busybox cat "$RUST_LLD" > /dev/null && \
+          echo "[prewarm]   rust-lld warm done"
     fi
 
     echo "[prewarm] done"
@@ -160,7 +159,7 @@ fi
 # 系统库暖 ext4 block cache（不改文件，纯读）
 # ================================================================
 if [ "${PREWARM:-0}" = "1" ]; then
-echo "[prewarm] warming system libs block cache (parallel)..."
+echo "[prewarm] warming system libs block cache (foreground)..."
 for lib in \
     "$SYSLIB_DIR"/libc.so.6 \
     "$SYSLIB_DIR"/libm.so.6 \
@@ -170,12 +169,11 @@ for lib in \
     /glibc/lib/libc.so.6 \
     /glibc/lib/libm.so.6; do
     if [ -f "$lib" ]; then
-        ( /musl/busybox cat "$lib" > /dev/null 2>/dev/null && \
+        /musl/busybox cat "$lib" > /dev/null 2>/dev/null && \
           printf "[prewarm]   %s ok\n" "$lib" || \
-          printf "[prewarm]   %s FAIL\n" "$lib" ) &
+          printf "[prewarm]   %s FAIL\n" "$lib" 
     fi
 done
-wait
 # libc/libm 在 /glibc/lib，ld.so 默认搜 /lib/，建 symlink 不污染 LD_LIBRARY_PATH
 /musl/busybox rm -f /tmp/lib/libc.so.6 /tmp/lib/libm.so.6 2>/dev/null
 /musl/busybox ln -sf /glibc/lib/libc.so.6 /lib/libc.so.6 2>/dev/null
