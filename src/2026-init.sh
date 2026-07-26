@@ -339,14 +339,14 @@ kill $SERVER_PID 2>/dev/null
 
 ./buildstorm_testcode.sh 
 
-# echo "==== done ===="
-# /musl/busybox poweroff -f 2>/dev/null
-# while true; do /musl/busybox sleep 1; done
+echo "==== done ===="
+/musl/busybox poweroff -f 2>/dev/null
+while true; do /musl/busybox sleep 1; done
 
 
 
-while true; do
-    /musl/busybox sh -i
-    echo "#### shell exited, restarting ####"
-    /musl/busybox sleep 1
-done
+# while true; do
+#     /musl/busybox sh -i
+#     echo "#### shell exited, restarting ####"
+#     /musl/busybox sleep 1
+# done

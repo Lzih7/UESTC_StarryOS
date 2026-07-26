@@ -4,13 +4,18 @@ LA_LIBGCC_S_SO = /opt/gcc-13.2.0-loongarch64-linux-gnu/loongarch64-linux-gnu/lib
 
 
 ARCH ?= riscv64
-SMP ?= 1
-MEM ?= 1G
+SMP ?= 8
+MEM ?= 16G
 MODE ?= release
-LOG ?= off
+LOG ?= warn
+FEATURES ?= net fs page-alloc-64g smp
+LA_SMP ?= 12
+LA_MEM ?= 36G
+RV_SMP ?= 8
+RV_MEM ?= 16G
 CASES ?=
-BOOT_MODE ?= test
-INIT_SH ?=
+BOOT_MODE ?= shell
+INIT_SH ?= 2026-init.sh
 RUSTUP_TOOLCHAIN ?= nightly-2025-05-20
 TEST_DISK_RV ?= ./sdcard-rv.img
 TEST_DISK_LA ?= ./sdcard-la.img
@@ -61,25 +66,25 @@ prepare:
 	fi
 
 rv:
-	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) LTP_CASES="$(CASES)" BOOT_MODE="$(BOOT_MODE)" INIT_SH="$(INIT_SH)" $(DISK_IMG_ARG) $(MAKE) ARCH=riscv64 MODE=$(MODE) LOG=$(LOG) SMP=$(SMP) MEM=$(MEM) FEATURES="net fs" qemu
+	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) LTP_CASES="$(CASES)" BOOT_MODE="$(BOOT_MODE)" INIT_SH="$(INIT_SH)"  $(MAKE) ARCH=riscv64     MODE=$(MODE) LOG=$(LOG) SMP=$(RV_SMP) MEM=$(RV_MEM)  FEATURES="$(FEATURES)" $(DISK_IMG_ARG) qemu
 
 la:
-	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) LTP_CASES="$(CASES)" BOOT_MODE="$(BOOT_MODE)" INIT_SH="$(INIT_SH)" $(DISK_IMG_ARG) $(MAKE) ARCH=loongarch64 MODE=$(MODE) LOG=$(LOG) SMP=$(SMP) MEM=$(MEM) FEATURES="net fs" qemu
+	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) LTP_CASES="$(CASES)" BOOT_MODE="$(BOOT_MODE)" INIT_SH="$(INIT_SH)"  $(MAKE) ARCH=loongarch64 MODE=$(MODE) LOG=$(LOG) SMP=$(LA_SMP) MEM=$(LA_MEM)  FEATURES="$(FEATURES)" $(DISK_IMG_ARG) qemu
 
 rv_build:
-	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) LTP_CASES="$(CASES)" BOOT_MODE="$(BOOT_MODE)" INIT_SH="$(INIT_SH)" $(MAKE) ARCH=riscv64 MODE=$(MODE) LOG=$(LOG) BUS=mmio build
+	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) LTP_CASES="$(CASES)" BOOT_MODE="$(BOOT_MODE)" INIT_SH="$(INIT_SH)"  $(MAKE) ARCH=riscv64     MODE=$(MODE) LOG=$(LOG) SMP=$(RV_SMP) MEM=$(RV_MEM) BUS=mmio FEATURES="$(FEATURES)" build
 	@cp $(DIR)_riscv64-qemu-virt.bin ./kernel-rv
 
 la_build:
-	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) LTP_CASES="$(CASES)" BOOT_MODE="$(BOOT_MODE)" INIT_SH="$(INIT_SH)" $(MAKE) ARCH=loongarch64 MODE=$(MODE) LOG=$(LOG) build
+	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) LTP_CASES="$(CASES)" BOOT_MODE="$(BOOT_MODE)" INIT_SH="$(INIT_SH)"  $(MAKE) ARCH=loongarch64 MODE=$(MODE) LOG=$(LOG) SMP=$(LA_SMP) MEM=$(LA_MEM)FEATURES="$(FEATURES)" build
 	@cp $(DIR)_loongarch64-qemu-virt.elf ./kernel-la
 
 rv_vf2_build:
-	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) BOOT_MODE="shell" INIT_SH="$(INIT_SH)" FEATURES="driver-jh7110-sd driver-dwmac" IP=$(VF2_IP) GW=$(VF2_GW) $(MAKE) ARCH=riscv64 PLATFORM=riscv64-starfive-vf2 BLK=y MODE=$(MODE) LOG=$(LOG) build
+	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) BOOT_MODE="shell" INIT_SH="vf2_2k1000.sh" FEATURES="$(FEATURES) driver-jh7110-sd" IP=$(VF2_IP) GW=$(VF2_GW) $(MAKE) ARCH=riscv64 PLATFORM=riscv64-starfive-vf2 SMP=1 MEM=2G BLK=y MODE=$(MODE) LOG=$(LOG) build
 	@cp $(DIR)_riscv64-starfive-vf2.bin ./kernel-rv-vf2
 
 la_2k_build:
-	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) BOOT_MODE="shell" INIT_SH="$(INIT_SH)" $(MAKE) ARCH=loongarch64 PLATFORM=loongarch64-ls2k1000 BLK=y MODE=$(MODE) LOG=$(LOG) build
+	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) BOOT_MODE="shell" INIT_SH="$(INIT_SH)" $(MAKE) ARCH=loongarch64 PLATFORM=loongarch64-ls2k1000 BLK=y MODE=$(MODE) LOG=$(LOG) FEATURES="$(FEATURES)" build
 	@cp $(DIR)_loongarch64-ls2k1000.bin ./kernel-la-2k
 
 rv_vf2: rv_vf2_build
