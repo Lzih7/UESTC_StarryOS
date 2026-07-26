@@ -606,7 +606,7 @@ fn handle_syscall_impl(tf: &mut TrapFrame, sysno: Sysno) -> LinuxResult<isize> {
         Sysno::clone3 => Err(LinuxError::ENOSYS),
         Sysno::rseq => Err(LinuxError::ENOSYS),
 
-        // reboot(2): magic1=LINUX_REBOOT_MAGIC1, arg3=cmd
+        // reboot(2): int reboot(int magic1, int magic2, int cmd, void *arg)
         //   RB_AUTOBOOT      = 0x01234567  (restart)
         //   RB_POWER_OFF     = 0x4321FEDC  (poweroff)
         //   RB_HALT_SYSTEM   = 0xCDEF0123  (halt)
@@ -614,7 +614,7 @@ fn handle_syscall_impl(tf: &mut TrapFrame, sysno: Sysno) -> LinuxResult<isize> {
         Sysno::reboot => {
             let magic1 = tf.arg0() as u32;
             let magic2 = tf.arg1() as u32;
-            let cmd = tf.arg3() as u32;
+            let cmd = tf.arg2() as u32;
             const MAGIC1: u32 = 0xfee1dead;
             const MAGIC2A: u32 = 0x28121969;
             const MAGIC2B: u32 = 0x05121996;

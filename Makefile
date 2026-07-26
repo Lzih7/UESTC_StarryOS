@@ -8,7 +8,7 @@ SMP ?= 8
 MEM ?= 16G
 MODE ?= release
 LOG ?= warn
-FEATURES ?= net fs page-alloc-64g smp
+FEATURES ?= net,fs,page-alloc-64g,smp
 LA_SMP ?= 12
 LA_MEM ?= 36G
 RV_SMP ?= 8
@@ -30,6 +30,8 @@ export BLK = y
 export NET = y
 VF2_IP ?= 192.168.2.2
 VF2_GW ?= 192.168.2.1
+LS2K_IP ?= 192.168.2.2
+LS2K_GW ?= 192.168.2.1
 export BOOT_MODE
 export INIT_SH
 export LTP_CASES
@@ -80,13 +82,14 @@ la_build:
 	@cp $(DIR)_loongarch64-qemu-virt.elf ./kernel-la
 
 rv_vf2_build:
-	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) BOOT_MODE="shell" INIT_SH="vf2_2k1000.sh" FEATURES="$(FEATURES) driver-jh7110-sd" IP=$(VF2_IP) GW=$(VF2_GW) $(MAKE) ARCH=riscv64 PLATFORM=riscv64-starfive-vf2 SMP=1 MEM=2G BLK=y MODE=$(MODE) LOG=$(LOG) build
+	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) BOOT_MODE="shell" INIT_SH="vf2_2k1000.sh" FEATURES="$(FEATURES),driver-jh7110-sd" IP=$(VF2_IP) GW=$(VF2_GW) $(MAKE) ARCH=riscv64 PLATFORM=riscv64-starfive-vf2 SMP=1 MEM=2G BLK=y MODE=$(MODE) LOG=$(LOG) build
 	@cp $(DIR)_riscv64-starfive-vf2.bin ./kernel-rv-vf2
 	@mkdir -p ./tftpboot && cp $(DIR)_riscv64-starfive-vf2.bin ./tftpboot/starryos.bin
 
 la_2k_build:
-	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) BOOT_MODE="shell" INIT_SH="$(INIT_SH)" $(MAKE) ARCH=loongarch64 PLATFORM=loongarch64-ls2k1000 BLK=y MODE=$(MODE) LOG=$(LOG) FEATURES="$(FEATURES)" build
+	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) BOOT_MODE="shell" INIT_SH="vf2_2k1000.sh" FEATURES="$(FEATURES)" IP=$(LS2K_IP) GW=$(LS2K_GW) $(MAKE) ARCH=loongarch64 PLATFORM=loongarch64-ls2k1000 BLK=y MODE=$(MODE) LOG=$(LOG) build
 	@cp $(DIR)_loongarch64-ls2k1000.bin ./kernel-la-2k
+	@mkdir -p ./tftpboot && cp $(DIR)_loongarch64-ls2k1000.bin ./tftpboot/kernel-la-2k.bin
 
 rv_vf2: rv_vf2_build
 la_2k: la_2k_build
