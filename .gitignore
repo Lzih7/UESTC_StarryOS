@@ -14,6 +14,8 @@
 *.img
 /kernel-rv
 /kernel-la
+/kernel-rv-vf2
+/kernel-la-2k
 /.cargo
 /.crates*
 /mnt
@@ -36,3 +38,13 @@ auto-test/*
 /.claude/
 os_serial_out_la.txt
 os_serial_out_rv.txt
+2026-bak/
+2026/testsuits-for-oskernel/
+log
+*.gz
+.disk.src
+test-case/
+
+# TFTP server root (kernel/images for VF2 download)
+/tftpboot/
+img_decode/
