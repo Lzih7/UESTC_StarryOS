@@ -48,3 +48,5 @@ test-case/
 # TFTP server root (kernel/images for VF2 download)
 /tftpboot/
 img_decode/
+sdcard-la-pub.img.gz
+sdcard-rv-pub.img.gz
