@@ -9,13 +9,13 @@ use alloc::{
     vec::Vec,
 };
 use axerrno::{AxError, AxResult, LinuxError, LinuxResult};
-use axsync::Mutex;
 use axfs_ng::FS_CONTEXT;
 use axhal::{
     mem::virt_to_phys,
     paging::{MappingFlags, PageSize},
 };
 use axmm::{AddrSpace, SharedPages};
+use axsync::Mutex;
 
 /// text 页缓存开关。只对 fs_bind 系列测试启用，避免影响其他 LTP 用例。
 pub static ENABLE_TEXT_CACHE: AtomicBool = AtomicBool::new(false);
@@ -66,7 +66,12 @@ pub fn map_trampoline(aspace: &mut AddrSpace) -> AxResult {
 ///
 /// # Returns
 /// - The entry point of the user app.
-fn map_elf<'a>(uspace: &mut AddrSpace, base: usize, elf: &'a ElfFile, file_key: (u64, u64)) -> AxResult<ELFParser<'a>> {
+fn map_elf<'a>(
+    uspace: &mut AddrSpace,
+    base: usize,
+    elf: &'a ElfFile,
+    file_key: (u64, u64),
+) -> AxResult<ELFParser<'a>> {
     let elf_parser = ELFParser::new(elf, base).map_err(|_| AxError::InvalidData)?;
     let use_cache = ENABLE_TEXT_CACHE.load(Ordering::Relaxed);
 
@@ -85,16 +90,23 @@ fn map_elf<'a>(uspace: &mut AddrSpace, base: usize, elf: &'a ElfFile, file_key: 
             let cache_key = (file_key.0, file_key.1, segement.offset, seg_align_size);
             if let Some(cached) = TEXT_PAGE_CACHE.read().get(&cache_key) {
                 uspace.map_shared(
-                    segement.vaddr.align_down_4k(), seg_align_size,
-                    segement.flags, Some(cached.clone()), PageSize::Size4K,
+                    segement.vaddr.align_down_4k(),
+                    seg_align_size,
+                    segement.flags,
+                    Some(cached.clone()),
+                    PageSize::Size4K,
                 )?;
                 continue;
             }
             let pages = uspace.map_shared(
-                segement.vaddr.align_down_4k(), seg_align_size,
-                segement.flags, None, PageSize::Size4K,
+                segement.vaddr.align_down_4k(),
+                seg_align_size,
+                segement.flags,
+                None,
+                PageSize::Size4K,
             )?;
-            let seg_data = elf.input
+            let seg_data = elf
+                .input
                 .get(segement.offset..segement.offset + segement.filesz as usize)
                 .ok_or(AxError::InvalidData)?;
             uspace.write(segement.vaddr, PageSize::Size4K, seg_data)?;
@@ -102,10 +114,14 @@ fn map_elf<'a>(uspace: &mut AddrSpace, base: usize, elf: &'a ElfFile, file_key: 
             continue;
         }
         uspace.map_alloc(
-            segement.vaddr.align_down_4k(), seg_align_size,
-            segement.flags, true, PageSize::Size4K,
+            segement.vaddr.align_down_4k(),
+            seg_align_size,
+            segement.flags,
+            true,
+            PageSize::Size4K,
         )?;
-        let seg_data = elf.input
+        let seg_data = elf
+            .input
             .get(segement.offset..segement.offset + segement.filesz as usize)
             .ok_or(AxError::InvalidData)?;
         uspace.write(segement.vaddr, PageSize::Size4K, seg_data)?;
@@ -132,7 +148,8 @@ static CACHED_ELF_DATA: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 pub fn clear_elf_cache() {
     CACHED_ELF.write().clear();
     for (ptr, len) in CACHED_ELF_DATA.lock().drain(..) {
-        let slice = unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(ptr as *mut u8, len)) };
+        let slice =
+            unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(ptr as *mut u8, len)) };
         drop(slice);
     }
 }
@@ -145,8 +162,7 @@ pub fn insert_elf_cache(path: &str) -> LinuxResult<()> {
     let len = file_data.len();
     let ptr = Box::into_raw(file_data);
     CACHED_ELF_DATA.lock().push((ptr as *mut u8 as usize, len));
-    let leaked: &'static [u8] =
-        unsafe { &*core::ptr::slice_from_raw_parts(ptr as *const u8, len) };
+    let leaked: &'static [u8] = unsafe { &*core::ptr::slice_from_raw_parts(ptr as *const u8, len) };
     let elf = ElfFile::new(leaked).map_err(|_| LinuxError::ENOEXEC)?;
     CACHED_ELF
         .write()
@@ -271,24 +287,23 @@ pub fn load_user_app(
                 Some((ldso_parser.entry(), ldso_parser.base()))
             }
             None => {
-                let file_data: Box<[u8]> =
-                    FS_CONTEXT.lock().read(ldso)?.into_boxed_slice();
+                let file_data: Box<[u8]> = FS_CONTEXT.lock().read(ldso)?.into_boxed_slice();
                 let len = file_data.len();
                 let data_ptr = Box::into_raw(file_data);
                 CACHED_ELF_DATA
                     .lock()
                     .push((data_ptr as *mut u8 as usize, len));
-                let leaked: &'static [u8] = unsafe {
-                    &*core::ptr::slice_from_raw_parts(data_ptr as *const u8, len)
-                };
-                let ldso_elf =
-                    ElfFile::new(leaked).map_err(|_| LinuxError::ENOEXEC)?;
-                let ldso_parser =
-                    map_elf(uspace, starry_config::USER_INTERP_BASE, &ldso_elf, ldso_file_key)?;
+                let leaked: &'static [u8] =
+                    unsafe { &*core::ptr::slice_from_raw_parts(data_ptr as *const u8, len) };
+                let ldso_elf = ElfFile::new(leaked).map_err(|_| LinuxError::ENOEXEC)?;
+                let ldso_parser = map_elf(
+                    uspace,
+                    starry_config::USER_INTERP_BASE,
+                    &ldso_elf,
+                    ldso_file_key,
+                )?;
                 let result = Some((ldso_parser.entry(), ldso_parser.base()));
-                CACHED_ELF
-                    .write()
-                    .insert(ldso_ptr, Arc::new(ldso_elf));
+                CACHED_ELF.write().insert(ldso_ptr, Arc::new(ldso_elf));
                 result
             }
         }

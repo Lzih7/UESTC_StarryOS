@@ -17,8 +17,8 @@ use linux_raw_sys::{
         POSIX_FADV_NORMAL, POSIX_FADV_RANDOM, POSIX_FADV_SEQUENTIAL, POSIX_FADV_WILLNEED,
         UTIME_NOW, UTIME_OMIT, linux_dirent64, timespec,
     },
-    ioctl::{FIONREAD, TIOCINQ, TIOCGPGRP, TIOCSPGRP},
     ioctl::{BLKGETSIZE, BLKGETSIZE64, BLKRAGET, BLKRASET, BLKROGET, BLKROSET},
+    ioctl::{FIONREAD, TIOCGPGRP, TIOCINQ, TIOCSPGRP},
     loop_device::{LOOP_CLR_FD, LOOP_GET_STATUS, LOOP_SET_FD, LOOP_SET_STATUS},
 };
 use starry_core::{
@@ -28,12 +28,12 @@ use starry_core::{
 
 use crate::{
     file::{
-        Directory, FileLike, Stdin, Stdout, UnixSocket, cast_file_like_to_device,
-        get_file_like, register_special_file_rdev, resolve_at, with_fs,
+        Directory, FileLike, Stdin, Stdout, UnixSocket, cast_file_like_to_device, get_file_like,
+        register_special_file_rdev, resolve_at, with_fs,
     },
     imp::fs::mount::is_mount_readonly,
     ptr::{UserConstPtr, UserPtr, nullable},
-    sys_geteuid, sys_getegid,
+    sys_getegid, sys_geteuid,
     time::TimeValueLike,
 };
 
@@ -193,12 +193,7 @@ pub fn sys_fchdir(dirfd: i32) -> LinuxResult<isize> {
 
     let dir = Directory::from_fd(dirfd)?;
     let stat = dir.stat()?;
-    check_chdir_perm(
-        NodeType::Directory,
-        stat.uid,
-        stat.gid,
-        stat.mode as u16,
-    )?;
+    check_chdir_perm(NodeType::Directory, stat.uid, stat.gid, stat.mode as u16)?;
 
     let entry = with_fs(dirfd, |fs| Ok(fs.current_dir().clone()))?;
     FS_CONTEXT.lock().set_current_dir(entry)?;
@@ -282,12 +277,12 @@ pub fn sys_mknodat(
     mode: u32,
     dev: u32,
 ) -> LinuxResult<isize> {
-    use linux_raw_sys::general::{S_IFIFO, S_IFCHR, S_IFBLK, S_IFREG, S_IFDIR};
-    
+    use linux_raw_sys::general::{S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFREG};
+
     let path_str = path.get_as_str()?;
     let file_type = mode & 0o170000;
     let perm = (mode & !current_umask() & 0o7777) as u16;
-    
+
     let node_type = match file_type {
         S_IFIFO => NodeType::Fifo,
         S_IFREG | 0 => NodeType::RegularFile,
@@ -296,9 +291,9 @@ pub fn sys_mknodat(
         S_IFDIR => return Err(LinuxError::EINVAL),
         _ => return Err(LinuxError::EINVAL),
     };
-    
+
     let permission = NodePermission::from_bits(perm).ok_or(LinuxError::EINVAL)?;
-    
+
     with_fs(dirfd, |fs| {
         // 中文注释：mknodat 需要和 openat/mkdirat 一样遵循 dirfd + 路径解析语义，
         // 不能直接把 path 当作 current_dir 下的单层名字。
@@ -424,7 +419,7 @@ pub fn sys_linkat(
     flags: u32,
 ) -> LinuxResult<isize> {
     const ST_RDONLY: u32 = 1;
-    
+
     let old_path = nullable!(old_path.get_as_str())?;
     let new_path = new_path.get_as_str()?;
     debug!(
@@ -446,7 +441,7 @@ pub fn sys_linkat(
     if old.is_dir() {
         return Err(LinuxError::EPERM);
     }
-    
+
     let (new_dir, new_name) = with_fs(new_dirfd, |fs| fs.resolve_nonexistent(new_path.into()))?;
 
     match new_dir.lookup_no_follow(new_name) {
@@ -458,12 +453,12 @@ pub fn sys_linkat(
     if !Arc::ptr_eq(&old.mountpoint(), &new_dir.mountpoint()) {
         return Err(LinuxError::EXDEV);
     }
-    
+
     let new_fs_stat = new_dir.filesystem().stat()?;
     if new_fs_stat.mount_flags & ST_RDONLY != 0 {
         return Err(LinuxError::EROFS);
     }
-    
+
     if crate::imp::fs::mount::is_mount_readonly(&new_dir) {
         return Err(LinuxError::EROFS);
     }
@@ -630,7 +625,7 @@ pub fn sys_getcwd(buf: UserPtr<u8>, size: isize) -> LinuxResult<isize> {
     if buf.is_null() {
         return Err(LinuxError::ERANGE);
     }
-    
+
     let buf = buf.get_as_mut_slice(size)?;
 
     let cwd = FS_CONTEXT.lock().current_dir().absolute_path()?;
@@ -725,21 +720,23 @@ pub fn sys_fchownat(
     flags: u32,
 ) -> LinuxResult<isize> {
     const ST_RDONLY: u32 = 1;
-    
+
     let path = nullable!(path.get_as_str())?;
     let euid = sys_geteuid()? as u32;
     let egid = sys_getegid()? as u32;
     let no_change_uid = u32::MAX;
     let no_change_gid = u32::MAX;
-    
+
     let file = resolve_at(dirfd, path, flags)?;
     let file_stat = file.stat()?;
-    
-    debug!("sys_fchownat <= euid={}, egid={}, uid={}, gid={}, file_uid={}, file_gid={}",
-        euid, egid, uid, gid, file_stat.uid, file_stat.gid);
-    
+
+    debug!(
+        "sys_fchownat <= euid={}, egid={}, uid={}, gid={}, file_uid={}, file_gid={}",
+        euid, egid, uid, gid, file_stat.uid, file_stat.gid
+    );
+
     let loc = file.into_file().ok_or(LinuxError::EBADF)?;
-    
+
     if uid != no_change_uid || gid != no_change_gid {
         let fs_stat = loc.filesystem().stat()?;
         let mount_flags = fs_stat.mount_flags;
@@ -747,7 +744,7 @@ pub fn sys_fchownat(
             return Err(LinuxError::EROFS);
         }
     }
-    
+
     if euid != 0 {
         if euid != file_stat.uid {
             return Err(LinuxError::EPERM);
@@ -793,7 +790,7 @@ pub fn sys_fchownat(
     } else if ownership_changed {
         metadata.mode = None;
     }
-    
+
     loc.update_metadata(metadata)?;
     Ok(0)
 }
@@ -815,7 +812,7 @@ pub fn sys_fchmodat(
 ) -> LinuxResult<isize> {
     const ST_RDONLY: u32 = 1;
     use starry_core::task::StarryTaskExt;
-    
+
     let path = nullable!(path.get_as_str())?;
     let perm_bits = (mode as u16) & 0o7777;
     let file = resolve_at(dirfd, path, flags)?
@@ -827,17 +824,17 @@ pub fn sys_fchmodat(
     if (mount_flags & ST_RDONLY != 0) || is_mount_readonly(&file) {
         return Err(LinuxError::EROFS);
     }
-    
+
     let metadata = file.metadata()?;
     let curr = starry_core::task::current();
     let proc_data = StarryTaskExt::of(&curr).process_data();
     let euid = proc_data.euid.load(core::sync::atomic::Ordering::Relaxed);
     let egid = proc_data.egid.load(core::sync::atomic::Ordering::Relaxed);
-    
+
     if euid != 0 && euid != metadata.uid {
         return Err(LinuxError::EPERM);
     }
-    
+
     let mut final_perm = perm_bits;
     let gid_matched = egid == metadata.gid
         || proc_data
@@ -850,7 +847,7 @@ pub fn sys_fchmodat(
         // 这里的“匹配”既包括 egid，也包括补充组；不能把 0o4000 误伤掉。
         final_perm &= !0o2000;
     }
-    
+
     file.update_metadata(MetadataUpdate {
         mode: Some(NodePermission::from_bits(final_perm).ok_or(LinuxError::EINVAL)?),
         ..Default::default()
@@ -1056,9 +1053,7 @@ pub fn sys_fadvise64(fd: i32, _offset: i64, _len: i64, advise: i32) -> LinuxResu
         | POSIX_FADV_SEQUENTIAL
         | POSIX_FADV_WILLNEED
         | POSIX_FADV_DONTNEED
-        | POSIX_FADV_NOREUSE => {
-            Ok(0)
-        }
+        | POSIX_FADV_NOREUSE => Ok(0),
         _ => Err(LinuxError::EINVAL),
     }
 }

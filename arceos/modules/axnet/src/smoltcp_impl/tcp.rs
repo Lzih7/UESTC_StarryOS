@@ -1,7 +1,7 @@
 use core::cell::UnsafeCell;
 use core::net::SocketAddr;
-use core::time::Duration;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use core::time::Duration;
 
 use axerrno::{AxError, AxResult, ax_err, ax_err_type};
 use axhal::time::{ticks_to_nanos, wall_time};
@@ -357,9 +357,7 @@ impl TcpSocket {
             return ax_err!(InvalidInput, "socket accept() failed: not listen");
         }
 
-        self.block_on(|| {
-            self.accept_once()
-        })
+        self.block_on(|| self.accept_once())
     }
 
     /// Tries to accept a connection once without sleeping.

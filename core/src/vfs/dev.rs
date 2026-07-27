@@ -293,12 +293,7 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
         register_loopdevice(loop_dev.clone());
         root.add(
             format!("loop{i}"),
-            Device::new_with_arc(
-                fs.clone(),
-                NodeType::BlockDevice,
-                dev_id,
-                loop_dev,
-            ),
+            Device::new_with_arc(fs.clone(), NodeType::BlockDevice, dev_id, loop_dev),
         );
     }
 

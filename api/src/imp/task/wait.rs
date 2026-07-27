@@ -1,8 +1,8 @@
 use alloc::vec::Vec;
 use axerrno::{LinuxError, LinuxResult};
 use axprocess::{Pid, Process};
-use axtask::current;
 use axsignal::Signo;
+use axtask::current;
 use bitflags::bitflags;
 use linux_raw_sys::general::{
     __WALL, __WCLONE, __WNOTHREAD, WCONTINUED, WEXITED, WNOHANG, WNOWAIT, WUNTRACED,

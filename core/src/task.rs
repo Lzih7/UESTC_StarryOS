@@ -309,7 +309,7 @@ pub struct ProcessData {
 
     /// The default mask for file permissions.
     pub umask: AtomicU32,
-    
+
     /// Real user ID
     pub uid: AtomicU32,
     /// Effective user ID
@@ -370,7 +370,7 @@ impl ProcessData {
             futex_table: FutexTable::new(),
 
             umask: AtomicU32::new(0o022),
-            
+
             // Default to root user (uid=0, gid=0)
             uid: AtomicU32::new(0),
             euid: AtomicU32::new(0),

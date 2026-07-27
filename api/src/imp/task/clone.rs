@@ -16,11 +16,10 @@ use starry_core::{
 };
 
 use crate::{
-    apply_wipe_on_fork_ranges,
-    clone_process_file_mappings,
+    apply_wipe_on_fork_ranges, clone_process_file_mappings,
     file::{FD_CLOEXEC_TABLE, FD_TABLE},
     imp::ipc::inherit_proc_shm,
-    ptr::UserPtr,
+    ptr::{UserConstPtr, UserPtr},
 };
 
 bitflags! {
@@ -212,14 +211,32 @@ pub fn sys_clone(
             exit_signal,
         );
         process_data.umask = AtomicU32::new(ext.process_data().umask.load(Ordering::SeqCst));
-        
+
         // Inherit uid/gid from parent process
-        process_data.uid.store(ext.process_data().uid.load(Ordering::SeqCst), Ordering::SeqCst);
-        process_data.euid.store(ext.process_data().euid.load(Ordering::SeqCst), Ordering::SeqCst);
-        process_data.suid.store(ext.process_data().suid.load(Ordering::SeqCst), Ordering::SeqCst);
-        process_data.gid.store(ext.process_data().gid.load(Ordering::SeqCst), Ordering::SeqCst);
-        process_data.egid.store(ext.process_data().egid.load(Ordering::SeqCst), Ordering::SeqCst);
-        process_data.sgid.store(ext.process_data().sgid.load(Ordering::SeqCst), Ordering::SeqCst);
+        process_data.uid.store(
+            ext.process_data().uid.load(Ordering::SeqCst),
+            Ordering::SeqCst,
+        );
+        process_data.euid.store(
+            ext.process_data().euid.load(Ordering::SeqCst),
+            Ordering::SeqCst,
+        );
+        process_data.suid.store(
+            ext.process_data().suid.load(Ordering::SeqCst),
+            Ordering::SeqCst,
+        );
+        process_data.gid.store(
+            ext.process_data().gid.load(Ordering::SeqCst),
+            Ordering::SeqCst,
+        );
+        process_data.egid.store(
+            ext.process_data().egid.load(Ordering::SeqCst),
+            Ordering::SeqCst,
+        );
+        process_data.sgid.store(
+            ext.process_data().sgid.load(Ordering::SeqCst),
+            Ordering::SeqCst,
+        );
         process_data
             .supplementary_gids
             .write()
@@ -305,6 +322,60 @@ pub fn sys_clone(
         .init_task(|| Arc::downgrade(&task));
 
     Ok(tid as _)
+}
+
+/// 使用 Linux 可扩展的 `clone3` 参数结构创建子任务。
+pub fn sys_clone3(
+    tf: &TrapFrame,
+    args: UserConstPtr<clone_args>,
+    size: usize,
+) -> LinuxResult<isize> {
+    // 小于 VER0 的长度无效；对于更大的结构，需要专门处理，不能静默接受
+    // 内核尚不认识且内容非零的尾部字段。
+    if size < CLONE_ARGS_SIZE_VER0 as usize{
+        return Err(LinuxError::EINVAL);
+    }
+    if size > CLONE_ARGS_SIZE_VER2 as usize{
+        return Err(LinuxError::E2BIG);
+    }
+    // 从用户空间安全读取 `args`。空指针或其他不可读指针必须
+    // 返回 EFAULT，绝不能直接解引用原始地址。
+    let a =args.get_as_ref()?;
+
+
+    // 在缩窄类型前检查 u64 类型的 flags 和其他字段。
+    // 第一阶段先拒绝尚不支持的 PIDFD、set_tid 和 cgroup 功能。
+    let flags = u32::try_from(a.flags).map_err(|_| LinuxError::EINVAL)?;
+    let stack = usize::try_from(a.stack).map_err(|_| LinuxError::EINVAL)?;
+    let parent_tid = usize::try_from(a.parent_tid).map_err(|_| LinuxError::EINVAL)?;
+    let tls = usize::try_from(a.tls).map_err(|_| LinuxError::EINVAL)?;
+    let stack_size = usize::try_from(a.stack_size).map_err(|_| LinuxError::EINVAL)?;
+    let child_tid = usize::try_from(a.child_tid).map_err(|_| LinuxError::EINVAL)?;
+    let exit_signal = u32::try_from(a.exit_signal).map_err(|_| LinuxError::EINVAL)?;
+    if flags & 0xff != 0 {
+        return Err(LinuxError::EINVAL);
+    }
+    if a.flags & CLONE_PIDFD as u64 != 0 || a.set_tid != 0 || a.cgroup != 0 || a.set_tid_size != 0 {
+        return Err(LinuxError::EINVAL);
+    }
+     if exit_signal & !0xff != 0   {
+        return Err(LinuxError::EINVAL);
+    }
+    // 将 clone3 描述的栈区间转换为 sys_clone 需要的子进程栈指针，
+    // 同时检查 stack + stack_size 是否发生整数溢出。
+    let child_stack = stack.checked_add(stack_size).ok_or(LinuxError::EINVAL)?;
+    // 合并 flags 和 exit_signal，然后复用 sys_clone，确保已有的
+    // 进程/线程创建逻辑以及架构上下文处理仍然只有一份。
+    let flag = flags | exit_signal;
+   #[cfg(any(target_arch = "x86_64", target_arch = "loongarch64"))]
+{
+    sys_clone(tf, flag, child_stack, parent_tid, child_tid, tls)
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "loongarch64")))]
+{
+    sys_clone(tf, flag, child_stack, parent_tid, tls, child_tid)
+}
 }
 
 pub fn sys_fork(tf: &TrapFrame) -> LinuxResult<isize> {

@@ -1,5 +1,10 @@
 use core::{fmt, time::Duration};
 
+use crate::{
+    file::get_file_like,
+    ptr::{UserConstPtr, UserPtr, nullable},
+    time::TimeValueLike,
+};
 use axerrno::{LinuxError, LinuxResult};
 use axhal::time::wall_time;
 use axsignal::SignalSet;
@@ -7,11 +12,6 @@ use bitmaps::Bitmap;
 use linux_raw_sys::{
     general::{__FD_SETSIZE, __kernel_fd_set, timespec, timeval},
     select_macros::{FD_ISSET, FD_SET, FD_ZERO},
-};
-use crate::{
-    file::get_file_like,
-    ptr::{UserConstPtr, UserPtr, nullable},
-    time::TimeValueLike,
 };
 
 struct FdSet(Bitmap<{ __FD_SETSIZE as usize }>);

@@ -112,8 +112,7 @@ pub fn metadata_to_kstat(metadata: &Metadata) -> Kstat {
         && matches!(
             metadata.node_type,
             NodeType::CharacterDevice | NodeType::BlockDevice
-        )
-    {
+        ) {
         lookup_special_file_rdev(metadata).unwrap_or_default()
     } else {
         metadata.rdev

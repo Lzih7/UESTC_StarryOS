@@ -134,13 +134,13 @@ pub struct IpcPerm {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ShmidDs {
-    pub shm_perm: IpcPerm,          /* operation permission struct */
-    pub shm_segsz: __kernel_size_t, /* size of segment in bytes */
-    pub shm_atime: __kernel_time_t, /* time of last shmat() */
-    pub shm_dtime: __kernel_time_t, /* time of last shmdt() */
-    pub shm_ctime: __kernel_time_t, /* time of last change by shmctl() */
-    pub shm_cpid: __kernel_pid_t,   /* pid of creator */
-    pub shm_lpid: __kernel_pid_t,   /* pid of last shmop */
+    pub shm_perm: IpcPerm,            /* operation permission struct */
+    pub shm_segsz: __kernel_size_t,   /* size of segment in bytes */
+    pub shm_atime: __kernel_time_t,   /* time of last shmat() */
+    pub shm_dtime: __kernel_time_t,   /* time of last shmdt() */
+    pub shm_ctime: __kernel_time_t,   /* time of last change by shmctl() */
+    pub shm_cpid: __kernel_pid_t,     /* pid of creator */
+    pub shm_lpid: __kernel_pid_t,     /* pid of last shmop */
     pub shm_nattch: __kernel_ulong_t, /* number of current attaches */
     unused4: __kernel_ulong_t,
     unused5: __kernel_ulong_t,
@@ -270,14 +270,7 @@ impl ShmInner {
             phys_pages: None,
             rmid: false,
             mapping_flags,
-            shmid_ds: ShmidDs::new(
-                key,
-                size,
-                mode,
-                pid as __kernel_pid_t,
-                uid,
-                gid,
-            ),
+            shmid_ds: ShmidDs::new(key, size, mode, pid as __kernel_pid_t, uid, gid),
         }
     }
 
@@ -687,7 +680,9 @@ pub fn sys_shmget(key: i32, size: usize, shmflg: usize) -> LinuxResult<isize> {
 pub fn sys_shmat(shmid: i32, addr: usize, shmflg: u32) -> LinuxResult<isize> {
     let shm_inner = {
         let shm_manager = SHM_MANAGER.lock();
-        shm_manager.get_inner_by_shmid(shmid).ok_or(LinuxError::EINVAL)?
+        shm_manager
+            .get_inner_by_shmid(shmid)
+            .ok_or(LinuxError::EINVAL)?
     };
     let mut shm_inner = shm_inner.lock();
     let mut mapping_flags = shm_inner.mapping_flags;
@@ -736,14 +731,12 @@ pub fn sys_shmat(shmid: i32, addr: usize, shmflg: u32) -> LinuxResult<isize> {
             addr
         };
         let start_addr = VirtAddr::from(requested);
-        if aspace
-            .find_free_area(
-                start_addr,
-                length,
-                VirtAddrRange::new(aspace.base(), aspace.end()),
-                PageSize::Size4K,
-            )
-            != Some(start_addr)
+        if aspace.find_free_area(
+            start_addr,
+            length,
+            VirtAddrRange::new(aspace.base(), aspace.end()),
+            PageSize::Size4K,
+        ) != Some(start_addr)
         {
             return Err(LinuxError::EINVAL);
         }
@@ -864,9 +857,8 @@ pub fn sys_shmctl(shmid: i32, cmd: u32, buf: UserPtr<ShmidDs>) -> LinuxResult<is
             shm_inner.shmid_ds.shm_perm.uid = new_ds.shm_perm.uid;
             shm_inner.shmid_ds.shm_perm.gid = new_ds.shm_perm.gid;
             // 中文注释：`IPC_SET` 只能改低 9 位权限，像 `SHM_LOCKED` 这样的状态位要保留。
-            shm_inner.shmid_ds.shm_perm.mode =
-                (shm_inner.shmid_ds.shm_perm.mode & !SHM_PERM_MASK)
-                    | (new_ds.shm_perm.mode & SHM_PERM_MASK);
+            shm_inner.shmid_ds.shm_perm.mode = (shm_inner.shmid_ds.shm_perm.mode & !SHM_PERM_MASK)
+                | (new_ds.shm_perm.mode & SHM_PERM_MASK);
             shm_inner.shmid_ds.shm_ctime = current_time_seconds();
             changed = true;
             Ok(0)

@@ -3,13 +3,7 @@
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use alloc::{
-    borrow::ToOwned,
-    collections::BTreeMap,
-    format,
-    string::String,
-    vec::Vec,
-};
+use alloc::{borrow::ToOwned, collections::BTreeMap, format, string::String, vec::Vec};
 /// Special devices
 pub mod dev;
 mod etc;
@@ -23,12 +17,12 @@ use axfs_ng_vfs::{Filesystem, Location, NodePermission};
 use axsync::RawMutex;
 use spin::RwLock;
 
-pub use simple::{Device, DeviceOps, new_bindfs};
 pub use proc::{
     append_proc_sysvipc_shm_snapshot_line, proc_shmctl_shmall, proc_shmctl_shmmax,
     proc_shmctl_shmmni, remove_proc_sysvipc_shm_snapshot_shmid, update_proc_sysvipc_shm_snapshot,
 };
-pub use tmp::{reclaim_all_tmpfs, MemoryFs};
+pub use simple::{Device, DeviceOps, new_bindfs};
+pub use tmp::{MemoryFs, reclaim_all_tmpfs};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MountPropagation {
@@ -300,7 +294,12 @@ impl ProcMountTable {
 
     fn has_descendant_targets(&self, root_target: &str) -> bool {
         if root_target == "/" {
-            return self.records.iter().filter(|record| record.is_some()).count() > 1;
+            return self
+                .records
+                .iter()
+                .filter(|record| record.is_some())
+                .count()
+                > 1;
         }
         let root_prefix = if root_target.ends_with('/') {
             root_target.to_owned()
@@ -323,9 +322,7 @@ impl ProcMountTable {
                 .records
                 .iter()
                 .enumerate()
-                .filter_map(|(index, record)| {
-                    Some((index, record.as_ref()?.target.clone()))
-                })
+                .filter_map(|(index, record)| Some((index, record.as_ref()?.target.clone())))
                 .collect();
         }
         let root_prefix = if root_target.ends_with('/') {
@@ -469,9 +466,15 @@ fn next_peer_group() -> u64 {
 }
 
 fn propagation_from_options(options: &str) -> MountPropagation {
-    if options.split(',').any(|item| item == "shared" || item == "rshared") {
+    if options
+        .split(',')
+        .any(|item| item == "shared" || item == "rshared")
+    {
         MountPropagation::Shared
-    } else if options.split(',').any(|item| item == "slave" || item == "rslave") {
+    } else if options
+        .split(',')
+        .any(|item| item == "slave" || item == "rslave")
+    {
         MountPropagation::Slave
     } else if options
         .split(',')

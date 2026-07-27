@@ -419,7 +419,7 @@ impl SocketAddrExt for UnixAddr {
         }
 
         let len = size_of::<sockaddr_un>() as socklen_t;
-        
+
         let mut addr_un = sockaddr_un {
             sun_family: AF_UNIX as _,
             sun_path: [0; 108],
@@ -461,10 +461,7 @@ impl SocketAddrExt for UnixAddr {
         }
 
         let bytes = unsafe {
-            core::slice::from_raw_parts(
-                &addr_un as *const sockaddr_un as *const u8,
-                len as usize,
-            )
+            core::slice::from_raw_parts(&addr_un as *const sockaddr_un as *const u8, len as usize)
         };
         write_sockaddr_bytes(addr, bytes, len, max_len)
     }

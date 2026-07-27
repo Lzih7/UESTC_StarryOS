@@ -5,6 +5,7 @@ use axerrno::{LinuxError, LinuxResult};
 use axfs_ng::FS_CONTEXT;
 use axfs_ng_vfs::NodePermission;
 use axhal::arch::TrapFrame;
+use axsignal::{SignalInfo, Signo};
 use axtask::current;
 use starry_core::{
     mm::{copy_from_kernel, load_user_app, map_trampoline, new_user_aspace_empty},
@@ -14,9 +15,16 @@ use starry_core::{
 use crate::{
     file::{FD_CLOEXEC_TABLE, close_file_like},
     ptr::{UserConstPtr, nullable},
+    signal::{EXEC_DETHREAD_SIGNAL_CODE, send_signal_thread},
 };
 
-fn check_exec_permission(mode: NodePermission, uid: u32, gid: u32, euid: u32, egid: u32) -> LinuxResult<()> {
+fn check_exec_permission(
+    mode: NodePermission,
+    uid: u32,
+    gid: u32,
+    euid: u32,
+    egid: u32,
+) -> LinuxResult<()> {
     let mode_bits = mode.bits();
 
     // 中文注释：`execve()` 这里按 Linux 的执行权限语义做最小检查：
@@ -69,19 +77,24 @@ pub fn sys_execve(
     let curr = current();
     let ext = StarryTaskExt::of(&curr);
 
-    if ext.thread.process().threads().len() > 1 {
-        // TODO: handle multi-thread case
-        error!("sys_execve: multi-thread not supported");
-        return Err(LinuxError::EAGAIN);
-    }
-
-    let metadata = FS_CONTEXT.lock().resolve(path.as_str())?.metadata()?;
+    let (metadata, canonical_path) = {
+        let fs = FS_CONTEXT.lock();
+        let executable = fs.resolve(path.as_str())?;
+        (
+            executable.metadata()?,
+            executable.absolute_path()?.to_string(),
+        )
+    };
     check_exec_permission(
         metadata.mode,
         metadata.uid,
         metadata.gid,
-        ext.process_data().euid.load(core::sync::atomic::Ordering::Relaxed),
-        ext.process_data().egid.load(core::sync::atomic::Ordering::Relaxed),
+        ext.process_data()
+            .euid
+            .load(core::sync::atomic::Ordering::Relaxed),
+        ext.process_data()
+            .egid
+            .load(core::sync::atomic::Ordering::Relaxed),
     )?;
 
     // 中文注释：`execve()` 失败时必须保留旧地址空间，不能像成功路径那样
@@ -89,11 +102,33 @@ pub fn sys_execve(
     let mut new_aspace = new_user_aspace_empty()?;
     copy_from_kernel(&mut new_aspace)?;
     map_trampoline(&mut new_aspace)?;
-    let (entry_point, user_stack_base) =
-        load_user_app(&mut new_aspace, Some(&path), &args, &envs).map_err(|err| {
+    let (entry_point, user_stack_base) = load_user_app(&mut new_aspace, Some(&path), &args, &envs)
+        .map_err(|err| {
             error!("Failed to load app {path}: {err:?}");
             err
         })?;
+
+    // A successful Linux exec leaves only the calling thread alive. Delay
+    // de-threading until the replacement image is completely loaded so that a
+    // failed exec preserves the original process and all of its threads.
+    let current_tid = ext.thread.tid();
+    let process = ext.thread.process();
+    for thread in process.threads() {
+        if thread.tid() != current_tid {
+            send_signal_thread(
+                &thread,
+                SignalInfo::new(Signo::SIGKILL, EXEC_DETHREAD_SIGNAL_CODE),
+            )?;
+        }
+    }
+    ext.process_data().wake_private_futex_waiters();
+    while process
+        .threads()
+        .iter()
+        .any(|thread| thread.tid() != current_tid)
+    {
+        axtask::yield_now();
+    }
 
     let new_root = new_aspace.page_table_root();
     let mut aspace = ext.process_data().aspace.lock();
@@ -114,17 +149,13 @@ pub fn sys_execve(
     let name = path
         .rsplit_once('/')
         .map_or(path.as_str(), |(_, name)| name);
-    let exec_path = path.clone();
+    let exec_path = canonical_path;
     curr.set_name(name);
     *ext.process_data().exe_path.write() = exec_path;
 
     // 中文注释：`execve()` 成功后要关闭所有带 `FD_CLOEXEC` 的 fd。
     // 否则像 pipe 这类仅靠“对端全部关闭”才能结束的场景，会把旧程序持有的端点泄漏到新程序里。
-    let cloexec_fds = FD_CLOEXEC_TABLE
-        .read()
-        .iter()
-        .copied()
-        .collect::<Vec<_>>();
+    let cloexec_fds = FD_CLOEXEC_TABLE.read().iter().copied().collect::<Vec<_>>();
     for fd in cloexec_fds {
         close_file_like(fd)?;
     }

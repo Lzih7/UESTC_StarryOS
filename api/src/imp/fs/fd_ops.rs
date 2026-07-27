@@ -5,18 +5,18 @@ use axfs_ng::{OpenOptions, OpenResult};
 use axfs_ng_vfs::{MetadataUpdate, NodePermission, NodeType, path::Path};
 use axsync::RawMutex;
 use linux_raw_sys::general::{
-    __kernel_mode_t, flock, AT_FDCWD, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_GETLK,
-    F_GETPIPE_SZ, F_SETFD, F_SETFL, F_SETLEASE, F_SETPIPE_SZ, F_UNLCK, FD_CLOEXEC, O_APPEND,
-    O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOATIME, O_NOFOLLOW, O_NONBLOCK,
-    O_PATH, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
+    __kernel_mode_t, AT_FDCWD, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_GETLK, F_GETPIPE_SZ,
+    F_SETFD, F_SETFL, F_SETLEASE, F_SETPIPE_SZ, F_UNLCK, FD_CLOEXEC, O_APPEND, O_CLOEXEC, O_CREAT,
+    O_DIRECTORY, O_EXCL, O_NOATIME, O_NOFOLLOW, O_NONBLOCK, O_PATH, O_RDONLY, O_RDWR, O_TRUNC,
+    O_WRONLY, flock,
 };
 use starry_core::task::{StarryTaskExt, current, current_umask};
 
 use crate::{
     file::{
         Directory, FD_CLOEXEC_TABLE, FD_TABLE, File, FileLike, Pipe, Socket, Stdin, Stdout,
-        UnixSocket, add_file_like, add_file_like_from, close_file_like, get_file_like, get_fd_cloexec,
-        set_fd_cloexec, with_fs,
+        UnixSocket, add_file_like, add_file_like_from, close_file_like, get_fd_cloexec,
+        get_file_like, set_fd_cloexec, with_fs,
     },
     ptr::{UserConstPtr, UserPtr},
     sys_getegid, sys_geteuid,
@@ -24,7 +24,14 @@ use crate::{
 
 const O_EXEC: u32 = O_PATH;
 
-fn check_open_mode_bits(mode: NodePermission, file_uid: u32, file_gid: u32, uid: u32, gid: u32, flags: u32) -> LinuxResult<()> {
+fn check_open_mode_bits(
+    mode: NodePermission,
+    file_uid: u32,
+    file_gid: u32,
+    uid: u32,
+    gid: u32,
+    flags: u32,
+) -> LinuxResult<()> {
     if uid == 0 || flags & O_PATH != 0 {
         return Ok(());
     }
@@ -165,7 +172,10 @@ pub fn sys_openat(
                 // 中文注释：当前先补最小 FIFO 打开语义。
                 // `open06` 只覆盖“写端 O_NONBLOCK 打开且没有读端”这一分支，
                 // 这里在没有全局 FIFO 读端跟踪前，先按无读端处理返回 `ENXIO`。
-                if meta.node_type == NodeType::Fifo && flags_u32 & O_NONBLOCK != 0 && flags_u32 & 0b11 == O_WRONLY {
+                if meta.node_type == NodeType::Fifo
+                    && flags_u32 & O_NONBLOCK != 0
+                    && flags_u32 & 0b11 == O_WRONLY
+                {
                     return Err(LinuxError::ENXIO);
                 }
 
@@ -174,7 +184,8 @@ pub fn sys_openat(
             Err(LinuxError::ENOENT) if flags_u32 & O_CREAT != 0 => {
                 let (parent, _) = fs.resolve_parent(Path::new(path))?;
                 let parent_meta = parent.metadata()?;
-                created_owner = Some((euid, inherited_gid(parent_meta.mode, parent_meta.gid, egid)));
+                created_owner =
+                    Some((euid, inherited_gid(parent_meta.mode, parent_meta.gid, egid)));
             }
             Err(err) => return Err(err),
         }
@@ -191,8 +202,8 @@ pub fn sys_openat(
         }
         Ok(result)
     })
-        .and_then(|result| add_to_fd(result, flags))
-        .map(|fd| fd as isize)
+    .and_then(|result| add_to_fd(result, flags))
+    .map(|fd| fd as isize)
 }
 
 /// Open a file by `filename` and insert it into the file descriptor table.
@@ -254,7 +265,7 @@ pub fn sys_dup2(old_fd: c_int, new_fd: c_int) -> LinuxResult<isize> {
     fd_table
         .add_at(new_fd as _, f)
         .map_err(|_| LinuxError::EBADF)?;
-    
+
     // dup2() clears FD_CLOEXEC on new_fd
     FD_CLOEXEC_TABLE.write().remove(&new_fd);
 
@@ -284,12 +295,12 @@ pub fn sys_dup3(old_fd: c_int, new_fd: c_int, flags: c_int) -> LinuxResult<isize
 
     // Perform dup2
     sys_dup2(old_fd, new_fd)?;
-    
+
     // Set FD_CLOEXEC if O_CLOEXEC is requested
     if flags.contains(Dup3Flags::O_CLOEXEC) {
         set_fd_cloexec(new_fd, true)?;
     }
-    
+
     Ok(new_fd as _)
 }
 

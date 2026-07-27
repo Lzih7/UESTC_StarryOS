@@ -131,7 +131,11 @@ fn wrap_bind_location<M: RawMutex + Send + Sync + 'static>(
         )
     } else {
         let node_type = source.node_type();
-        DirEntry::new_file(FileNode::new(BindFile::new(fs, source)), node_type, reference)
+        DirEntry::new_file(
+            FileNode::new(BindFile::new(fs, source)),
+            node_type,
+            reference,
+        )
     }
 }
 
@@ -255,7 +259,9 @@ impl<M: RawMutex + Send + Sync + 'static> DirNodeOps<M> for BindDir<M> {
     fn rename(&self, src_name: &str, dst_dir: &DirNode<M>, dst_name: &str) -> VfsResult<()> {
         // 中文注释：从非 bind 视图 rename 到 bind 视图（或反之）会跨文件系统，
         // Linux 在这种情况下返回 `EXDEV`；`downcast` 失败时直接映射过去。
-        let dst_dir = dst_dir.downcast::<BindDir<M>>().map_err(|_| VfsError::EXDEV)?;
+        let dst_dir = dst_dir
+            .downcast::<BindDir<M>>()
+            .map_err(|_| VfsError::EXDEV)?;
         self.source.rename(src_name, &dst_dir.source, dst_name)
     }
 }

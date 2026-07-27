@@ -44,9 +44,8 @@ fn handle_page_fault(vaddr: VirtAddr, access_flags: MappingFlags, is_user: bool)
     if !is_user
         && !is_accessing_user_memory()
         && (vaddr < VirtAddr::from(starry_config::USER_SPACE_BASE)
-            || vaddr >= VirtAddr::from(
-                starry_config::USER_SPACE_BASE + starry_config::USER_SPACE_SIZE,
-            ))
+            || vaddr
+                >= VirtAddr::from(starry_config::USER_SPACE_BASE + starry_config::USER_SPACE_SIZE))
     {
         return false;
     }

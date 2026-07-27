@@ -64,7 +64,20 @@ pub struct SimpleFile<M: RawMutex> {
 }
 impl<M: RawMutex + Send + Sync + 'static> SimpleFile<M> {
     pub fn new(fs: Arc<SimpleFs<M>>, ops: impl SimpleFileOps + 'static) -> Arc<Self> {
-        let node = SimpleFsNode::new(fs, NodeType::RegularFile, NodePermission::default());
+        Self::new_with_type(fs, NodeType::RegularFile, ops)
+    }
+
+    /// Create a dynamically generated symbolic link.
+    pub fn new_symlink(fs: Arc<SimpleFs<M>>, ops: impl SimpleFileOps + 'static) -> Arc<Self> {
+        Self::new_with_type(fs, NodeType::Symlink, ops)
+    }
+
+    fn new_with_type(
+        fs: Arc<SimpleFs<M>>,
+        node_type: NodeType,
+        ops: impl SimpleFileOps + 'static,
+    ) -> Arc<Self> {
+        let node = SimpleFsNode::new(fs, node_type, NodePermission::default());
         Arc::new(Self {
             node,
             ops: Arc::new(ops),

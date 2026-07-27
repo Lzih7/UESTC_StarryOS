@@ -1,5 +1,5 @@
 use axerrno::LinuxResult;
-use axfs_ng::{FS_CONTEXT};
+use axfs_ng::FS_CONTEXT;
 
 pub fn init_etc() -> LinuxResult<()> {
     let fs = FS_CONTEXT.lock();

@@ -12,9 +12,8 @@ use starry_core::{
 };
 
 use crate::{
+    clear_proc_shm, clear_process_file_mappings, exit_robust_list,
     file::{FD_CLOEXEC_TABLE, FD_TABLE, FileLike},
-    clear_process_file_mappings,
-    clear_proc_shm, exit_robust_list,
     flush_process_file_mappings_on_exit,
     ptr::{UserPtr, nullable},
     signal::{send_signal_process, send_signal_thread},
@@ -108,7 +107,11 @@ pub fn do_exit(exit_code: i32, group_exit: bool) -> ! {
         // 在 do_exit 中 unmap 用户页是安全的。riscv64/x86_64 共享页表，
         // 高頻 fork/exit 时在进程上下文操作页表会触发 QEMU 静默退出，
         // 改为等 GC task drop 时自然回收。
-        #[cfg(any(target_arch = "loongarch64", target_arch = "aarch64", target_arch = "riscv64"))]
+        #[cfg(any(
+            target_arch = "loongarch64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        ))]
         if let Some(data) = process.data::<ProcessData>() {
             if Arc::strong_count(&data.aspace) <= 1 {
                 let mut aspace = data.aspace.lock();

@@ -1,3 +1,4 @@
+mod eventfd;
 mod fs;
 mod futex;
 mod io_mpx;
@@ -11,6 +12,6 @@ mod task;
 mod time;
 
 pub use self::{
-    fs::*, futex::*, io_mpx::*, ipc::*, mm::*, net::*, resources::*, signal::*, sys::*, task::*,
-    time::*,
+    eventfd::*, fs::*, futex::*, io_mpx::*, ipc::*, mm::*, net::*, resources::*, signal::*, sys::*,
+    task::*, time::*,
 };

@@ -382,6 +382,14 @@ run_one_lmbench_suite() {
     ENOUGH=50000 ./lmbench_testcode.sh
 }
 
+run_compat_tests() {
+    echo "#### OS COMP TEST GROUP START compat-tests ####"
+    /bin/sh /compat-tests/run-all.sh
+    ret=$?
+    echo "#### OS COMP TEST GROUP END compat-tests: $ret ####"
+    return "$ret"
+}
+
 run_other_tests() {
     cd /musl
     # 中文注释：basic_testcode.sh 会直接执行 `./basic/run-all.sh`，
@@ -455,7 +463,9 @@ run_other_tests() {
 # 1. `CASES=other`：跑整套 non-LTP 记分项
 # 2. 其它非空 `CASES`：按普通 LTP case 列表处理
 if [[ -n "$LTP_CASES" ]]; then
-    if [[ "$LTP_CASES" == "other" ]]; then
+    if [[ "$LTP_CASES" == "compat-tests" ]]; then
+        run_compat_tests
+    elif [[ "$LTP_CASES" == "other" ]]; then
         run_other_tests
     else
         cd /musl

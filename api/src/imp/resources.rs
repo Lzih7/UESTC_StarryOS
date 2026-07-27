@@ -48,9 +48,7 @@ pub fn sys_prlimit64(
         }
 
         let limit = &mut proc_data.rlim.write()[resource];
-        let euid = proc_data
-            .euid
-            .load(core::sync::atomic::Ordering::Relaxed);
+        let euid = proc_data.euid.load(core::sync::atomic::Ordering::Relaxed);
         // 中文注释：root 允许提升 hard limit；非特权进程只能把新 hard limit
         // 设到不超过当前 hard limit 的范围内，否则像 madvise08 里的
         // `setrlimit(RLIMIT_CORE, RLIM_INFINITY)` 会被错误地拦成 EPERM。

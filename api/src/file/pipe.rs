@@ -7,10 +7,10 @@ use core::{
 use alloc::sync::Arc;
 use axerrno::{LinuxError, LinuxResult};
 use axio::PollState;
-use axsync::Mutex;
-use linux_raw_sys::general::{PIPE_BUF, SI_KERNEL, S_IFIFO};
 use axsignal::{SignalInfo, Signo};
+use axsync::Mutex;
 use axtask::{WaitQueue, current};
+use linux_raw_sys::general::{PIPE_BUF, S_IFIFO, SI_KERNEL};
 use memory_addr::PAGE_SIZE_4K;
 use starry_core::task::StarryTaskExt;
 

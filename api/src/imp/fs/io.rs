@@ -6,7 +6,7 @@ use axfs_ng::{FS_CONTEXT, FileFlags, OpenOptions};
 use axfs_ng_vfs::{MetadataUpdate, NodeType};
 use axhal::time::wall_time;
 use axio::{Seek, SeekFrom};
-use linux_raw_sys::general::{__kernel_off_t, iovec, SEEK_DATA, SEEK_HOLE};
+use linux_raw_sys::general::{__kernel_off_t, SEEK_DATA, SEEK_HOLE, iovec};
 
 use crate::{
     file::{Directory, File, FileLike, Pipe, Socket, UnixSocket, get_file_like},
@@ -48,7 +48,12 @@ fn resize_file(file: &axfs_ng_vfs::FileNode<axsync::RawMutex>, len: u64) -> Linu
     Ok(())
 }
 
-fn write_file_with_offset(file: &File, offset: u64, buf: &[u8], update_pos: bool) -> LinuxResult<usize> {
+fn write_file_with_offset(
+    file: &File,
+    offset: u64,
+    buf: &[u8],
+    update_pos: bool,
+) -> LinuxResult<usize> {
     let end = offset
         .checked_add(buf.len() as u64)
         .ok_or(LinuxError::EINVAL)?;
@@ -72,7 +77,12 @@ fn write_file_with_offset(file: &File, offset: u64, buf: &[u8], update_pos: bool
 ///
 /// Return the read size if success.
 pub fn sys_read(fd: i32, buf: UserPtr<u8>, len: usize) -> LinuxResult<isize> {
-    debug!("sys_read <= fd: {}, buf: {:?}, len: {}", fd, buf.address(), len);
+    debug!(
+        "sys_read <= fd: {}, buf: {:?}, len: {}",
+        fd,
+        buf.address(),
+        len
+    );
     if len == 0 {
         return Ok(0);
     }
@@ -191,14 +201,10 @@ pub fn sys_write(fd: i32, buf: UserConstPtr<u8>, len: usize) -> LinuxResult<isiz
         buf.as_ptr(),
         buf.len()
     );
-    use linux_raw_sys::general::{RLIMIT_FSIZE, RLIM_INFINITY, SI_KERNEL};
-    use starry_core::task::{current, StarryTaskExt};
+    use linux_raw_sys::general::{RLIM_INFINITY, RLIMIT_FSIZE, SI_KERNEL};
+    use starry_core::task::{StarryTaskExt, current};
     let curr = current();
-    let fsize_limit = StarryTaskExt::of(&curr)
-        .process_data()
-        .rlim
-        .read()[RLIMIT_FSIZE]
-        .current;
+    let fsize_limit = StarryTaskExt::of(&curr).process_data().rlim.read()[RLIMIT_FSIZE].current;
 
     if fsize_limit != RLIM_INFINITY as u64 {
         if let Ok(file) = crate::file::File::from_fd(fd) {
@@ -214,20 +220,16 @@ pub fn sys_write(fd: i32, buf: UserConstPtr<u8>, len: usize) -> LinuxResult<isiz
             }
         }
     }
-    
+
     Ok(get_file_like(fd)?.write(buf)? as _)
 }
 
 pub fn sys_writev(fd: i32, iov: UserConstPtr<iovec>, iovcnt: usize) -> LinuxResult<isize> {
     debug!("sys_writev <= fd: {}, iovcnt: {}", fd, iovcnt);
-    use linux_raw_sys::general::{RLIMIT_FSIZE, RLIM_INFINITY, SI_KERNEL};
-    use starry_core::task::{current, StarryTaskExt};
+    use linux_raw_sys::general::{RLIM_INFINITY, RLIMIT_FSIZE, SI_KERNEL};
+    use starry_core::task::{StarryTaskExt, current};
     let curr = current();
-    let fsize_limit = StarryTaskExt::of(&curr)
-        .process_data()
-        .rlim
-        .read()[RLIMIT_FSIZE]
-        .current;
+    let fsize_limit = StarryTaskExt::of(&curr).process_data().rlim.read()[RLIMIT_FSIZE].current;
 
     if fsize_limit != RLIM_INFINITY as u64 {
         if let Ok(file) = crate::file::File::from_fd(fd) {
@@ -251,7 +253,7 @@ pub fn sys_writev(fd: i32, iov: UserConstPtr<iovec>, iovcnt: usize) -> LinuxResu
             }
         }
     }
-    
+
     let f = get_file_like(fd)?;
     writev_impl(iov, iovcnt, |buf| f.write(buf))
 }
@@ -270,23 +272,24 @@ fn seek_data_or_hole(
         return Err(LinuxError::ENXIO);
     }
 
-    let block_has_data = |file: &mut axfs_ng::File<axsync::RawMutex>, block_start: u64| -> LinuxResult<bool> {
-        let mut buf = [0u8; SCAN_CHUNK];
-        let block_end = (block_start + block_size).min(size);
-        let mut pos = block_start;
-        while pos < block_end {
-            let len = (block_end - pos).min(SCAN_CHUNK as u64) as usize;
-            let read = file.read_at(&mut buf[..len], pos)?;
-            if read == 0 {
-                break;
+    let block_has_data =
+        |file: &mut axfs_ng::File<axsync::RawMutex>, block_start: u64| -> LinuxResult<bool> {
+            let mut buf = [0u8; SCAN_CHUNK];
+            let block_end = (block_start + block_size).min(size);
+            let mut pos = block_start;
+            while pos < block_end {
+                let len = (block_end - pos).min(SCAN_CHUNK as u64) as usize;
+                let read = file.read_at(&mut buf[..len], pos)?;
+                if read == 0 {
+                    break;
+                }
+                if buf[..read].iter().any(|byte| *byte != 0) {
+                    return Ok(true);
+                }
+                pos += read as u64;
             }
-            if buf[..read].iter().any(|byte| *byte != 0) {
-                return Ok(true);
-            }
-            pos += read as u64;
-        }
-        Ok(false)
-    };
+            Ok(false)
+        };
 
     let mut block_start = (offset / block_size) * block_size;
     let current_block_has_data = block_has_data(file, block_start)?;
@@ -464,7 +467,7 @@ pub fn sys_pwrite64(
             // 直接追加到 EOF，但不会修改当前 fd 偏移。
             inner.access(FileFlags::WRITE)?.append(buf)?.0
         } else {
-            inner.write_at(buf, offset as _)? 
+            inner.write_at(buf, offset as _)?
         }
     };
     Ok(write as _)
@@ -651,7 +654,8 @@ fn validate_splice_destination(fd: c_int) -> LinuxResult {
         };
     }
 
-    if file_like.clone().into_any().is::<UnixSocket>() || file_like.clone().into_any().is::<Socket>()
+    if file_like.clone().into_any().is::<UnixSocket>()
+        || file_like.clone().into_any().is::<Socket>()
     {
         return Ok(());
     }
@@ -805,12 +809,8 @@ pub fn sys_copy_file_range(
     };
 
     if src_meta.inode == dst_meta.inode {
-        let end_in = src_pos
-            .checked_add(len as u64)
-            .ok_or(LinuxError::EINVAL)?;
-        let end_out = dst_pos
-            .checked_add(len as u64)
-            .ok_or(LinuxError::EINVAL)?;
+        let end_in = src_pos.checked_add(len as u64).ok_or(LinuxError::EINVAL)?;
+        let end_out = dst_pos.checked_add(len as u64).ok_or(LinuxError::EINVAL)?;
         if src_pos < end_out && dst_pos < end_in {
             return Err(LinuxError::EINVAL);
         }
@@ -840,9 +840,7 @@ pub fn sys_copy_file_range(
 
         {
             let mut inner = dst.inner();
-            let end = dst_pos
-                .checked_add(read as u64)
-                .ok_or(LinuxError::EINVAL)?;
+            let end = dst_pos.checked_add(read as u64).ok_or(LinuxError::EINVAL)?;
             let file = inner.access(FileFlags::WRITE)?;
             if end > file.len()? {
                 resize_file(file, end)?;
@@ -1007,9 +1005,9 @@ pub fn sys_splice(
             }
             #[cfg(not(target_arch = "riscv64"))]
             {
-            let offset = file.inner().position();
-            let written = write_file_with_offset(&file, offset, &buf[..read], true)?;
-            return Ok(written as isize);
+                let offset = file.inner().position();
+                let written = write_file_with_offset(&file, offset, &buf[..read], true)?;
+                return Ok(written as isize);
             }
         }
     }

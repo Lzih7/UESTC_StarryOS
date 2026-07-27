@@ -113,7 +113,12 @@ fn is_range_locked(ranges: &[(usize, usize)], start: usize, end: usize) -> bool 
         .any(|&(locked_start, locked_end)| region_overlaps(start, end, locked_start, locked_end))
 }
 
-fn range_overlap(start: usize, end: usize, other_start: usize, other_end: usize) -> Option<(usize, usize)> {
+fn range_overlap(
+    start: usize,
+    end: usize,
+    other_start: usize,
+    other_end: usize,
+) -> Option<(usize, usize)> {
     let overlap_start = start.max(other_start);
     let overlap_end = end.min(other_end);
     (overlap_start < overlap_end).then_some((overlap_start, overlap_end))
@@ -156,7 +161,11 @@ pub(crate) fn clear_process_file_mappings(pid: Pid) {
     SHARED_FILE_MAPPINGS.write().remove(&pid);
 }
 
-fn read_file_range(file: &mut axfs_ng::File<RawMutex>, offset: u64, buf: &mut [u8]) -> LinuxResult<usize> {
+fn read_file_range(
+    file: &mut axfs_ng::File<RawMutex>,
+    offset: u64,
+    buf: &mut [u8],
+) -> LinuxResult<usize> {
     let mut done = 0;
     while done < buf.len() {
         let read = file.read_at(&mut buf[done..], offset + done as u64)?;
@@ -168,7 +177,11 @@ fn read_file_range(file: &mut axfs_ng::File<RawMutex>, offset: u64, buf: &mut [u
     Ok(done)
 }
 
-fn write_file_range(file: &mut axfs_ng::File<RawMutex>, offset: u64, buf: &[u8]) -> LinuxResult<()> {
+fn write_file_range(
+    file: &mut axfs_ng::File<RawMutex>,
+    offset: u64,
+    buf: &[u8],
+) -> LinuxResult<()> {
     let mut done = 0;
     while done < buf.len() {
         let written = file.write_at(&buf[done..], offset + done as u64)?;
@@ -232,7 +245,8 @@ fn for_each_mapping_overlap(
     mut f: impl FnMut(&SharedFileMapping, usize, usize) -> LinuxResult<()>,
 ) -> LinuxResult<()> {
     for mapping in mappings {
-        if let Some((overlap_start, overlap_end)) = range_overlap(start, end, mapping.start, mapping.end)
+        if let Some((overlap_start, overlap_end)) =
+            range_overlap(start, end, mapping.start, mapping.end)
         {
             f(mapping, overlap_start, overlap_end)?;
         }
@@ -240,8 +254,15 @@ fn for_each_mapping_overlap(
     Ok(())
 }
 
-pub(crate) fn flush_process_file_mappings_on_exit(aspace: &axmm::AddrSpace, pid: Pid) -> LinuxResult<()> {
-    let mappings = SHARED_FILE_MAPPINGS.read().get(&pid).cloned().unwrap_or_default();
+pub(crate) fn flush_process_file_mappings_on_exit(
+    aspace: &axmm::AddrSpace,
+    pid: Pid,
+) -> LinuxResult<()> {
+    let mappings = SHARED_FILE_MAPPINGS
+        .read()
+        .get(&pid)
+        .cloned()
+        .unwrap_or_default();
     for mapping in &mappings {
         sync_mapping_to_file(aspace, mapping, mapping.start, mapping.end, false)?;
     }
@@ -254,10 +275,19 @@ fn flush_process_file_mappings_for_munmap(
     unmap_start: usize,
     unmap_end: usize,
 ) -> LinuxResult<()> {
-    let mappings = SHARED_FILE_MAPPINGS.read().get(&pid).cloned().unwrap_or_default();
-    for_each_mapping_overlap(&mappings, unmap_start, unmap_end, |mapping, overlap_start, overlap_end| {
-        sync_mapping_to_file(aspace, mapping, overlap_start, overlap_end, false)
-    })?;
+    let mappings = SHARED_FILE_MAPPINGS
+        .read()
+        .get(&pid)
+        .cloned()
+        .unwrap_or_default();
+    for_each_mapping_overlap(
+        &mappings,
+        unmap_start,
+        unmap_end,
+        |mapping, overlap_start, overlap_end| {
+            sync_mapping_to_file(aspace, mapping, overlap_start, overlap_end, false)
+        },
+    )?;
 
     let mut all = SHARED_FILE_MAPPINGS.write();
     if let Some(entries) = all.get_mut(&pid) {
@@ -292,16 +322,25 @@ fn sync_process_file_mappings(
     end: usize,
     flags: u32,
 ) -> LinuxResult<()> {
-    let mappings = SHARED_FILE_MAPPINGS.read().get(&pid).cloned().unwrap_or_default();
+    let mappings = SHARED_FILE_MAPPINGS
+        .read()
+        .get(&pid)
+        .cloned()
+        .unwrap_or_default();
     let do_sync = flags & MS_SYNC != 0;
     let invalidate = flags & MS_INVALIDATE != 0;
-    for_each_mapping_overlap(&mappings, start, end, |mapping, overlap_start, overlap_end| {
-        if invalidate {
-            sync_mapping_from_file(aspace, mapping, overlap_start, overlap_end)
-        } else {
-            sync_mapping_to_file(aspace, mapping, overlap_start, overlap_end, do_sync)
-        }
-    })
+    for_each_mapping_overlap(
+        &mappings,
+        start,
+        end,
+        |mapping, overlap_start, overlap_end| {
+            if invalidate {
+                sync_mapping_from_file(aspace, mapping, overlap_start, overlap_end)
+            } else {
+                sync_mapping_to_file(aspace, mapping, overlap_start, overlap_end, do_sync)
+            }
+        },
+    )
 }
 
 fn validate_msync_range(
@@ -331,7 +370,9 @@ fn validate_msync_range(
 
     let mut cursor = addr;
     while cursor < end {
-        let area = aspace.find_area(VirtAddr::from(cursor)).ok_or(LinuxError::ENOMEM)?;
+        let area = aspace
+            .find_area(VirtAddr::from(cursor))
+            .ok_or(LinuxError::ENOMEM)?;
         if area.start() > VirtAddr::from(cursor) || !area.flags().contains(MappingFlags::USER) {
             return Err(LinuxError::ENOMEM);
         }
@@ -536,7 +577,9 @@ pub fn sys_mmap(
         // `0x1000/0x2000/...` 的映射地址，只在 loongarch64 的这条 LTP 路径上暴露出异常。
         // 因此对 `addr == 0` 的默认映射，改成从 heap 之后开始搜索，避免低地址匿名映射。
         let search_base = if addr == 0 {
-            VirtAddr::from_usize((starry_config::USER_HEAP_BASE + starry_config::USER_HEAP_SIZE).align_up(page_size))
+            VirtAddr::from_usize(
+                (starry_config::USER_HEAP_BASE + starry_config::USER_HEAP_SIZE).align_up(page_size),
+            )
         } else {
             VirtAddr::from(start)
         };
@@ -568,22 +611,26 @@ pub fn sys_mmap(
 
     if !map_flags.contains(MmapFlags::ANONYMOUS) && fd >= 0 {
         use crate::file::get_file_like;
-        
+
         let file_like = get_file_like(fd).map_err(|_| LinuxError::EBADF)?;
         let any = file_like.clone().into_any();
-        
-        if any.is::<crate::file::Pipe>() || any.is::<crate::file::Socket>() || any.is::<crate::file::UnixSocket>() || any.is::<crate::file::Directory>() {
+
+        if any.is::<crate::file::Pipe>()
+            || any.is::<crate::file::Socket>()
+            || any.is::<crate::file::UnixSocket>()
+            || any.is::<crate::file::Directory>()
+        {
             return Err(LinuxError::EACCES);
         }
-        
+
         if let Ok(file) = any.downcast::<crate::file::File>() {
             let file_guard = file.inner();
-            
+
             if file_guard.access(axfs_ng::FileFlags::READ).is_err() {
                 return Err(LinuxError::EACCES);
             }
-            
-            if permission_flags.contains(MmapProt::WRITE) 
+
+            if permission_flags.contains(MmapProt::WRITE)
                 && map_flags.contains(MmapFlags::SHARED | MmapFlags::SHARED_VALIDATE)
                 && file_guard.access(axfs_ng::FileFlags::WRITE).is_err()
             {
@@ -606,7 +653,10 @@ pub fn sys_mmap(
                 length: aligned_length,
                 page_size: page_size as usize,
             };
-            if matches!(map_flags & MmapFlags::TYPE, MmapFlags::SHARED | MmapFlags::SHARED_VALIDATE) {
+            if matches!(
+                map_flags & MmapFlags::TYPE,
+                MmapFlags::SHARED | MmapFlags::SHARED_VALIDATE
+            ) {
                 shared_cache_pages = lookup_shared_pages(cache_key);
                 load_file_data = shared_cache_pages.is_none();
                 shared_cache_key = Some(cache_key);
@@ -670,8 +720,7 @@ pub fn sys_mmap(
         let length = core::cmp::min(length, file_size - offset);
         let mut buf = vec![0u8; length];
         file.read_at(&mut buf, offset as u64)?;
-        if load_file_data || shared_cache_key.is_none()
-        {
+        if load_file_data || shared_cache_key.is_none() {
             aspace.write(start_addr, page_size, &buf)?;
         }
     }
@@ -812,7 +861,9 @@ pub fn sys_madvise(addr: usize, length: usize, advice: i32) -> LinuxResult<isize
             } = *area.backend()
             {
                 let flags = area.flags();
-                aspace.unmap(start, length).map_err(|_| LinuxError::ENOMEM)?;
+                aspace
+                    .unmap(start, length)
+                    .map_err(|_| LinuxError::ENOMEM)?;
                 aspace
                     .map_alloc(start, length, flags, false, align)
                     .map_err(|_| LinuxError::ENOMEM)?;
@@ -838,15 +889,27 @@ pub fn sys_madvise(addr: usize, length: usize, advice: i32) -> LinuxResult<isize
             if !aspace.check_region_access(range, MappingFlags::USER) {
                 return Err(LinuxError::ENOMEM);
             }
-            add_or_merge_range(&mut ext.process_data().madvise_dontdump_ranges.write(), addr, end);
-            remove_mlock_overlap(&mut ext.process_data().madvise_dodump_ranges.write(), addr, end);
+            add_or_merge_range(
+                &mut ext.process_data().madvise_dontdump_ranges.write(),
+                addr,
+                end,
+            );
+            remove_mlock_overlap(
+                &mut ext.process_data().madvise_dodump_ranges.write(),
+                addr,
+                end,
+            );
             Ok(0)
         }
         MADV_DODUMP => {
             if !aspace.check_region_access(range, MappingFlags::USER) {
                 return Err(LinuxError::ENOMEM);
             }
-            add_or_merge_range(&mut ext.process_data().madvise_dodump_ranges.write(), addr, end);
+            add_or_merge_range(
+                &mut ext.process_data().madvise_dodump_ranges.write(),
+                addr,
+                end,
+            );
             remove_mlock_overlap(
                 &mut ext.process_data().madvise_dontdump_ranges.write(),
                 addr,
@@ -870,9 +933,17 @@ pub fn sys_madvise(addr: usize, length: usize, advice: i32) -> LinuxResult<isize
                 return Err(LinuxError::EINVAL);
             }
             if advice as u32 == MADV_WIPEONFORK {
-                add_or_merge_range(&mut ext.process_data().wipe_on_fork_ranges.write(), addr, end);
+                add_or_merge_range(
+                    &mut ext.process_data().wipe_on_fork_ranges.write(),
+                    addr,
+                    end,
+                );
             } else {
-                remove_mlock_overlap(&mut ext.process_data().wipe_on_fork_ranges.write(), addr, end);
+                remove_mlock_overlap(
+                    &mut ext.process_data().wipe_on_fork_ranges.write(),
+                    addr,
+                    end,
+                );
             }
             Ok(0)
         }
@@ -923,10 +994,9 @@ pub fn sys_mlock(addr: usize, length: usize) -> LinuxResult<isize> {
     drop(aspace);
 
     let mut ranges = ext.process_data().mlock_ranges.write();
-    if let Some((_, existing_end)) = ranges
-        .iter_mut()
-        .find(|(existing_start, existing_end)| region_overlaps(*existing_start, *existing_end, start, end))
-    {
+    if let Some((_, existing_end)) = ranges.iter_mut().find(|(existing_start, existing_end)| {
+        region_overlaps(*existing_start, *existing_end, start, end)
+    }) {
         *existing_end = (*existing_end).max(end);
     } else {
         ranges.push((start, end));
@@ -939,7 +1009,14 @@ pub fn sys_munlock(addr: usize, length: usize) -> LinuxResult<isize> {
     if start == end {
         return Ok(0);
     }
-    remove_mlock_overlap(&mut StarryTaskExt::of(&current()).process_data().mlock_ranges.write(), start, end);
+    remove_mlock_overlap(
+        &mut StarryTaskExt::of(&current())
+            .process_data()
+            .mlock_ranges
+            .write(),
+        start,
+        end,
+    );
     Ok(0)
 }
 

@@ -1,15 +1,19 @@
 use core::ffi::{c_char, c_void};
 
-use alloc::{format, string::{String, ToString}, vec, vec::Vec};
+use alloc::{
+    format,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
 use axerrno::{LinuxError, LinuxResult};
-use axhal::time::monotonic_time_nanos;
 use axfs_ng::FS_CONTEXT;
 use axfs_ng_vfs::Location;
+use axhal::time::monotonic_time_nanos;
 use axsync::RawMutex;
 use axtask::current;
 use linux_raw_sys::general::{
-    MS_BIND, MS_MOVE, MS_PRIVATE, MS_RDONLY, MS_REC, MS_REMOUNT, MS_SHARED, MS_SLAVE,
-    MS_UNBINDABLE,
+    MS_BIND, MS_MOVE, MS_PRIVATE, MS_RDONLY, MS_REC, MS_REMOUNT, MS_SHARED, MS_SLAVE, MS_UNBINDABLE,
 };
 use starry_core::task::StarryTaskExt;
 use starry_core::vfs::{
@@ -17,8 +21,8 @@ use starry_core::vfs::{
     covering_mount_for_proc, dev, has_mount_for_proc, latest_mount_for_proc,
     latest_mount_root_for_proc, move_mounts_for_proc, new_bindfs, peer_targets_by_source_for_proc,
     peer_targets_for_proc, private_targets_by_source_for_proc,
-    record_mount_root_with_peer_group_for_proc, remove_mount_for_proc, slave_targets_by_source_for_proc,
-    subtree_mounts_for_proc, update_mount_options_for_proc,
+    record_mount_root_with_peer_group_for_proc, remove_mount_for_proc,
+    slave_targets_by_source_for_proc, subtree_mounts_for_proc, update_mount_options_for_proc,
 };
 
 use crate::ptr::{UserConstPtr, nullable};
@@ -146,7 +150,12 @@ pub fn sys_mount(
         let (source_loc, target_loc, source_abs, target_abs) = if source == target {
             let source_loc = FS_CONTEXT.lock().resolve(source)?;
             let source_abs = source_loc.absolute_path()?.to_string();
-            (source_loc.clone(), source_loc, source_abs.clone(), source_abs)
+            (
+                source_loc.clone(),
+                source_loc,
+                source_abs.clone(),
+                source_abs,
+            )
         } else {
             let (source_loc, target_loc) = {
                 let fs = FS_CONTEXT.lock();
@@ -271,7 +280,11 @@ pub fn sys_mount(
     let mnt = target_loc.mount(&fs)?;
     let target_abs = target_loc.absolute_path()?.to_string();
 
-    let mut options = String::from(if (flags_u32 & MS_RDONLY) != 0 { "ro" } else { "rw" });
+    let mut options = String::from(if (flags_u32 & MS_RDONLY) != 0 {
+        "ro"
+    } else {
+        "rw"
+    });
     if let Some(propagation) = propagation_options(flags_u32) {
         options.push(',');
         options.push_str(propagation);
@@ -442,7 +455,10 @@ fn replay_submounts(
     } else {
         format!("{source_root}/")
     };
-    for record in subtree_records.iter().filter(|record| record.target != source_root) {
+    for record in subtree_records
+        .iter()
+        .filter(|record| record.target != source_root)
+    {
         let Some(suffix) = record.target.strip_prefix(&source_prefix) else {
             continue;
         };
@@ -689,7 +705,9 @@ fn slave_targets_for_propagation_parent(parent_record: &ProcMountRecord) -> Vec<
     // `fs_bind10` 中 `share1 -> disk1` 之后，`parent1/child1` 的 slave 记录
     // source 就已经变成 `disk1`，只按 `share1` 查会漏掉它。
     if parent_record.source != parent_record.target {
-        targets.extend(slave_targets_by_source_for_proc(parent_record.source.as_str()));
+        targets.extend(slave_targets_by_source_for_proc(
+            parent_record.source.as_str(),
+        ));
     }
     targets.sort();
     targets.dedup();
@@ -706,7 +724,9 @@ fn parent_path(path: &str) -> &str {
 }
 
 fn options_for_new_mount(options: &str, peer_group: Option<u64>) -> String {
-    if peer_group.is_none() || mount_options_has(options, "shared") || mount_options_has(options, "rshared")
+    if peer_group.is_none()
+        || mount_options_has(options, "shared")
+        || mount_options_has(options, "rshared")
     {
         return options.into();
     }
@@ -718,7 +738,9 @@ fn options_for_new_mount(options: &str, peer_group: Option<u64>) -> String {
 fn options_for_propagated_slave_mount(options: &str) -> String {
     let mut parts: Vec<&str> = options
         .split(',')
-        .filter(|part| *part != "shared" && *part != "rshared" && *part != "slave" && *part != "rslave")
+        .filter(|part| {
+            *part != "shared" && *part != "rshared" && *part != "slave" && *part != "rslave"
+        })
         .collect();
     let mut updated = if parts.is_empty() {
         String::from("slave")
@@ -737,7 +759,9 @@ fn options_for_propagated_slave_mount(options: &str) -> String {
 fn options_for_propagated_private_mount(options: &str) -> String {
     let parts: Vec<&str> = options
         .split(',')
-        .filter(|part| *part != "shared" && *part != "rshared" && *part != "slave" && *part != "rslave")
+        .filter(|part| {
+            *part != "shared" && *part != "rshared" && *part != "slave" && *part != "rslave"
+        })
         .collect();
     if parts.is_empty() {
         String::from("rw")

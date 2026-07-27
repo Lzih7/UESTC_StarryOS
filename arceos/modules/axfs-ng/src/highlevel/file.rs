@@ -431,16 +431,13 @@ impl<M: RawMutex> axio::Seek for File<M> {
                 SeekFrom::Start(pos) => pos,
                 SeekFrom::End(off) => {
                     let size = self.access(FileFlags::empty())?.len()?;
-                    size.checked_add_signed(off)
-                        .ok_or(VfsError::EINVAL)?
-                        .max(0)
+                    size.checked_add_signed(off).ok_or(VfsError::EINVAL)?.max(0)
                 }
-                SeekFrom::Current(off) => {
-                    self.position
-                        .checked_add_signed(off)
-                        .ok_or(VfsError::EINVAL)?
-                        .max(0)
-                }
+                SeekFrom::Current(off) => self
+                    .position
+                    .checked_add_signed(off)
+                    .ok_or(VfsError::EINVAL)?
+                    .max(0),
             })
         })()
         .map_err(vfs_error_to_axio)?;

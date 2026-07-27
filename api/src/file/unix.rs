@@ -26,7 +26,7 @@ use crate::socket::UnixAddr;
 /// Unix domain socket namespace manager.
 ///
 /// Manages both pathname-based and abstract Unix socket addresses.
-pub static UNIX_SOCKET_NAMESPACE: Mutex<BTreeMap<UnixAddr, Arc<UnixSocket>>> = 
+pub static UNIX_SOCKET_NAMESPACE: Mutex<BTreeMap<UnixAddr, Arc<UnixSocket>>> =
     Mutex::new(BTreeMap::new());
 
 /// Persisted pathname entries for Unix domain sockets.
@@ -147,10 +147,10 @@ impl UnixSocket {
 
         // Register in namespace
         namespace.insert(addr.clone(), self.clone());
-        
+
         // Set bound address
         *self.bound_addr.lock() = Some(addr);
-        
+
         Ok(())
     }
 
@@ -235,9 +235,11 @@ impl UnixSocket {
             }
 
             drop(queue);
-            let timed_out = self.accept_wq.wait_timeout_until(Duration::from_secs(5), || {
-                !self.accept_queue.lock().is_empty()
-            });
+            let timed_out = self
+                .accept_wq
+                .wait_timeout_until(Duration::from_secs(5), || {
+                    !self.accept_queue.lock().is_empty()
+                });
             if timed_out {
                 return Err(LinuxError::EAGAIN);
             }
@@ -245,7 +247,11 @@ impl UnixSocket {
     }
 
     pub fn peer_cred(&self) -> LinuxResult<ucred> {
-        self.peer_cred.lock().as_ref().copied().ok_or(LinuxError::ENOTCONN)
+        self.peer_cred
+            .lock()
+            .as_ref()
+            .copied()
+            .ok_or(LinuxError::ENOTCONN)
     }
 
     fn is_listening(&self) -> bool {
@@ -257,11 +263,7 @@ impl UnixSocket {
         if self.peer_socket.lock().is_some() {
             return self.send_pair(buf);
         }
-        let peer_addr = self
-            .peer_addr
-            .lock()
-            .clone()
-            .ok_or(LinuxError::ENOTCONN)?;
+        let peer_addr = self.peer_addr.lock().clone().ok_or(LinuxError::ENOTCONN)?;
         self.sendto(buf, peer_addr)
     }
 
@@ -272,18 +274,20 @@ impl UnixSocket {
             .get(&addr)
             .cloned()
             .ok_or(LinuxError::ECONNREFUSED)?;
-        
+
         // Get our bound address for sender identification
         let sender_addr = self
             .bound_addr
             .lock()
             .clone()
             .unwrap_or_else(|| UnixAddr::Abstract(vec![]));
-        
+
         // 先把数据放进对端收包队列，再唤醒一个等待中的接收者。
-        peer.recv_buffer.lock().push_back((buf.to_vec(), sender_addr));
+        peer.recv_buffer
+            .lock()
+            .push_back((buf.to_vec(), sender_addr));
         peer.recv_wq.notify_one(true);
-        
+
         Ok(buf.len())
     }
 
@@ -336,7 +340,7 @@ impl UnixSocket {
                 buf[..len].copy_from_slice(&data[..len]);
                 return Ok((len, Some(addr)));
             }
-            
+
             if self.nonblocking.load(Ordering::Acquire) {
                 return Err(LinuxError::EAGAIN);
             }

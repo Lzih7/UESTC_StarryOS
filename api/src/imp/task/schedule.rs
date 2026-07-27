@@ -4,7 +4,8 @@ use axtask::{AxCpuMask, current};
 use core::ffi::c_int;
 use linux_raw_sys::general::{
     __kernel_clockid_t, CLOCK_MONOTONIC, CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME,
-    CLOCK_THREAD_CPUTIME_ID, PRIO_PGRP, PRIO_PROCESS, PRIO_USER, TIMER_ABSTIME, timespec,
+    CLOCK_THREAD_CPUTIME_ID, PRIO_PGRP, PRIO_PROCESS, PRIO_USER, SCHED_BATCH, SCHED_DEADLINE,
+    SCHED_FIFO, SCHED_IDLE, SCHED_NORMAL, SCHED_RR, TIMER_ABSTIME, timespec,
 };
 use starry_core::task::{get_process, get_process_group};
 
@@ -179,16 +180,31 @@ pub fn sys_sched_setscheduler(
     Ok(0)
 }
 
-pub fn sys_sched_getparam(
-    pid: i32,
-    param: UserPtr<sched_param>,
-) -> LinuxResult<isize> {
+pub fn sys_sched_getparam(pid: i32, param: UserPtr<sched_param>) -> LinuxResult<isize> {
     if pid != 0 {
         return Err(LinuxError::EPERM);
     }
     let p = param.get_as_mut()?;
     p.sched_priority = 0;
     Ok(0)
+}
+
+/// Return the highest priority accepted by a Linux scheduling policy.
+pub fn sys_sched_get_priority_max(policy: u32) -> LinuxResult<isize> {
+    match policy {
+        SCHED_FIFO | SCHED_RR => Ok(99),
+        SCHED_NORMAL | SCHED_BATCH | SCHED_IDLE | SCHED_DEADLINE => Ok(0),
+        _ => Err(LinuxError::EINVAL),
+    }
+}
+
+/// Return the lowest priority accepted by a Linux scheduling policy.
+pub fn sys_sched_get_priority_min(policy: u32) -> LinuxResult<isize> {
+    match policy {
+        SCHED_FIFO | SCHED_RR => Ok(1),
+        SCHED_NORMAL | SCHED_BATCH | SCHED_IDLE | SCHED_DEADLINE => Ok(0),
+        _ => Err(LinuxError::EINVAL),
+    }
 }
 
 pub fn sys_getpriority(which: u32, who: u32) -> LinuxResult<isize> {
@@ -238,11 +254,7 @@ pub fn sys_sched_getattr(
     Ok(0)
 }
 
-pub fn sys_sched_setattr(
-    pid: i32,
-    _attr: UserConstPtr<u8>,
-    _flags: u32,
-) -> LinuxResult<isize> {
+pub fn sys_sched_setattr(pid: i32, _attr: UserConstPtr<u8>, _flags: u32) -> LinuxResult<isize> {
     if pid != 0 {
         return Err(LinuxError::EPERM);
     }
