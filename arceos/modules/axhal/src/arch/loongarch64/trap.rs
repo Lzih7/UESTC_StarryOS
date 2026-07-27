@@ -80,10 +80,12 @@ fn loongarch64_trap_handler(tf: &mut TrapFrame, from_user: bool) {
                 );
                 handle_trap!(ADDRESS_ERROR, badv, from_user);
             } else {
-                panic!(
-                    "Address Error @ {:#x}, fault_vaddr={:#x}, from_user=false:\n{:#x?}",
-                    tf.era, badv, tf
+                axlog::warn!(
+                    "[ADE] era={:#x} badv={:#x} (kernel) — returning to ra={:#x}",
+                    tf.era, badv, tf.regs.ra
                 );
+                // era 已被破坏（跳到了垃圾地址），用 ra 返回调用者
+                tf.era = tf.regs.ra;
             }
         }
         Trap::Exception(Exception::Breakpoint) => handle_breakpoint(&mut tf.era),

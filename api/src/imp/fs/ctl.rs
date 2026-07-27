@@ -160,14 +160,19 @@ pub fn sys_ioctl(fd: i32, op: usize, argp: UserPtr<c_void>) -> LinuxResult<isize
 
     if let Ok(pipe) = f.clone().into_any().downcast::<crate::file::Pipe>() {
         let op = op as u32;
+        // pipe 只支持少数通用 ioctl，其余（含终端类 TCGETS/TIOCGWINSZ 等）
+        // 一律返回 ENOTTY，让 isatty()/ls 等正确判断"不是终端"。
         match op {
             _ if op == FIONREAD || op == TIOCINQ => {
-                // 中文注释：pipe 的 `FIONREAD` 返回当前缓冲区里可被读取的字节数，
-                // LTP `pipe12` 会用它校验大写入后的实际落盘字节数。
                 *argp.cast::<i32>().get_as_mut()? = pipe.available_read_len() as i32;
                 return Ok(0);
             }
-            _ => return Ok(0),
+            // FIONBIO: cargo/rustc 在 spawn 子进程时会用这个设 pipe 为非阻塞，
+            // 虽类型字节是 'T'，但不能当终端 ioctl 挡掉。
+            0x5421 /* FIONBIO */ => {
+                return Ok(0);
+            }
+            _ => return Err(LinuxError::ENOTTY),
         }
     }
 
