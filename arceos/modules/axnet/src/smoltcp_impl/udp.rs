@@ -183,6 +183,13 @@ impl UdpSocket {
         if remote_addr.port() == 0 || remote_addr.ip().is_unspecified() {
             return ax_err!(InvalidInput, "socket send_to() failed: invalid address");
         }
+        // 无连接 UDP（典型如 musl 的 DNS 解析器）只走 send_to，不会调用 connect()，
+        // 因此 connect() 里设置 NEED_NIC_POLL 的分支不会触发，ETH0 永远不被 poll，
+        // DNS 回包收不到 → "bad address"。这里对非回环目的地址补一次标记，
+        // 让随后的 recv 循环 / 后台 poller 去 poll ETH0 取回包。
+        if !remote_addr.ip().is_loopback() {
+            super::mark_nic_poll_needed();
+        }
         self.send_impl(buf, from_core_sockaddr(remote_addr))
     }
 
@@ -264,6 +271,10 @@ impl UdpSocket {
     /// It's must be called before [`send`](Self::send) and
     /// [`recv`](Self::recv).
     pub fn connect(&self, addr: SocketAddr) -> AxResult {
+        if !addr.ip().is_loopback() {
+            super::mark_nic_poll_needed();
+        }
+
         let mut self_peer_addr = self.peer_addr.write();
 
         if self.local_addr.read().is_none() {

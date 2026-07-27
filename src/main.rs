@@ -41,7 +41,7 @@ extern crate axruntime;
 // 导入依赖
 // ============================================================================
 
-use alloc::{format, string::ToString, vec::Vec};
+use alloc::{format, string::{String, ToString}, vec::Vec};
 use axfs_ng::FS_CONTEXT;
 use axfs_ng_vfs::NodePermission;
 // 从 alloc 库导入字符串相关工具。
@@ -84,13 +84,12 @@ const CACHED_ELFS: &[&str] = &[
     "/glibc/busybox",
     "/musl/lib/libc.so",
     "/glibc/lib/ld-linux-riscv64-lp64d.so.1",
-    // 中文注释：glibc libc.so.6 约 2MB，每次 fork+exec 时 ld-linux
-    // 都要重新 open+read+mmap 它。启动时预读进内核缓冲区可以避免
-    // 测试期间反复从 ext4 磁盘读取，显著降低 glibc 测例的冷启动开销。
     "/glibc/lib/libc.so.6",
     "/glibc/lib/libm.so.6",
     "/glibc/lib/libgcc_s.so.1",
+    "/bin/bash",
 ];
+
 
 /// 预缓存 ELF 文件列表（loongarch64 架构）
 ///
@@ -119,6 +118,10 @@ const EMBEDDED_LIBGCC_S_SO: &[u8] = include_bytes!(
 const EMBEDDED_LIBGCC_S_SO: &[u8] = &[];
 
 fn ensure_libgcc_runtime() {
+    // 2026-init.sh / vf2_2k1000.sh 不需要内核嵌入的 libgcc_s.so.1
+    if option_env!("INIT_SH") == Some("2026-init.sh") || option_env!("INIT_SH") == Some("vf2_2k1000.sh") {
+        return;
+    }
     // 中文注释：评测盘是系统提供的，不能直接修改；
     // 这里把当前架构的 `libgcc_s.so.1` 编进内核，并在 rootfs 挂好后立刻落盘。
     let fs = FS_CONTEXT.lock();
@@ -146,6 +149,28 @@ fn ensure_libgcc_runtime() {
         "installed embedded libgcc_s.so.1 ({} bytes)",
         EMBEDDED_LIBGCC_S_SO.len()
     );
+}
+
+fn build_init_script() -> (&'static str, String) {
+    match option_env!("INIT_SH") {
+        Some("2026-init.sh") => ("/musl/busybox", include_str!("2026-init.sh").to_string()),
+        Some("vf2_2k1000.sh") => ("/musl/busybox", include_str!("vf2_2k1000.sh").to_string()),
+        Some(init_sh) if !init_sh.is_empty() && init_sh != "init.sh" => {
+            warn!("unknown INIT_SH={init_sh}, fallback to contest init.sh");
+            (
+                "/musl/busybox",
+                include_str!("init.sh")
+                    .replace("__RV_LTP_CASES__", include_str!("rv_case"))
+                    .replace("__LA_LTP_CASES__", include_str!("la_case")),
+            )
+        }
+        _ => (
+            "/musl/busybox",
+            include_str!("init.sh")
+                .replace("__RV_LTP_CASES__", include_str!("rv_case"))
+                .replace("__LA_LTP_CASES__", include_str!("la_case")),
+        ),
+    }
 }
 
 // ============================================================================
@@ -182,11 +207,60 @@ fn main() {
     ensure_libgcc_runtime();
 
     // -------------------------------------------------------------------------
+    // 步骤 2.5：2026-init.sh 场景下，内核阶段确保 ld.so 就绪
+    // -------------------------------------------------------------------------
+    // 跨文件系统 symlink（ext4 /lib → tmpfs /tmp/lib）在 VFS 层可能
+    // 解析失败。直接把 ld.so 复制到 /lib/ 下作为普通文件更可靠。
+    // 此逻辑仅在 INIT_SH=2026-init.sh 时编译，不影响原有 LTP 路径。
+    if option_env!("INIT_SH") == Some("2026-init.sh") || option_env!("INIT_SH") == Some("vf2_2k1000.sh") {
+        let fs = FS_CONTEXT.lock();
+
+        if fs.metadata("/lib").is_err() {
+            fs.create_dir("/lib", NodePermission::from_bits_truncate(0o755))
+                .expect("failed to create /lib");
+        }
+
+        #[cfg(target_arch = "riscv64")]
+        let (ld_src, ld_name) = (
+            "/usr/lib/riscv64-linux-gnu/ld-linux-riscv64-lp64d.so.1",
+            "ld-linux-riscv64-lp64d.so.1",
+        );
+        #[cfg(target_arch = "loongarch64")]
+        let (ld_src, ld_name) = (
+            "/usr/lib/loongarch64-linux-gnu/ld-linux-loongarch-lp64d.so.1",
+            "ld-linux-loongarch-lp64d.so.1",
+        );
+        #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
+        let (ld_src, ld_name) = ("", "");
+
+        // 直接把 ld.so 复制到 /lib/ 下（普通文件，不依赖 symlink）。
+        // 先 unlink 旧的残废 symlink（如果有），再 write 普通文件。
+        let ld_dst = alloc::format!("/lib/{ld_name}");
+        if !ld_src.is_empty() {
+            // 删除旧的残废 symlink（如果有），忽略错误
+            let _ = fs.remove_file(&ld_dst);
+            match fs.read(ld_src) {
+                Ok(data) => {
+                    if let Err(e) = fs.write(&ld_dst, &data) {
+                        warn!("[kernel] failed to write ld.so to {ld_dst}: {e:?}");
+                    } else {
+                        warn!("[kernel] installed ld.so: {ld_dst} ({} bytes)", data.len());
+                    }
+                }
+                Err(e) => {
+                    warn!("[kernel] ld.so not found at {ld_src}: {e:?} — skipping, init.sh will handle");
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // 步骤 3：设置环境变量
     // -------------------------------------------------------------------------
     // 设置传给 init.sh 的环境变量。
-    // ARCH 用于区分架构；LTP_CASES 用于选择测试项；BOOT_MODE 用于切换启动模式。
-    let mut envs = Vec::with_capacity(3);
+    // ARCH 用于区分架构；LTP_CASES 用于选择测试项；BOOT_MODE 用于切换启动模式；
+    // INIT_SH 用于切换启动脚本。
+    let mut envs = Vec::with_capacity(7);
     envs.push(format!("ARCH={}", option_env!("ARCH").unwrap_or("unknown")));
     if let Some(cases) = option_env!("LTP_CASES") {
         if !cases.is_empty() {
@@ -198,42 +272,80 @@ fn main() {
             envs.push(format!("BOOT_MODE={boot_mode}"));
         }
     }
+    if let Some(init_sh) = option_env!("INIT_SH") {
+        if !init_sh.is_empty() {
+            envs.push(format!("INIT_SH={init_sh}"));
+            if init_sh == "2026-init.sh" || init_sh == "vf2_2k1000.sh" {
+                // 中文注释：2025 路线当前走的是最小串口 shell，
+                // 这里先把最基本的终端环境补齐，避免 `vim`/`less`
+                // 一上来就因为 `TERM` 或窗口大小缺失退化。
+                envs.push("TERM=xterm-256color".to_string());
+                envs.push("LINES=24".to_string());
+                envs.push("COLUMNS=80".to_string());
+            }
+        }
+    }
 
     // -------------------------------------------------------------------------
     // 步骤 4：读取 init 脚本
     // -------------------------------------------------------------------------
-    // 在编译时将 init.sh 内容嵌入内核二进制。
-    // init.sh 包含测试套件启动命令：
-    // - LTP 测试（300+ syscall 测试）
-    // - busybox 测试
-    // - iozone/lmbench 性能测试
-    let init = include_str!("init.sh")
-        .replace("__RV_LTP_CASES__", include_str!("rv_case"))
-        .replace("__LA_LTP_CASES__", include_str!("la_case"));
+    // 中文注释：默认沿用比赛专用 `init.sh`；若外部 `make` 显式传入
+    // `INIT_SH=2026-init.sh`，这里就切到对应脚本。这样比赛路径保持不变，
+    // 后续扩展 2026 也只需要在这里补一个分支。
+    let (init_runner, init) = build_init_script();
 
     // -------------------------------------------------------------------------
     // 步骤 5：预缓存 ELF 文件
     // -------------------------------------------------------------------------
     // 将常用 ELF 文件解析结果缓存到内存。
     // 避免每次执行 busybox/sh 时重新解析 ELF 头，加速启动。
+    warn!("pre-warming {} ELF files...", CACHED_ELFS.len());
+    let pw_t0 = axhal::time::wall_time_nanos();
     for elf in CACHED_ELFS {
+        warn!("  caching: {elf}");
         // 中文注释：这里的预缓存只是启动优化，个别文件缺失不应该直接把整机拉死。
         // 特别是不同测试盘的布局略有差异时，先打印告警并继续进入真正的功能测试。
         if let Err(err) = insert_elf_cache(elf) {
-            warn!("skip elf cache for {elf}: {:?}", err);
+            warn!("    skip: {elf}: {:?}", err);
         }
     }
+    let pw_t1 = axhal::time::wall_time_nanos();
+    warn!("pre-warm done in {:.2}s", (pw_t1 - pw_t0) as f64 / 1_000_000_000.0);
 
     // -------------------------------------------------------------------------
     // 步骤 6：执行 init 脚本
     // -------------------------------------------------------------------------
-    // 使用 busybox sh 解释执行 init.sh。
-    // run_user_app() 创建新的用户态进程，加载 ELF，设置上下文，启动执行。
-    info!("Running init script");
-    let args = ["/musl/busybox", "sh", "-c", &init]
-        .map(|s| s.to_string())
-        .to_vec();
-    let exit_code = entry::run_user_app(&args, &envs);
+    // Runtime detection: try busybox paths in order, avoid panic if
+    // compile-time INIT_SH doesn't match the actual disk image.
+    let busybox_path = if FS_CONTEXT.lock().resolve("/bin/busybox").is_ok() {
+        "/bin/busybox"
+    } else if FS_CONTEXT.lock().resolve("/musl/busybox").is_ok() {
+        "/musl/busybox"
+    } else if FS_CONTEXT.lock().resolve("/glibc/busybox").is_ok() {
+        "/glibc/busybox"
+    } else {
+        init_runner
+    };
+    let exit_code = if option_env!("INIT_SH") == Some("2026-init.sh") || option_env!("INIT_SH") == Some("vf2_2k1000.sh") {
+        let runner = if option_env!("INIT_SH") == Some("vf2_2k1000.sh") { busybox_path } else { init_runner };
+        warn!("Running {} init script via {}", option_env!("INIT_SH").unwrap_or(""), runner);
+        let args = [runner, "sh", "-c", init.as_str()]
+            .map(|s| s.to_string())
+            .to_vec();
+        entry::run_user_app(&args, &envs)
+    } else if busybox_path == "/bin/busybox" {
+        info!("Running busybox interactive shell");
+        let args = ["/bin/busybox", "sh", "-i"]
+            .map(|s| s.to_string())
+            .to_vec();
+        entry::run_user_app(&args, &envs)
+    } else {
+        info!("Running init script via {busybox_path}");
+        let args = [busybox_path, "sh", "-c", init.as_str()]
+            .map(|s| s.to_string())
+            .to_vec();
+        entry::run_user_app(&args, &envs)
+    };
 
     // -------------------------------------------------------------------------
     // 步骤 7：报告执行结果

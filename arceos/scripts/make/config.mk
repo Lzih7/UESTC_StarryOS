@@ -1,8 +1,20 @@
 # Config generation
 
+# 将 MEM (如 8G / 1G) 转换为字节数的十六进制，用于 phys-memory-size
+MEM_STRIPPED := $(subst G,,$(MEM))
+MEM_BYTES := $(shell printf '0x%x' $$(( $(MEM_STRIPPED) * 1024 * 1024 * 1024 )))
+# LA64 QEMU: 256MB lowmem + 余量 highmem，内核只管理 highmem
+ifeq ($(ARCH),loongarch64)
+  LA_MEM_MB := $(shell echo $$(( $(MEM_STRIPPED) * 1024 - 256 )))
+  PHYS_MEM_BYTES := $(shell printf '0x%x' $$(( $(LA_MEM_MB) * 1024 * 1024 )))
+else
+  PHYS_MEM_BYTES := $(MEM_BYTES)
+endif
+
 config_args := \
   configs/defconfig.toml $(PLAT_CONFIG) $(EXTRA_CONFIG) \
   -w 'smp=$(SMP)' \
+  -w 'plat.phys-memory-size=$(PHYS_MEM_BYTES)' \
   -w 'arch="$(ARCH)"' \
   -w 'platform="$(PLAT_NAME)"' \
   -o "$(OUT_CONFIG)"

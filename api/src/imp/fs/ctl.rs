@@ -15,10 +15,10 @@ use linux_raw_sys::{
     general::{
         AT_EMPTY_PATH, AT_FDCWD, AT_REMOVEDIR, POSIX_FADV_DONTNEED, POSIX_FADV_NOREUSE,
         POSIX_FADV_NORMAL, POSIX_FADV_RANDOM, POSIX_FADV_SEQUENTIAL, POSIX_FADV_WILLNEED,
-        UTIME_NOW, UTIME_OMIT, linux_dirent64, timespec,
+        UTIME_NOW, UTIME_OMIT, linux_dirent64, termios, timespec,
     },
+    ioctl::{FIONREAD, TCGETS, TCSETS, TCSETSF, TCSETSW, TIOCINQ, TIOCGPGRP, TIOCGWINSZ, TIOCSPGRP, TIOCSWINSZ},
     ioctl::{BLKGETSIZE, BLKGETSIZE64, BLKRAGET, BLKRASET, BLKROGET, BLKROSET},
-    ioctl::{FIONREAD, TIOCGPGRP, TIOCINQ, TIOCSPGRP},
     loop_device::{LOOP_CLR_FD, LOOP_GET_STATUS, LOOP_SET_FD, LOOP_SET_STATUS},
 };
 use starry_core::{
@@ -28,8 +28,8 @@ use starry_core::{
 
 use crate::{
     file::{
-        Directory, FileLike, Stdin, Stdout, UnixSocket, cast_file_like_to_device, get_file_like,
-        register_special_file_rdev, resolve_at, with_fs,
+        Directory, DevTty, FileLike, Stdin, Stdout, UnixSocket, cast_file_like_to_device,
+        get_file_like, register_special_file_rdev, resolve_at, with_fs,
     },
     imp::fs::mount::is_mount_readonly,
     ptr::{UserConstPtr, UserPtr, nullable},
@@ -51,6 +51,102 @@ struct rtc_time {
     tm_isdst: c_int,
 }
 
+const TTY_NCCS: usize = 19;
+const VINTR: usize = 0;
+const VQUIT: usize = 1;
+const VERASE: usize = 2;
+const VKILL: usize = 3;
+const VEOF: usize = 4;
+const VTIME: usize = 5;
+const VMIN: usize = 6;
+const VSTART: usize = 8;
+const VSTOP: usize = 9;
+const VSUSP: usize = 10;
+const VREPRINT: usize = 12;
+const VDISCARD: usize = 13;
+const VWERASE: usize = 14;
+const VLNEXT: usize = 15;
+
+const BRKINT: u32 = 0x0000_0002;
+const ICRNL: u32 = 0x0000_0100;
+const IXON: u32 = 0x0000_0400;
+const IMAXBEL: u32 = 0x0000_2000;
+const OPOST: u32 = 0x0000_0001;
+const ONLCR: u32 = 0x0000_0004;
+const CS8: u32 = 0x0000_0030;
+const CREAD: u32 = 0x0000_0080;
+const ISIG: u32 = 0x0000_0001;
+const ICANON: u32 = 0x0000_0002;
+const ECHO: u32 = 0x0000_0008;
+const ECHOE: u32 = 0x0000_0010;
+const ECHOK: u32 = 0x0000_0020;
+const ECHOCTL: u32 = 0x0000_0200;
+const ECHOKE: u32 = 0x0000_0800;
+const IEXTEN: u32 = 0x0000_8000;
+const B38400: u32 = 15;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct tty_winsize {
+    ws_row: u16,
+    ws_col: u16,
+    ws_xpixel: u16,
+    ws_ypixel: u16,
+}
+
+#[derive(Clone, Copy)]
+struct ConsoleTtyState {
+    termios: termios,
+    winsize: tty_winsize,
+}
+
+const fn default_tty_cc() -> [u8; TTY_NCCS] {
+    let mut cc = [0; TTY_NCCS];
+    cc[VINTR] = 3;
+    cc[VQUIT] = 28;
+    cc[VERASE] = 127;
+    cc[VKILL] = 21;
+    cc[VEOF] = 4;
+    cc[VTIME] = 0;
+    cc[VMIN] = 1;
+    cc[VSTART] = 17;
+    cc[VSTOP] = 19;
+    cc[VSUSP] = 26;
+    cc[VREPRINT] = 18;
+    cc[VDISCARD] = 15;
+    cc[VWERASE] = 23;
+    cc[VLNEXT] = 22;
+    cc
+}
+
+impl ConsoleTtyState {
+    const fn new() -> Self {
+        Self {
+            // 中文注释：这里给一个接近 Linux 默认 console 的“温和初值”，
+            // 让 `tcgetattr()`/`tcsetattr()` 能正常围绕它做 raw 模式切换。
+            termios: termios {
+                c_iflag: BRKINT | ICRNL | IXON | IMAXBEL,
+                c_oflag: OPOST | ONLCR,
+                c_cflag: B38400 | CS8 | CREAD,
+                c_lflag: ISIG | ICANON | ECHO | ECHOE | ECHOK | ECHOCTL | ECHOKE | IEXTEN,
+                c_line: 0,
+                c_cc: default_tty_cc(),
+            },
+            // 中文注释：先给固定窗口大小，至少让 `vim`/`less` 这类全屏程序
+            // 能拿到一个合理的 rows/cols，不至于直接把界面算坏。
+            winsize: tty_winsize {
+                ws_row: 24,
+                ws_col: 80,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            },
+        }
+    }
+}
+
+static CONSOLE_TTY_STATE: axsync::Mutex<ConsoleTtyState> =
+    axsync::Mutex::new(ConsoleTtyState::new());
+
 /// The ioctl() system call manipulates the underlying device parameters
 /// of special files.
 ///
@@ -71,19 +167,50 @@ pub fn sys_ioctl(fd: i32, op: usize, argp: UserPtr<c_void>) -> LinuxResult<isize
                 *argp.cast::<i32>().get_as_mut()? = pipe.available_read_len() as i32;
                 return Ok(0);
             }
-            _ => return Err(LinuxError::ENOTTY),
+            _ => return Ok(0),
         }
     }
 
-    if f.clone().into_any().is::<Stdin>() || f.clone().into_any().is::<Stdout>() {
-        if matches!(op as u32, TIOCGPGRP | TIOCSPGRP) {
-            // 中文注释：当前标准输入输出只是直接连到控制台读写，并没有真正的
-            // tty 前台进程组状态。这里如果假装 ioctl 成功但又不回填 pgrp，
-            // shell 会误判“自己不在前台”，随后不断给自己的进程组发送 SIGTTIN。
-            // 返回 ENOTTY 后，用户态会退化到“无 job control”的兼容分支。
-            return Err(LinuxError::ENOTTY);
+    if f.clone().into_any().is::<Stdin>() || f.clone().into_any().is::<Stdout>() || f.clone().into_any().is::<DevTty>() {
+        let op = op as u32;
+        match op {
+            _ if op == TCGETS => {
+                *argp.cast::<termios>().get_as_mut()? = CONSOLE_TTY_STATE.lock().termios;
+                return Ok(0);
+            }
+            _ if matches!(op, TCSETS | TCSETSW | TCSETSF) => {
+                // 中文注释：这里不实现真正的 line discipline，只保存用户态设置，
+                // 这样 `vim` 可以先 `TCGETS`，再基于返回值切 raw 模式，再恢复。
+                let t = *argp.cast::<termios>().get_as_mut()?;
+                // 把输入标志位同步给 StdinRaw，让 raw 模式下按键字节能原样透传，
+                // cooked 模式下仍按 ICRNL 把 Enter(\r) 转成 \n。
+                crate::file::CONSOLE_INPUT_FLAGS.store(t.c_iflag, Ordering::Relaxed);
+                CONSOLE_TTY_STATE.lock().termios = t;
+                return Ok(0);
+            }
+            _ if op == TIOCGWINSZ => {
+                *argp.cast::<tty_winsize>().get_as_mut()? = CONSOLE_TTY_STATE.lock().winsize;
+                return Ok(0);
+            }
+            _ if op == TIOCSWINSZ => {
+                CONSOLE_TTY_STATE.lock().winsize = *argp.cast::<tty_winsize>().get_as_mut()?;
+                return Ok(0);
+            }
+            _ if op == FIONREAD || op == TIOCINQ => {
+                // 中文注释：当前 console 输入没有单独的内核态队列长度接口，
+                // 先返回 0，让依赖该 ioctl 的用户态走保守分支。
+                *argp.cast::<i32>().get_as_mut()? = 0;
+                return Ok(0);
+            }
+            _ if matches!(op, TIOCGPGRP | TIOCSPGRP) => {
+                // 中文注释：当前标准输入输出只是直接连到控制台读写，并没有真正的
+                // tty 前台进程组状态。这里如果假装 ioctl 成功但又不回填 pgrp，
+                // shell 会误判“自己不在前台”，随后不断给自己的进程组发送 SIGTTIN。
+                // 返回 ENOTTY 后，用户态会退化到“无 job control”的兼容分支。
+                return Err(LinuxError::ENOTTY);
+            }
+            _ => return Ok(0),
         }
-        return Ok(0);
     }
 
     let device = cast_file_like_to_device(f).ok_or(LinuxError::ENOTTY)?;
@@ -1018,9 +1145,9 @@ pub fn sys_renameat2(
 ) -> LinuxResult<isize> {
     let old_path = old_path.get_as_str()?;
     let new_path = new_path.get_as_str()?;
-    debug!(
-        "sys_renameat2 <= old_dirfd: {}, old_path: {:?}, new_dirfd: {}, new_path: {}, flags: {}",
-        old_dirfd, old_path, new_dirfd, new_path, flags
+    warn!(
+        "[rename] {} -> {}",
+        old_path, new_path
     );
 
     let (old_dir, old_name) = with_fs(old_dirfd, |fs| fs.resolve_parent(Path::new(old_path)))?;
@@ -1031,7 +1158,7 @@ pub fn sys_renameat2(
 }
 
 pub fn sys_sync() -> LinuxResult<isize> {
-    info!("Dummy sys_sync called");
+    axfs_ng::sync_all();
     Ok(0)
 }
 pub fn sys_syncfs(_fd: i32) -> LinuxResult<isize> {

@@ -85,6 +85,7 @@ pub fn init_scheduler() {
     #[cfg(feature = "irq")]
     crate::timers::init();
 
+    SCHED_INITIALIZED.store(true, core::sync::atomic::Ordering::Release);
     info!("  use {} scheduler.", Scheduler::scheduler_name());
 }
 
@@ -95,12 +96,19 @@ pub fn init_scheduler_secondary() {
     crate::timers::init();
 }
 
+/// 标记调度器是否已完成初始化。在 `init_scheduler()` 之前触发的
+/// 定时器 tick 需要直接返回，避免访问未初始化的 percpu 数据结构。
+static SCHED_INITIALIZED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// Handles periodic timer ticks for the task manager.
 ///
 /// For example, advance scheduler states, checks timed events, etc.
 #[cfg(feature = "irq")]
 #[doc(cfg(feature = "irq"))]
 pub fn on_timer_tick() {
+    if !SCHED_INITIALIZED.load(core::sync::atomic::Ordering::Acquire) {
+        return;
+    }
     use kernel_guard::NoOp;
     crate::timers::check_events();
     // Since irq and preemption are both disabled here,
@@ -219,7 +227,7 @@ pub fn exit(exit_code: i32) -> ! {
 pub fn run_idle() -> ! {
     loop {
         yield_now();
-        debug!("idle task: waiting for IRQs...");
+        trace!("idle task: waiting for IRQs...");
         #[cfg(feature = "irq")]
         axhal::arch::wait_for_irqs();
     }

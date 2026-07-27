@@ -22,7 +22,16 @@ impl<M: RawMutex> Ext4Filesystem<M> {
     where
         M: Send + Sync + 'static,
     {
-        let ext4 = lwext4_rust::Ext4Filesystem::new(Ext4Disk(dev)).map_err(into_vfs_err)?;
+        let ext4 = lwext4_rust::Ext4Filesystem::new(Ext4Disk(dev)).map_err(|err| {
+            // 中文注释：这里把 lwext4 初始化阶段的原始错误上下文打出来，
+            // 方便真机上区分是 superblock 校验、feature 检查，还是别的 ENOTSUP。
+            log::warn!(
+                "ext4 init failed: code={}, context={}",
+                err.code,
+                err.context.unwrap_or("unknown")
+            );
+            into_vfs_err(err)
+        })?;
 
         let fs = Arc::new(Self {
             inner: Mutex::new(ext4),
@@ -37,6 +46,12 @@ impl<M: RawMutex> Ext4Filesystem<M> {
 
     pub(crate) fn lock(&self) -> MutexGuard<M, LwExt4Filesystem> {
         self.inner.lock()
+    }
+
+    /// 把整个 ext4 文件系统的脏块刷到底层块设备。
+    /// ext4 的 cache 是 fs 级的，刷一次即覆盖该 fs 全部脏数据。
+    pub(crate) fn sync(&self) -> VfsResult<()> {
+        self.inner.lock().sync().map_err(into_vfs_err)
     }
 }
 

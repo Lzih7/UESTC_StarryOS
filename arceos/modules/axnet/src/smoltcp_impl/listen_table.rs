@@ -80,10 +80,14 @@ impl ListenTable {
 
     pub fn can_accept(&self, port: u16) -> AxResult<bool> {
         if let Some(entry) = self.tcp[port as usize].lock().deref() {
-            Ok(entry
+            let has_connected = entry
                 .syn_queue
                 .iter()
-                .any(|&handle| !matches!(get_state(handle), State::Listen | State::SynReceived)))
+                .any(|&handle| !matches!(get_state(handle), State::Listen | State::SynReceived));
+            if !has_connected && !entry.syn_queue.is_empty() {
+                debug!("[LISTEN_TABLE] port {}: {} entries in syn_queue but none connected yet", port, entry.syn_queue.len());
+            }
+            Ok(has_connected)
         } else {
             ax_err!(InvalidInput, "socket accept() failed: not listen")
         }
@@ -92,18 +96,30 @@ impl ListenTable {
     pub fn accept(&self, port: u16) -> AxResult<(SocketHandle, (IpEndpoint, IpEndpoint))> {
         if let Some(entry) = self.tcp[port as usize].lock().deref_mut() {
             let syn_queue: &mut VecDeque<SocketHandle> = &mut entry.syn_queue;
+            let queue_len = syn_queue.len();
             let idx = syn_queue
                 .iter()
                 .enumerate()
                 .find_map(|(idx, &handle)| is_connected(handle).then(|| idx))
-                .ok_or(AxError::WouldBlock)?; // wait for connection
+                .ok_or_else(|| {
+                    if queue_len > 0 {
+                        debug!("[LISTEN_TABLE] port {}: {} entries in queue but none connected (all still SynReceived/Listen)", port, queue_len);
+                    } else {
+                        debug!("[LISTEN_TABLE] port {}: syn_queue is empty, WouldBlock", port);
+                    }
+                    AxError::WouldBlock
+                })?; // wait for connection
             let handle = syn_queue.swap_remove_front(idx).unwrap();
             // If the connection is reset, return ConnectionReset error
             // Otherwise, return the handle and the address tuple
             if is_closed(handle) {
+                debug!("[LISTEN_TABLE] port {}: connection {} was reset", port, handle);
                 ax_err!(ConnectionReset, "socket accept() failed: connection reset")
             } else {
-                Ok((handle, get_addr_tuple(handle)))
+                let addr_tuple = get_addr_tuple(handle);
+                debug!("[LISTEN_TABLE] port {}: accepted handle={} local={} peer={} (queue_was={})",
+                    port, handle, addr_tuple.0, addr_tuple.1, queue_len);
+                Ok((handle, addr_tuple))
             }
         } else {
             ax_err!(InvalidInput, "socket accept() failed: not listen")

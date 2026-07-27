@@ -21,6 +21,15 @@ fn handle_page_fault(tf: &TrapFrame, mut access_flags: MappingFlags, is_user: bo
         access_flags |= MappingFlags::USER;
     }
     let vaddr = va!(badv::read().raw());
+    // 低地址 fault 打印完整寄存器帮助定位
+    if is_user && vaddr.as_usize() < 0x10000 {
+        axlog::warn!(
+            "[pf-low] vaddr={:#x} era={:#x} access={:?}\n  ra={:#x} sp={:#x} tp={:#x}\n  a0={:#x} a1={:#x} a2={:#x} a3={:#x} a4={:#x} a5={:#x} a6={:#x} a7={:#x}",
+            vaddr.as_usize(), tf.era, access_flags,
+            tf.regs.ra, tf.regs.sp, tf.regs.tp,
+            tf.regs.a0, tf.regs.a1, tf.regs.a2, tf.regs.a3, tf.regs.a4, tf.regs.a5, tf.regs.a6, tf.regs.a7
+        );
+    }
     if !handle_trap!(PAGE_FAULT, vaddr, access_flags, is_user) {
         panic!(
             "Unhandled {} Page Fault @ {:#x}, fault_vaddr={:#x} ({:?}):\n{:#x?}",
@@ -49,7 +58,8 @@ fn loongarch64_trap_handler(tf: &mut TrapFrame, from_user: bool) {
             tf.regs.a0 = crate::trap::handle_syscall(tf, tf.regs.a7) as usize;
         }
         Trap::Exception(Exception::LoadPageFault)
-        | Trap::Exception(Exception::PageNonReadableFault) => {
+        | Trap::Exception(Exception::PageNonReadableFault)
+        | Trap::Exception(Exception::PagePrivilegeIllegal) => {
             handle_page_fault(tf, MappingFlags::READ, from_user)
         }
         Trap::Exception(Exception::StorePageFault)
@@ -59,6 +69,22 @@ fn loongarch64_trap_handler(tf: &mut TrapFrame, from_user: bool) {
         Trap::Exception(Exception::FetchPageFault)
         | Trap::Exception(Exception::PageNonExecutableFault) => {
             handle_page_fault(tf, MappingFlags::EXECUTE, from_user);
+        }
+        Trap::Exception(Exception::MemoryAccessAddressError)
+        | Trap::Exception(Exception::FetchInstructionAddressError) => {
+            let badv = va!(badv::read().raw());
+            if from_user {
+                axlog::warn!(
+                    "[ADE] era={:#x} badv={:#x} ra={:#x} sp={:#x}",
+                    tf.era, badv, tf.regs.ra, tf.regs.sp
+                );
+                handle_trap!(ADDRESS_ERROR, badv, from_user);
+            } else {
+                panic!(
+                    "Address Error @ {:#x}, fault_vaddr={:#x}, from_user=false:\n{:#x?}",
+                    tf.era, badv, tf
+                );
+            }
         }
         Trap::Exception(Exception::Breakpoint) => handle_breakpoint(&mut tf.era),
         Trap::Interrupt(_) => {

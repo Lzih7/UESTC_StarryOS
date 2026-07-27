@@ -13,7 +13,7 @@ mod frameinfo;
 
 pub mod page_iter_wrapper;
 pub use self::aspace::AddrSpace;
-pub use self::backend::{Backend, SharedPages};
+pub use self::backend::{Backend, PageFiller, SharedPages};
 
 use axerrno::{AxError, AxResult};
 use axhal::mem::phys_to_virt;
@@ -26,7 +26,7 @@ use memory_set::MappingError;
 static KERNEL_ASPACE: LazyInit<SpinNoIrq<AddrSpace>> = LazyInit::new();
 
 fn mapping_err_to_ax_err(err: MappingError) -> AxError {
-    warn!("Mapping error: {:?}", err);
+    trace!("Mapping error: {:?}", err);
     match err {
         MappingError::InvalidParam => AxError::InvalidInput,
         MappingError::AlreadyExists => AxError::AlreadyExists,

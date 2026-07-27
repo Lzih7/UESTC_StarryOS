@@ -4,25 +4,66 @@ use alloc::{
     borrow::Cow,
     boxed::Box,
     format,
-    string::ToString,
+    string::{String, ToString},
     sync::{Arc, Weak},
     vec::Vec,
 };
-use axfs_ng_vfs::{Filesystem, VfsError, VfsResult};
+use core::any::Any;
+use axfs_ng_vfs::{
+    DeviceId, Filesystem, FilesystemOps, FileNodeOps, Metadata, MetadataUpdate,
+    NodeOps, NodePermission, NodeType, VfsError, VfsResult,
+};
 use axprocess::{Process, Thread};
 use axsync::RawMutex;
 use axtask::current;
+use lock_api::RawMutex as RawMutexTrait;
 use spin::RwLock;
 
 use crate::{
     task::{
-        StarryTaskExt, TaskStat, ThreadData, core_pattern, get_thread, processes, set_core_pattern,
+        core_pattern, get_thread, processes, set_core_pattern, StarryTaskExt,
+        TaskStat, ThreadData,
     },
     vfs::simple::{
         DirMaker, DirMapping, NodeOpsMux, RwFile, SimpleDir, SimpleDirOps, SimpleFile,
         SimpleFileOperation, SimpleFs,
     },
 };
+
+/// A minimal file node that acts as a symlink: `read_at` returns the target path.
+struct SimpleSymlink {
+    target: String,
+}
+impl<M: RawMutexTrait + Send + Sync + 'static> FileNodeOps<M> for SimpleSymlink {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+        let data = self.target.as_bytes();
+        if offset as usize >= data.len() { return Ok(0); }
+        let len = (data.len() - offset as usize).min(buf.len());
+        buf[..len].copy_from_slice(&data[offset as usize..][..len]);
+        Ok(len)
+    }
+    fn write_at(&self, _buf: &[u8], _offset: u64) -> VfsResult<usize> { Err(VfsError::EINVAL) }
+    fn append(&self, _buf: &[u8]) -> VfsResult<(usize, u64)> { Err(VfsError::EINVAL) }
+    fn set_len(&self, _len: u64) -> VfsResult<()> { Err(VfsError::EINVAL) }
+    fn set_symlink(&self, _target: &str) -> VfsResult<()> { Err(VfsError::EINVAL) }
+}
+impl<M: RawMutexTrait + Send + Sync + 'static> NodeOps<M> for SimpleSymlink {
+    fn inode(&self) -> u64 { 0 }
+    fn metadata(&self) -> VfsResult<Metadata> {
+        Ok(Metadata {
+            inode: 0, device: 0, nlink: 1,
+            mode: NodePermission::from_bits_truncate(0o777),
+            node_type: NodeType::Symlink,
+            uid: 0, gid: 0, size: self.target.len() as u64,
+            blocks: 0, block_size: 4096, rdev: DeviceId(0),
+            atime: core::time::Duration::ZERO, mtime: core::time::Duration::ZERO, ctime: core::time::Duration::ZERO,
+        })
+    }
+    fn update_metadata(&self, _update: MetadataUpdate) -> VfsResult<()> { Ok(()) }
+    fn sync(&self, _data_only: bool) -> VfsResult<()> { Ok(()) }
+    fn filesystem(&self) -> &dyn FilesystemOps<M> { unimplemented!() }
+    fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> { self }
+}
 
 const DUMMY_MEMINFO: &str = "MemTotal:       32536204 kB
 MemFree:         5506524 kB
@@ -212,12 +253,22 @@ impl SimpleDirOps<RawMutex> for ProcessTaskDir {
             process
                 .threads()
                 .into_iter()
-                .map(|it| it.tid().to_string().into()),
+                .map(|it| it.tid().to_string().into())
+                .chain([Cow::Borrowed("exe")]),
         )
     }
 
     fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux<RawMutex>> {
         let process = self.process.upgrade().ok_or(VfsError::ENOENT)?;
+
+        if name == "exe" {
+            let exe_path = process
+                .data::<crate::task::ProcessData>()
+                .ok_or(VfsError::ENOENT)?
+                .exe_path.read().clone();
+            return Ok(NodeOpsMux::File(Arc::new(SimpleSymlink { target: exe_path })));
+        }
+
         let tid = name.parse::<u32>().map_err(|_| VfsError::ENOENT)?;
         let thread = get_thread(tid).map_err(|_| VfsError::ENOENT)?;
         if thread.process().pid() != process.pid() {
@@ -253,8 +304,8 @@ impl SimpleDirOps<RawMutex> for ThreadDir {
                 "task",
                 "maps",
                 "mounts",
-                "exe",
                 "coredump_filter",
+                "exe",
             ]
             .into_iter()
             .map(Cow::Borrowed),
@@ -265,9 +316,11 @@ impl SimpleDirOps<RawMutex> for ThreadDir {
         let fs = self.fs.clone();
         let thread = self.thread.upgrade().ok_or(VfsError::ENOENT)?;
         Ok(match name {
-            "stat" => SimpleFile::new(fs, move || match TaskStat::from_thread(&thread) {
-                Ok(stat) => Ok(format!("{}", stat).into_bytes()),
-                Err(err) => Err(err.into()),
+            "stat" => SimpleFile::new(fs, move || {
+                match TaskStat::from_thread(&thread) {
+                    Ok(stat) => Ok(format!("{}", stat).into_bytes()),
+                    Err(err) => Err(err.into()),
+                }
             })
             .into(),
             "status" => SimpleFile::new(fs, move || {
@@ -426,6 +479,15 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
         SimpleFile::new(fs.clone(), || Ok("hwpoison_inject 0 0 - Live 0x0\n")),
     );
     root.add("meminfo", SimpleFile::new(fs.clone(), || Ok(DUMMY_MEMINFO)));
+    // /proc/uptime — 返回真实的 wall time（秒）和 idle time（0）。
+    // BuildStorm 用它做编译计时（T0/T1 = cut -d' ' -f1 /proc/uptime）。
+    root.add(
+        "uptime",
+        SimpleFile::new(fs.clone(), || {
+            let secs = axhal::time::wall_time_nanos() as f64 / 1_000_000_000.0;
+            Ok(format!("{:.2} 0.00\n", secs))
+        }),
+    );
     root.add(
         "meminfo2",
         SimpleFile::new(fs.clone(), || {

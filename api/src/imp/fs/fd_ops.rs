@@ -5,10 +5,11 @@ use axfs_ng::{OpenOptions, OpenResult};
 use axfs_ng_vfs::{MetadataUpdate, NodePermission, NodeType, path::Path};
 use axsync::RawMutex;
 use linux_raw_sys::general::{
-    __kernel_mode_t, AT_FDCWD, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_GETLK, F_GETPIPE_SZ,
-    F_SETFD, F_SETFL, F_SETLEASE, F_SETPIPE_SZ, F_UNLCK, FD_CLOEXEC, O_APPEND, O_CLOEXEC, O_CREAT,
-    O_DIRECTORY, O_EXCL, O_NOATIME, O_NOFOLLOW, O_NONBLOCK, O_PATH, O_RDONLY, O_RDWR, O_TRUNC,
-    O_WRONLY, flock,
+    __kernel_mode_t, flock, AT_FDCWD, F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_GETLK,
+    F_GETPIPE_SZ, F_SETFD, F_SETFL, F_SETLK, F_SETLKW, F_SETLEASE, F_SETOWN, F_GETOWN,
+    F_SETPIPE_SZ, F_UNLCK, FD_CLOEXEC, O_APPEND,
+    O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOATIME, O_NOFOLLOW, O_NONBLOCK,
+    O_PATH, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
 };
 use starry_core::task::{StarryTaskExt, current, current_umask};
 
@@ -23,6 +24,10 @@ use crate::{
 };
 
 const O_EXEC: u32 = O_PATH;
+const LOCK_SH: c_int = 1;
+const LOCK_EX: c_int = 2;
+const LOCK_NB: c_int = 4;
+const LOCK_UN: c_int = 8;
 
 fn check_open_mode_bits(
     mode: NodePermission,
@@ -136,6 +141,14 @@ pub fn sys_openat(
         dirfd, path, flags, mode
     );
 
+    // `/dev/tty` 不走文件系统，直接返回一个指向
+    // stdin/stdout 的 FileLike，避免 devtmpfs 设备节点的阻塞问题。
+    if path == "/dev/tty" && flags as u32 & O_PATH == 0 {
+        let devtty = crate::file::DevTty;
+        let fd = devtty.add_to_fd_table()?;
+        return Ok(fd as isize);
+    }
+
     let mode = mode & !current_umask();
     let flags_u32 = flags as u32;
     let euid = sys_geteuid()? as u32;
@@ -155,6 +168,13 @@ pub fn sys_openat(
             Ok(loc) => {
                 if flags_u32 & O_NOFOLLOW != 0 && loc.node_type() == NodeType::Symlink {
                     return Err(LinuxError::ELOOP);
+                }
+
+                // 追踪文件打开：仅对普通文件记录 fs 类型，方便排查启动性能。
+                // 目录/symlink/fifo/socket 等不记录，减少噪音。
+                if loc.is_file() {
+                    let fs_name = loc.filesystem().name();
+                    trace!("[FILE_OPEN] '{}'  fs={}", path, fs_name);
                 }
 
                 let meta = loc.metadata()?;
@@ -400,9 +420,37 @@ pub fn sys_fcntl(fd: c_int, cmd: c_int, arg: usize) -> LinuxResult<isize> {
             // 的期望返回 EAGAIN，避免把未支持能力误报为成功。
             Err(LinuxError::EAGAIN)
         }
+        F_SETLK | F_SETLKW => {
+            // cargo/rustc 频繁用 POSIX 文件锁（F_SETLK/F_SETLKW）锁
+            // registry cache。内核未实现真正的 record lock，
+            // 这里直接返回成功（无冲突），让程序继续。
+            get_file_like(fd)?;
+            Ok(0)
+        }
+        F_SETOWN | F_GETOWN => {
+            // SIGIO 相关，内核不支持 SIGIO，返回成功即可。
+            get_file_like(fd)?;
+            Ok(0)
+        }
         _ => {
             warn!("unsupported fcntl parameters: cmd: {}", cmd);
             Ok(0)
         }
     }
+}
+
+pub fn sys_flock(fd: c_int, operation: c_int) -> LinuxResult<isize> {
+    debug!("sys_flock <= fd: {} operation: {}", fd, operation);
+
+    get_file_like(fd)?;
+
+    let lock_op = operation & !LOCK_NB;
+    if !matches!(lock_op, LOCK_SH | LOCK_EX | LOCK_UN) {
+        return Err(LinuxError::EINVAL);
+    }
+
+    // 中文注释：当前先实现 `vim` 需要的最小 flock 兼容层。
+    // 这里不维护真正的 BSD advisory lock 状态，只要 fd 合法且参数合法就返回成功，
+    // 让依赖 `flock()` 做交换文件/探测的用户态程序继续执行。
+    Ok(0)
 }

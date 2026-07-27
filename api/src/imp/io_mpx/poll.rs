@@ -13,6 +13,16 @@ use crate::{
     time::TimeValueLike,
 };
 
+fn poll_net_interfaces_if_needed() {
+    if axconfig::PLATFORM == "riscv64-starfive-vf2" {
+        // 中文注释：VF2 真机当前没有把 axnet 子系统初始化起来，但 busybox shell
+        // 仍会走 poll/ppoll 等等待路径；这里先跳过网络轮询，避免误触发未初始化
+        // 的 SOCKET_SET 而 panic。
+        return;
+    }
+    axnet::poll_interfaces();
+}
+
 fn validate_nfds(nfds: i32) -> LinuxResult<usize> {
     if nfds < 0 {
         return Err(LinuxError::EINVAL);
@@ -42,7 +52,7 @@ fn do_poll(fds: &mut [pollfd], timeout: Option<TimeValue>) -> LinuxResult<isize>
     let deadline = timeout.map(|t| wall_time() + t);
 
     loop {
-        axnet::poll_interfaces();
+        poll_net_interfaces_if_needed();
 
         let mut res = 0usize;
         for fd in &mut *fds {

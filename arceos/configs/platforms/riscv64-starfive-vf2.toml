@@ -1,0 +1,66 @@
+# Architecture identifier.
+arch = "riscv64"                    # str
+# Platform identifier.
+platform = "riscv64-starfive-vf2"   # str
+
+#
+# Platform configs
+#
+[plat]
+# Platform family.
+family = "riscv64-starfive-vf2"     # str
+
+# Base address of the whole physical memory.
+phys-memory-base = 0x4000_0000      # uint
+# Size of the whole physical memory.
+phys-memory-size = 0x1_0000_0000      # uint
+# Base physical address of the kernel image.
+kernel-base-paddr = 0x4020_0000     # uint
+# Base virtual address of the kernel image.
+kernel-base-vaddr = "0xffff_ffc0_4020_0000"     # uint
+# Linear mapping offset, for quick conversions between physical and virtual
+# addresses.
+phys-virt-offset = "0xffff_ffc0_0000_0000"      # uint
+# Offset of bus address and phys address. some boards, the bus address is
+# different from the physical address.
+phys-bus-offset = 0                             # uint
+# Kernel address space base.
+kernel-aspace-base = "0xffff_ffc0_0000_0000"    # uint
+# Kernel address space size.
+kernel-aspace-size = "0x0000_003f_ffff_f000"    # uint
+
+#
+# Device specifications
+#
+[devices]
+# MMIO regions with format (`base_paddr`, `size`).
+mmio-regions = [
+    [0x0200_0000, 0x1_0000],        # CLINT
+    [0x0c00_0000, 0x400_0000],      # PLIC (136 sources)
+    [0x1000_0000, 0x1000],          # UART0 (DW APB)
+    [0x1601_0000, 0x1000],          # MMC0 (SD)
+    [0x1602_0000, 0x1000],          # MMC1 (eMMC)
+    [0x2B00_0000, 0x1000_0000],     # PCIe0 + PCIe1
+]                                   # [(uint, uint)]
+# VirtIO MMIO regions — VF2 has no VirtIO MMIO devices.
+virtio-mmio-regions = []            # [(uint, uint)]
+# Base physical address of the PCIe ECAM space.
+# VF2 JH7110 uses a non-standard PCIe controller at 0x2B00_0000 (APB).
+# ECAM is at 0x940000000 (64-bit). Set to 0 to skip ECAM scan for now.
+pci-ecam-base = 0 # uint
+# End PCI bus number. Set to 0 to skip PCI scan entirely (stage 1).
+pci-bus-end = 0 # uint
+# PCI device memory ranges.
+pci-ranges = []                     # [(uint, uint)]
+
+# Timer interrupt frequency in Hz.
+timer-frequency = 4_000_000         # uint
+
+# rtc@101000 {
+#     interrupts = <0x0b>;
+#     interrupt-parent = <0x03>;
+#     reg = <0x00 0x101000 0x00 0x1000>;
+#     compatible = "google,goldfish-rtc";
+# };
+# RTC (goldfish) Address — VF2 has no goldfish RTC, disable it.
+rtc-paddr = 0                           # uint

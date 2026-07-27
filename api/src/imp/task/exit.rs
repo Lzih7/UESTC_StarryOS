@@ -47,6 +47,7 @@ fn fill_sigchld_siginfo(sig: &mut SignalInfo, child_pid: Pid, child_uid: u32, ex
 pub fn do_exit(exit_code: i32, group_exit: bool) -> ! {
     let curr = current();
     let ext = StarryTaskExt::of(&curr);
+    trace!("[EXIT] pid={} tid={} code={} group={}", ext.thread.process().pid(), curr.id().as_u64(), exit_code, group_exit);
 
     let thread = &ext.thread;
     let process = thread.process();
@@ -69,10 +70,10 @@ pub fn do_exit(exit_code: i32, group_exit: bool) -> ! {
     if let Ok(Some(head)) = nullable!(head.get_as_mut())
         && let Err(err) = exit_robust_list(head)
     {
-        warn!("exit robust list failed: {:?}", err);
+        debug!("exit robust list failed: {:?}", err);
     }
 
-    if thread.exit(exit_code) {
+    if thread.exit(exit_code) || group_exit {
         // 中文注释：`ProcessData.scope` 会跟着 zombie 进程一起存活到父进程 wait/reap，
         // 如果这里不主动把作用域里的 fd 表清空，像 `iperf3 -s -D` 这种 daemon
         // 即使已经被 `kill -9`，监听 socket 也会因为 `Arc<dyn FileLike>` 还挂在

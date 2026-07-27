@@ -2,6 +2,7 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/ioctl.h>
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
@@ -27,11 +28,14 @@ pid_t setsid(void)
     return 0;
 }
 
-// TODO
 int isatty(int fd)
 {
-    unimplemented();
-    return 0;
+    // 中文注释：用 ioctl(TCGETS) 探测 fd 是否关联终端。
+    // 在 Starry OS 中，标准输入输出直接接到 console，内核 sys_ioctl(TCGETS)
+    // 对 stdin/stdout 返回成功。这里传一个足够大的缓冲区来容纳 termios 结构体，
+    // 避免因结构体定义差异导致栈溢出。
+    char buf[64];
+    return ioctl(fd, TCGETS, &buf) == 0 ? 1 : 0;
 }
 
 unsigned int sleep(unsigned int seconds)

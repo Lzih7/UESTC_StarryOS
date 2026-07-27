@@ -308,6 +308,11 @@ impl UnixSocket {
     /// Receives data from peer.
     pub fn recv(&self, buf: &mut [u8]) -> LinuxResult<usize> {
         loop {
+            // 检查 peer 是否已关闭——已关闭则返回 EOF (0 字节)
+            if self.peer_socket.lock().is_none() && self.recv_buffer.lock().is_empty() {
+                return Ok(0);
+            }
+
             let mut recv_buf = self.recv_buffer.lock();
             if !recv_buf.is_empty() {
                 let (data, _) = recv_buf.pop_front().unwrap();
@@ -321,11 +326,12 @@ impl UnixSocket {
             }
 
             drop(recv_buf);
-            let timed_out = self.recv_wq.wait_timeout_until(Duration::from_secs(5), || {
-                !self.recv_buffer.lock().is_empty()
+            self.recv_wq.wait_until(|| {
+                !self.recv_buffer.lock().is_empty() || self.peer_socket.lock().is_none()
             });
-            if timed_out {
-                return Err(LinuxError::EAGAIN);
+            // peer close 且 buffer 空 → EOF
+            if self.peer_socket.lock().is_none() && self.recv_buffer.lock().is_empty() {
+                return Ok(0);
             }
         }
     }
@@ -333,6 +339,10 @@ impl UnixSocket {
     /// Receives data and sender address (for datagram sockets).
     pub fn recvfrom(&self, buf: &mut [u8]) -> LinuxResult<(usize, Option<UnixAddr>)> {
         loop {
+            if self.peer_socket.lock().is_none() && self.recv_buffer.lock().is_empty() {
+                return Ok((0, None));
+            }
+
             let mut recv_buf = self.recv_buffer.lock();
             if !recv_buf.is_empty() {
                 let (data, addr) = recv_buf.pop_front().unwrap();
@@ -346,11 +356,11 @@ impl UnixSocket {
             }
 
             drop(recv_buf);
-            let timed_out = self.recv_wq.wait_timeout_until(Duration::from_secs(5), || {
-                !self.recv_buffer.lock().is_empty()
+            self.recv_wq.wait_until(|| {
+                !self.recv_buffer.lock().is_empty() || self.peer_socket.lock().is_none()
             });
-            if timed_out {
-                return Err(LinuxError::EAGAIN);
+            if self.peer_socket.lock().is_none() && self.recv_buffer.lock().is_empty() {
+                return Ok((0, None));
             }
         }
     }
@@ -406,6 +416,11 @@ impl FileLike for UnixSocket {
     }
 
     fn close(self: Arc<Self>) -> LinuxResult {
+        // Notify peer that we're closing (breaks reference cycle in socket pairs)
+        if let Some(peer) = self.peer_socket.lock().take() {
+            *peer.peer_socket.lock() = None;
+            peer.recv_wq.notify_all(true);
+        }
         // Remove from namespace if bound
         if let Some(addr) = self.bound_addr.lock().clone() {
             UNIX_SOCKET_NAMESPACE.lock().remove(&addr);

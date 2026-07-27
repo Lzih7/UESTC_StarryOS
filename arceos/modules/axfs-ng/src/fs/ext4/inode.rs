@@ -28,12 +28,24 @@ impl<M: RawMutex + Send + Sync + 'static> Inode<M> {
         Arc::new(Self { fs, ino, this })
     }
 
-    fn create_entry(&self, entry: &lwext4_rust::DirEntry, name: impl Into<String>) -> DirEntry<M> {
+    fn create_entry(
+        &self,
+        entry: &lwext4_rust::DirEntry,
+        name: impl Into<String>,
+        fs: &mut LwExt4Filesystem,
+    ) -> DirEntry<M> {
         let reference = Reference::new(
             self.this.as_ref().and_then(WeakDirEntry::upgrade),
             name.into(),
         );
-        if entry.inode_type() == InodeType::Directory {
+        let mut node_type = entry.inode_type();
+        if node_type == InodeType::Unknown {
+            let mut attr = lwext4_rust::FileAttr::default();
+            if fs.get_attr(entry.ino(), &mut attr).is_ok() {
+                node_type = attr.node_type;
+            }
+        }
+        if node_type == InodeType::Directory {
             DirEntry::new_dir(
                 |this| DirNode::new(Inode::new(self.fs.clone(), entry.ino(), Some(this))),
                 reference,
@@ -41,16 +53,20 @@ impl<M: RawMutex + Send + Sync + 'static> Inode<M> {
         } else {
             DirEntry::new_file(
                 FileNode::new(Inode::new(self.fs.clone(), entry.ino(), None)),
-                into_vfs_type(entry.inode_type()),
+                into_vfs_type(node_type),
                 reference,
             )
         }
     }
 
     fn lookup_locked(&self, fs: &mut LwExt4Filesystem, name: &str) -> VfsResult<DirEntry<M>> {
-        let mut result = fs.lookup(self.ino, name).map_err(into_vfs_err)?;
-        let entry = result.entry();
-        Ok(self.create_entry(&entry, name))
+        match fs.lookup(self.ino, name) {
+            Ok(mut result) => {
+                let entry = result.entry();
+                Ok(self.create_entry(&entry, name, fs))
+            }
+            Err(e) => Err(into_vfs_err(e))
+        }
     }
 }
 
@@ -116,7 +132,13 @@ impl<M: RawMutex + Send + Sync + 'static> NodeOps<M> for Inode<M> {
     }
 
     fn sync(&self, _data_only: bool) -> VfsResult<()> {
-        Ok(())
+        // ext4 cache 是 fs 级的，刷一次即把整个 rootfs 的脏数据落盘。
+        axlog::debug!("[ext4 sync] ino={}", self.ino);
+        let t0 = axhal::time::wall_time_nanos();
+        let result = self.fs.sync();
+        let elapsed = (axhal::time::wall_time_nanos() - t0) as f64 / 1_000_000_000.0;
+        axlog::debug!("[ext4 sync done] ino={} elapsed={:.3}s", self.ino, elapsed);
+        result
     }
 
     fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
@@ -133,10 +155,21 @@ impl<M: RawMutex + Send + Sync + 'static> FileNodeOps<M> for Inode<M> {
     }
 
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
-        self.fs
+        let len = buf.len();
+        // 记录大块写入（>16KB），用于排查 ext4 写入卡顿
+        if len > 16384 {
+            axlog::debug!("[ext4 write] ino={} offset={} len={}", self.ino, offset, len);
+        }
+        let t0 = axhal::time::wall_time_nanos();
+        let result = self.fs
             .lock()
             .write_at(self.ino, buf, offset)
-            .map_err(into_vfs_err)
+            .map_err(into_vfs_err);
+        let elapsed = (axhal::time::wall_time_nanos() - t0) as f64 / 1_000_000_000.0;
+        if elapsed > 0.5 || len > 1048576 {
+            axlog::debug!("[ext4 write done] ino={} len={} elapsed={:.3}s", self.ino, len, elapsed);
+        }
+        result
     }
 
     fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
@@ -164,6 +197,7 @@ impl<M: RawMutex + Send + Sync + 'static> DirNodeOps<M> for Inode<M> {
         let mut fs = self.fs.lock();
         let mut reader = fs.read_dir(self.ino, offset).map_err(into_vfs_err)?;
         let mut count = 0;
+        const MAX_DIR_ENTRIES: usize = 100000;
         while let Some(entry) = reader.current() {
             let name = core::str::from_utf8(entry.name())
                 .map_err(|_| VfsError::EINVAL)?
@@ -175,6 +209,10 @@ impl<M: RawMutex + Send + Sync + 'static> DirNodeOps<M> for Inode<M> {
                 break;
             }
             count += 1;
+            if count >= MAX_DIR_ENTRIES {
+                log::warn!("ext4 read_dir: exceeded {} entries, breaking to avoid infinite loop", MAX_DIR_ENTRIES);
+                break;
+            }
         }
         Ok(count)
     }

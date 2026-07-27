@@ -21,6 +21,14 @@ use crate::{
     time::TimeValueLike,
 };
 
+fn poll_net_interfaces_if_needed() {
+    if axconfig::PLATFORM == "riscv64-starfive-vf2" {
+        // 中文注释：VF2 真机当前只先保证本地 shell，可跳过未初始化网络栈的轮询。
+        return;
+    }
+    axnet::poll_interfaces();
+}
+
 pub struct EpollInstance {
     events: Mutex<BTreeMap<c_int, epoll_event>>,
 }
@@ -156,6 +164,7 @@ fn is_epoll_target_supported(file: Arc<dyn FileLike>) -> bool {
         || any.is::<UnixSocket>()
         || any.is::<Stdin>()
         || any.is::<Stdout>()
+        || any.is::<crate::file::EventFd>()
 }
 
 fn wait_epoll(
@@ -173,7 +182,7 @@ fn wait_epoll(
     let epoll = EpollInstance::from_fd(epfd)?;
 
     loop {
-        axnet::poll_interfaces();
+        poll_net_interfaces_if_needed();
 
         let res = epoll.poll_all(events)?;
         if res > 0 {

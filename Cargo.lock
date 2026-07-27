@@ -247,7 +247,9 @@ dependencies = [
  "axdriver",
  "axerrno",
  "axfs-ng-vfs",
+ "axhal",
  "axio",
+ "axlog",
  "axsync",
  "bitflags 2.9.0",
  "cfg-if",
@@ -264,7 +266,6 @@ dependencies = [
 [[package]]
 name = "axfs-ng-vfs"
 version = "0.1.0"
-source = "git+https://github.com/Starry-Mix-THU/axfs-ng-vfs?rev=0247038#0247038deef8e6c8a466a67689bcad66ca7a28e0"
 dependencies = [
  "axerrno",
  "bitflags 2.9.0",
@@ -1379,7 +1380,6 @@ dependencies = [
 [[package]]
 name = "smoltcp"
 version = "0.11.0"
-source = "git+https://github.com/rcore-os/smoltcp.git?rev=8bf9a9a#8bf9a9a61ce9d50e72b71d541ecb24e29cc5450e"
 dependencies = [
  "bitflags 1.3.2",
  "byteorder",
@@ -1415,6 +1415,7 @@ dependencies = [
  "axfs-ng",
  "axfs-ng-vfs",
  "axhal",
+ "axio",
  "axlog",
  "axprocess",
  "axruntime",

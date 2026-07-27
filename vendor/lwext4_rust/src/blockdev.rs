@@ -72,11 +72,13 @@ impl<Dev: BlockDevice> Ext4BlockDevice<Dev> {
 
         unsafe {
             ext4_block_init(blockdev.as_mut()).context("ext4_block_init")?;
-            ext4_block_cache_write_back(blockdev.as_mut(), 1)
-                .context("ext4_block_cache_write_back")
-                .inspect_err(|_| {
-                    ext4_block_fini(blockdev.as_mut());
-                })?;
+            // LA64 调试：暂时禁用 write-back，排查目录项丢失是否由脏缓存数据损坏引起。
+            // 如果禁用后问题消失，说明 fork 页表分配与 block cache 存在内存冲突。
+            // ext4_block_cache_write_back(blockdev.as_mut(), 1)
+            //     .context("ext4_block_cache_write_back")
+            //     .inspect_err(|_| {
+            //         ext4_block_fini(blockdev.as_mut());
+            //     })?;
         }
         Ok(Self {
             inner: blockdev,

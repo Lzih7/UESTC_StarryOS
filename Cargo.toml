@@ -16,7 +16,7 @@ repository = "https://github.com/arceos-org/starry-next"
 [workspace.dependencies]
 axfeat = { path = "arceos/api/axfeat", features = [
     "alloc-slab",
-    "page-alloc-4g",
+    "page-alloc-64g",
     "fs",
     "fp_simd",
     "irq",
@@ -76,6 +76,7 @@ lwext4_rs = ["axfeat/lwext4_rs"]
 
 [dependencies]
 axfeat.workspace = true
+axio = "0.1.1"
 
 axconfig.workspace = true
 axfs-ng.workspace = true
@@ -106,8 +107,14 @@ axhal = { path = "arceos/modules/axhal" }
 [patch.'https://github.com/Starry-Mix-THU/lwext4_rust']
 lwext4_rust = { path = "vendor/lwext4_rust" }
 
+[patch.'https://github.com/Starry-Mix-THU/axfs-ng-vfs']
+axfs-ng-vfs = { path = "vendor/axfs-ng-vfs" }
+
 [patch.'https://github.com/Starry-Mix-THU/axsignal.git']
 axsignal = { path = "vendor/axsignal" }
+
+[patch.'https://github.com/rcore-os/smoltcp.git']
+smoltcp = { path = "vendor/smoltcp" }
 
 [patch.crates-io]
 # 使用本地 vendor 副本，避免修改后的 vendored crate 继续触发 checksum 校验。

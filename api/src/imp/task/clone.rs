@@ -99,10 +99,16 @@ pub fn sys_clone(
     tls: usize,
     #[cfg(not(any(target_arch = "x86_64", target_arch = "loongarch64")))] child_tid: usize,
 ) -> LinuxResult<isize> {
+    debug!("[sys_clone] fork start: flags={:#x}, stack={:#x}, pid={}",
+        flags, stack, current().id().as_u64());
+
     // 预判式回收：fork 频繁时主动释放 tmpfs 避免 OOM
-    let n = FORK_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    if n % FORK_RECLAIM_INTERVAL == 0 {
-        starry_core::vfs::reclaim_all_tmpfs();
+    // 2026-init.sh 预热了工具链到 tmpfs，不能 truncate
+    if option_env!("INIT_SH") != Some("2026-init.sh") {
+        let n = FORK_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        if n % FORK_RECLAIM_INTERVAL == 0 {
+            starry_core::vfs::reclaim_all_tmpfs();
+        }
     }
 
     const FLAG_MASK: u32 = 0xff;
@@ -143,6 +149,16 @@ pub fn sys_clone(
         new_uctx.set_tls(tls);
     }
     new_uctx.set_retval(0);
+    // fork/vfork 子进程清零 a1-a7，避免父进程残留的 a4=0x91d
+    // 导致子进程 jr a4 → 0x91c page fault
+    if !flags.contains(CloneFlags::THREAD) {
+        new_uctx.zero_args();
+    }
+    debug!(
+        "[clone] parent tid={} tp={:#x} -> child tp={:#x} flags={:#x} stack={:#x}",
+        current().id().as_u64(),
+        tf.regs.tp, new_uctx.regs.tp, flags, stack
+    );
 
     let set_child_tid = if flags.contains(CloneFlags::CHILD_SETTID) {
         Some(UserPtr::<u32>::from(child_tid).get_as_mut()?)

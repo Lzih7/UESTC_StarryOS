@@ -9,6 +9,7 @@ use alloc::vec;
 use axerrno::{AxError, AxResult};
 use core::cell::RefCell;
 use core::ops::DerefMut;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use axdriver::prelude::*;
 use axdriver_net::{DevError, NetBufPtr};
@@ -39,15 +40,19 @@ macro_rules! env_or_default {
 
 const IP: &str = env_or_default!("AX_IP");
 const GATEWAY: &str = env_or_default!("AX_GW");
-const DNS_SEVER: &str = "8.8.8.8";
+const DNS_SEVER: &str = "10.0.2.3";
 const IP_PREFIX: u8 = 24;
+
+pub fn configured_ipv4_addr() -> Option<smoltcp::wire::Ipv4Address> {
+    IP.parse().ok()
+}
 
 const STANDARD_MTU: usize = 1500;
 
 const RANDOM_SEED: u64 = 0xA2CE_05A2_CE05_A2CE;
 
-const TCP_RX_BUF_LEN: usize = 64 * 1024;
-const TCP_TX_BUF_LEN: usize = 64 * 1024;
+const TCP_RX_BUF_LEN: usize = 2 * 1024 * 1024;
+const TCP_TX_BUF_LEN: usize = 128 * 1024;
 const UDP_RX_BUF_LEN: usize = 64 * 1024;
 const UDP_TX_BUF_LEN: usize = 64 * 1024;
 const LISTEN_QUEUE_SIZE: usize = 512;
@@ -61,6 +66,16 @@ static LOOPBACK: LazyInit<Mutex<Interface>> = LazyInit::new();
 use self::loopback::LoopbackDev;
 
 static ETH0: LazyInit<InterfaceWrapper> = LazyInit::new();
+static NET_POLL_BUSY: AtomicBool = AtomicBool::new(false);
+/// Set to `true` once any socket is connected to a non-loopback address.
+/// Until then ETH0 polling is skipped — pure-loopback tests like LTP bind05
+/// never touch the NIC and therefore cannot contend on the SOCKET_SET lock
+/// during `poll_interfaces`.
+static NEED_NIC_POLL: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn mark_nic_poll_needed() {
+    NEED_NIC_POLL.store(true, Ordering::Release);
+}
 
 struct SocketSetWrapper<'a>(Mutex<SocketSet<'a>>);
 
@@ -162,11 +177,38 @@ impl<'a> SocketSetWrapper<'a> {
     }
 
     pub fn poll_interfaces(&self) {
+        NET_POLL_BUSY.store(true, Ordering::Release);
+        if ETH0.is_inited() && NEED_NIC_POLL.load(Ordering::Acquire) {
+            ETH0.poll(&self.0);
+        }
         LOOPBACK.lock().poll(
             Instant::from_micros_const((wall_time_nanos() / NANOS_PER_MICROS) as i64),
             LOOPBACK_DEV.lock().deref_mut(),
             &mut self.0.lock(),
         );
+        NET_POLL_BUSY.store(false, Ordering::Release);
+    }
+
+    pub fn try_poll_interfaces(&self) {
+        let ts = Instant::from_micros_const((wall_time_nanos() / NANOS_PER_MICROS) as i64);
+
+        if ETH0.is_inited() && NEED_NIC_POLL.load(Ordering::Acquire) {
+            if let Some(mut dev) = ETH0.dev.try_lock() {
+                if let Some(mut iface) = ETH0.iface.try_lock() {
+                    if let Some(mut sockets) = self.0.try_lock() {
+                        iface.poll(ts, dev.deref_mut(), &mut sockets);
+                    }
+                }
+            }
+        }
+
+        if let Some(mut loopback) = LOOPBACK.try_lock() {
+            if let Some(mut dev) = LOOPBACK_DEV.try_lock() {
+                if let Some(mut sockets) = self.0.try_lock() {
+                    loopback.poll(ts, dev.deref_mut(), &mut sockets);
+                }
+            }
+        }
     }
 
     pub fn remove(&self, handle: SocketHandle) {
@@ -192,7 +234,7 @@ impl InterfaceWrapper {
     }
 
     fn current_time() -> Instant {
-        Instant::from_micros_const((0 / NANOS_PER_MICROS) as i64)
+        Instant::from_micros_const((wall_time_nanos() / NANOS_PER_MICROS) as i64)
     }
 
     pub fn name(&self) -> &str {
@@ -354,6 +396,12 @@ pub fn poll_interfaces() {
     SOCKET_SET.poll_interfaces();
 }
 
+/// Non-blocking poll suitable for background timer threads.
+/// Uses `try_lock` on every lock so it never blocks a concurrent syscall.
+pub fn try_poll_interfaces() {
+    SOCKET_SET.try_poll_interfaces();
+}
+
 /// Benchmark raw socket transmit bandwidth.
 pub fn bench_transmit() {
     ETH0.dev.lock().bench_transmit_bandwidth();
@@ -366,7 +414,7 @@ pub fn bench_receive() {
 
 /// Add multicast_addr to the loopback device.
 pub fn add_membership(multicast_addr: IpAddress, _interface_addr: IpAddress) {
-    let timestamp = Instant::from_micros_const((0 / NANOS_PER_MICROS) as i64);
+    let timestamp = Instant::from_micros_const((wall_time_nanos() / NANOS_PER_MICROS) as i64);
     let _ = LOOPBACK.lock().join_multicast_group(
         LOOPBACK_DEV.lock().deref_mut(),
         multicast_addr,
@@ -407,4 +455,13 @@ pub(crate) fn init(_net_dev: AxNetDevice) {
 
     SOCKET_SET.init_once(SocketSetWrapper::new());
     LISTEN_TABLE.init_once(ListenTable::new());
+
+    // 后台 poller：每 ~1ms 用非阻塞 try_poll 推进网络栈，
+    // 确保即使没有用户态线程在 poll，TCP/UDP 包也能被及时收发。
+    let _net_poller = axtask::spawn(|| {
+        loop {
+            SOCKET_SET.try_poll_interfaces();
+            axtask::sleep(core::time::Duration::from_millis(1));
+        }
+    });
 }

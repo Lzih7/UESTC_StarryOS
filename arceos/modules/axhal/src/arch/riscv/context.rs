@@ -166,6 +166,17 @@ impl TrapFrame {
         self.regs.a0 = a0;
     }
 
+    /// Zero a1-a7 registers for fork/vfork child.
+    pub const fn zero_args(&mut self) {
+        self.regs.a1 = 0;
+        self.regs.a2 = 0;
+        self.regs.a3 = 0;
+        self.regs.a4 = 0;
+        self.regs.a5 = 0;
+        self.regs.a6 = 0;
+        self.regs.a7 = 0;
+    }
+
     /// Sets the return address.
     pub const fn set_ra(&mut self, ra: usize) {
         self.regs.ra = ra;
@@ -194,8 +205,8 @@ impl UspaceContext {
     }
 
     /// Creates a new context with the given entry point, user stack pointer,
-    /// and the argument.
-    pub fn new(entry: usize, ustack_top: VirtAddr, arg0: usize) -> Self {
+    /// the argument, and TLS thread pointer.
+    pub fn new(entry: usize, ustack_top: VirtAddr, arg0: usize, tp: usize) -> Self {
         const BIT_SPIE: usize = 5;
         const BIT_SUM: usize = 18;
 
@@ -213,6 +224,7 @@ impl UspaceContext {
             regs: GeneralRegisters {
                 a0: arg0,
                 sp: ustack_top.as_usize(),
+                tp,
                 ..Default::default()
             },
             sepc: entry,

@@ -133,6 +133,9 @@ impl TrapFrame {
         self.rax = rax as _;
     }
 
+    /// Zero args for fork/vfork child.
+    pub const fn zero_args(&mut self) {}
+
     /// Push the return address.
     ///
     /// On x86_64, return address is stored in stack, so we need to modify the
@@ -169,7 +172,7 @@ impl UspaceContext {
 
     /// Creates a new context with the given entry point, user stack pointer,
     /// and the argument.
-    pub fn new(entry: usize, ustack_top: VirtAddr, arg0: usize) -> Self {
+    pub fn new(entry: usize, ustack_top: VirtAddr, arg0: usize, _tp: usize) -> Self {
         use crate::arch::GdtStruct;
         use x86_64::registers::rflags::RFlags;
         Self(TrapFrame {

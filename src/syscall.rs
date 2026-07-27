@@ -1,15 +1,31 @@
 use alloc::string::ToString;
+use alloc::sync::Arc;
 use axerrno::{LinuxError, LinuxResult};
 use axhal::{
     arch::TrapFrame,
     trap::{SYSCALL, register_trap_handler},
 };
+use linux_raw_sys::general::{EFD_NONBLOCK, EFD_SEMAPHORE, EFD_CLOEXEC};
 use starry_api::*;
+use starry_api::file::{EventFd, add_file_like, set_fd_cloexec};
 use starry_core::task::{time_stat_from_kernel_to_user, time_stat_from_user_to_kernel};
 use syscalls::Sysno;
 
+pub fn sys_eventfd2(initval: u32, flags: i32) -> LinuxResult<isize> {
+    let ef = Arc::new(EventFd::new(
+        initval as u64,
+        flags as u32 & EFD_NONBLOCK != 0,
+        flags as u32 & EFD_SEMAPHORE != 0,
+    ));
+    let fd = add_file_like(ef)?;
+    if flags as u32 & EFD_CLOEXEC != 0 {
+        set_fd_cloexec(fd, true)?;
+    }
+    Ok(fd as isize)
+}
+
 fn handle_syscall_impl(tf: &mut TrapFrame, sysno: Sysno) -> LinuxResult<isize> {
-    match sysno {
+    let result = match sysno {
         // fs ctl
         Sysno::ioctl => sys_ioctl(tf.arg0() as _, tf.arg1() as _, tf.arg2().into()),
         Sysno::chdir => sys_chdir(tf.arg0().into()),
@@ -66,6 +82,20 @@ fn handle_syscall_impl(tf: &mut TrapFrame, sysno: Sysno) -> LinuxResult<isize> {
             tf.arg3() as _,
         ),
 
+        // xattr — 文件系统不支持扩展属性
+        Sysno::setxattr => sys_setxattr(tf.arg0().into(), tf.arg1().into(), tf.arg2().into(), tf.arg3() as _, tf.arg4() as _),
+        Sysno::lsetxattr => sys_lsetxattr(tf.arg0().into(), tf.arg1().into(), tf.arg2().into(), tf.arg3() as _, tf.arg4() as _),
+        Sysno::fsetxattr => sys_fsetxattr(tf.arg0() as _, tf.arg1().into(), tf.arg2().into(), tf.arg3() as _, tf.arg4() as _),
+        Sysno::getxattr => sys_getxattr(tf.arg0().into(), tf.arg1().into(), tf.arg2().into(), tf.arg3() as _),
+        Sysno::lgetxattr => sys_lgetxattr(tf.arg0().into(), tf.arg1().into(), tf.arg2().into(), tf.arg3() as _),
+        Sysno::fgetxattr => sys_fgetxattr(tf.arg0() as _, tf.arg1().into(), tf.arg2().into(), tf.arg3() as _),
+        Sysno::listxattr => sys_listxattr(tf.arg0().into(), tf.arg1().into(), tf.arg2() as _),
+        Sysno::llistxattr => sys_llistxattr(tf.arg0().into(), tf.arg1().into(), tf.arg2() as _),
+        Sysno::flistxattr => sys_flistxattr(tf.arg0() as _, tf.arg1().into(), tf.arg2() as _),
+        Sysno::removexattr => sys_removexattr(tf.arg0().into(), tf.arg1().into()),
+        Sysno::lremovexattr => sys_lremovexattr(tf.arg0().into(), tf.arg1().into()),
+        Sysno::fremovexattr => sys_fremovexattr(tf.arg0() as _, tf.arg1().into()),
+
         // file ops
         Sysno::fchown => sys_fchown(tf.arg0() as _, tf.arg1() as _, tf.arg2() as _),
         Sysno::fchownat => sys_fchownat(
@@ -118,6 +148,7 @@ fn handle_syscall_impl(tf: &mut TrapFrame, sysno: Sysno) -> LinuxResult<isize> {
         Sysno::dup2 => sys_dup2(tf.arg0() as _, tf.arg1() as _),
         Sysno::dup3 => sys_dup3(tf.arg0() as _, tf.arg1() as _, tf.arg2() as _),
         Sysno::fcntl => sys_fcntl(tf.arg0() as _, tf.arg1() as _, tf.arg2() as _),
+        Sysno::flock => sys_flock(tf.arg0() as _, tf.arg1() as _),
 
         // io
         Sysno::read => sys_read(tf.arg0() as _, tf.arg1().into(), tf.arg2() as _),
@@ -370,6 +401,7 @@ fn handle_syscall_impl(tf: &mut TrapFrame, sysno: Sysno) -> LinuxResult<isize> {
         ),
         Sysno::sched_setattr => sys_sched_setattr(tf.arg0() as _, tf.arg1().into(), tf.arg2() as _),
         Sysno::getpriority => sys_getpriority(tf.arg0() as _, tf.arg1() as _),
+        Sysno::setpriority => Ok(0),
 
         // task ops
         Sysno::execve => sys_execve(tf, tf.arg0().into(), tf.arg1().into(), tf.arg2().into()),
@@ -484,6 +516,18 @@ fn handle_syscall_impl(tf: &mut TrapFrame, sysno: Sysno) -> LinuxResult<isize> {
         Sysno::times => sys_times(tf.arg0().into()),
         Sysno::clock_gettime => sys_clock_gettime(tf.arg0() as _, tf.arg1().into()),
         Sysno::clock_getres => sys_clock_getres(tf.arg0() as _, tf.arg1().into()),
+        Sysno::timer_create => {
+            sys_timer_create(tf.arg0() as _, tf.arg1().into(), tf.arg2().into())
+        }
+        Sysno::timer_settime => sys_timer_settime(
+            tf.arg0() as _,
+            tf.arg1() as _,
+            tf.arg2().into(),
+            tf.arg3().into(),
+        ),
+        Sysno::timer_gettime => sys_timer_gettime(tf.arg0() as _, tf.arg1().into()),
+        Sysno::timer_delete => sys_timer_delete(tf.arg0() as _),
+        Sysno::timer_getoverrun => sys_timer_getoverrun(tf.arg0() as _),
         Sysno::timerfd_create => sys_timerfd_create(tf.arg0() as _, tf.arg1() as _),
         Sysno::getitimer => sys_getitimer(tf.arg0() as _, tf.arg1().into()),
         Sysno::setitimer => sys_setitimer(tf.arg0() as _, tf.arg1().into(), tf.arg2().into()),
@@ -561,11 +605,48 @@ fn handle_syscall_impl(tf: &mut TrapFrame, sysno: Sysno) -> LinuxResult<isize> {
         ),
         Sysno::shutdown => sys_shutdown(tf.arg0() as _, tf.arg1() as _),
 
+        #[cfg(target_arch = "riscv64")]
+        Sysno::riscv_hwprobe => Ok(0), // stub: no hw features probed
+        Sysno::rseq => Err(LinuxError::ENOSYS),
+
+        // reboot(2): int reboot(int magic1, int magic2, int cmd, void *arg)
+        //   RB_AUTOBOOT      = 0x01234567  (restart)
+        //   RB_POWER_OFF     = 0x4321FEDC  (poweroff)
+        //   RB_HALT_SYSTEM   = 0xCDEF0123  (halt)
+        //   RB_SW_SUSPEND    = 0xD000FCE2  (suspend, not supported)
+        Sysno::reboot => {
+            let magic1 = tf.arg0() as u32;
+            let magic2 = tf.arg1() as u32;
+            let cmd = tf.arg2() as u32;
+            const MAGIC1: u32 = 0xfee1dead;
+            const MAGIC2A: u32 = 0x28121969;
+            const MAGIC2B: u32 = 0x05121996;
+            const MAGIC2C: u32 = 0x16041998;
+            const RB_AUTOBOOT: u32 = 0x01234567;
+            const RB_POWER_OFF: u32 = 0x4321fedc;
+            const RB_HALT_SYSTEM: u32 = 0xcdef0123;
+            if magic1 != MAGIC1 || (magic2 != MAGIC2A && magic2 != MAGIC2B && magic2 != MAGIC2C) {
+                warn!("reboot: bad magic {:#x} {:#x}", magic1, magic2);
+                return Err(LinuxError::EINVAL);
+            }
+            match cmd {
+                RB_AUTOBOOT | RB_POWER_OFF | RB_HALT_SYSTEM => {
+                    info!("reboot: cmd={:#x}, shutting down", cmd);
+                    axhal::misc::terminate();
+                }
+                _ => {
+                    warn!("reboot: unsupported cmd {:#x}", cmd);
+                    Err(LinuxError::EINVAL)
+                }
+            }
+        }
+
         _ => {
             warn!("Unimplemented syscall: {}", sysno);
             Err(LinuxError::ENOSYS)
         }
-    }
+    };
+    result
 }
 
 #[register_trap_handler(SYSCALL)]

@@ -11,7 +11,7 @@ mod proc;
 mod simple;
 mod tmp;
 
-use axerrno::LinuxResult;
+use axerrno::{LinuxError, LinuxResult};
 use axfs_ng::FS_CONTEXT;
 use axfs_ng_vfs::{Filesystem, Location, NodePermission};
 use axsync::RawMutex;
@@ -626,7 +626,14 @@ pub fn proc_mounts_snapshot() -> String {
 
 fn mount_at(path: &str, mount_fs: Filesystem<RawMutex>) -> LinuxResult<()> {
     let fs = FS_CONTEXT.lock();
-    fs.create_dir(path, NodePermission::from_bits_truncate(0o755))?;
+    // 中文注释：启动阶段会反复确保 `/dev`、`/tmp`、`/proc`、`/etc`
+    // 这些挂载点目录存在。目录已存在时不应报错退出，只需要继续执行
+    // 后面的 mount；真正的“去重”已经在 create_dir() 里处理掉了。
+    match fs.create_dir(path, NodePermission::from_bits_truncate(0o755)) {
+        Ok(_) => {}
+        Err(LinuxError::EEXIST) => {}
+        Err(err) => return Err(err),
+    }
     fs.resolve(path)?.mount(&mount_fs)?;
     info!("Mounted {} at {}", mount_fs.name(), path);
     Ok(())

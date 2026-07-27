@@ -16,6 +16,10 @@ pub static IRQ: [fn(usize) -> bool];
 #[def_trap_handler]
 pub static PAGE_FAULT: [fn(VirtAddr, MappingFlags, bool) -> bool];
 
+/// A slice of address error handler functions (LA64 ADE, equivalent to SIGBUS).
+#[def_trap_handler]
+pub static ADDRESS_ERROR: [fn(VirtAddr, bool) -> bool];
+
 /// A slice of syscall handler functions.
 #[cfg(feature = "uspace")]
 #[def_trap_handler]

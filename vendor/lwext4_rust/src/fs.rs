@@ -123,6 +123,19 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
     pub fn set_symlink(&mut self, ino: u32, buf: &[u8]) -> Ext4Result<()> {
         self.inode_ref(ino)?.set_symlink(buf)
     }
+    /// Read inline symlink target directly from ext4_inode.i_blocks.
+    /// Needed because ext4_fread may not handle symlink i_blocks correctly.
+    pub fn read_symlink(&mut self, ino: u32) -> Ext4Result<alloc::vec::Vec<u8>> {
+        use core::mem::offset_of;
+        let inode_ref = self.inode_ref(ino)?;
+        let sz = inode_ref.size() as usize;
+        if sz >= 60 {
+            return Err(Ext4Error::new(22, None));
+        }
+        let raw = unsafe { &*inode_ref.inner.inode };
+        let ptr = unsafe { (raw as *const _ as *const u8).add(offset_of!(ext4_inode, blocks)) };
+        Ok(unsafe { core::slice::from_raw_parts(ptr, sz) }.to_vec())
+    }
     pub fn lookup(&mut self, parent: u32, name: &str) -> Ext4Result<DirLookupResult<Hal>> {
         self.inode_ref(parent)?.lookup(name)
     }
@@ -221,6 +234,20 @@ impl<Hal: SystemHal, Dev: BlockDevice> Ext4Filesystem<Hal, Dev> {
             block_size: get_block_size(sb),
         })
     }
+
+    /// 把 lwext4 block cache 里所有脏块强制刷到块设备。
+    /// 挂载时全局 write-back 被置 1（blockdev.rs），正常写入路径永远不会
+    /// 自动刷盘；这是让 rootfs 写入真正落盘（VF2 上落到 SD 卡）的唯一可靠入口。
+    pub fn sync(&mut self) -> Ext4Result<()> {
+        unsafe {
+            let bdev = self.bdev.inner.as_mut();
+            let r = ext4_block_cache_flush(bdev);
+            if r != 0 {
+                return Err(Ext4Error::new(r, "ext4_block_cache_flush"));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl<Hal: SystemHal, Dev: BlockDevice> Drop for Ext4Filesystem<Hal, Dev> {
@@ -238,12 +265,15 @@ pub(crate) struct WritebackGuard {
 }
 impl WritebackGuard {
     pub fn new(bdev: *mut ext4_blockdev) -> Self {
-        unsafe { ext4_block_cache_write_back(bdev, 1) };
+        // LA64 调试：暂时禁用 write-back，排查目录项丢失。
+        // unsafe { ext4_block_cache_write_back(bdev, 1) };
         Self { bdev }
     }
 }
 impl Drop for WritebackGuard {
     fn drop(&mut self) {
-        unsafe { ext4_block_cache_write_back(self.bdev, 0) };
+        // LA64 调试：暂时禁用 write-back。
+        // unsafe { ext4_block_cache_write_back(self.bdev, 0) };
+        let _ = self.bdev;
     }
 }

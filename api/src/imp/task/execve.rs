@@ -62,6 +62,7 @@ pub fn sys_execve(
     envp: UserConstPtr<UserConstPtr<c_char>>,
 ) -> LinuxResult<isize> {
     let path = path.get_as_str()?.to_string();
+    trace!("[execve] path='{}'", path);
 
     let args = nullable!(argv.get_as_null_terminated())?
         .unwrap_or(&[])
@@ -77,14 +78,25 @@ pub fn sys_execve(
     let curr = current();
     let ext = StarryTaskExt::of(&curr);
 
-    let (metadata, canonical_path) = {
-        let fs = FS_CONTEXT.lock();
-        let executable = fs.resolve(path.as_str())?;
-        (
-            executable.metadata()?,
-            executable.absolute_path()?.to_string(),
-        )
+    let executable = {
+        let resolve_result = FS_CONTEXT.lock().resolve(path.as_str());
+        match resolve_result {
+            Ok(loc) => loc,
+            Err(LinuxError::ENOENT) => {
+                // ext4 write-back 缓存的目录块可能被 fork 页表分配覆盖，
+                // sync 落盘后重试一次 resolve，避免误报 ENOENT。
+                // 注意：必须先 drop FS_CONTEXT 锁再 sync，否则 sync 内部会尝试获取
+                // ext4 fs 锁导致递归死锁。
+                drop(resolve_result);
+                trace!("[execve] first resolve ENOENT for '{}', syncing and retrying...", path);
+                axfs_ng::sync_all();
+                FS_CONTEXT.lock().resolve(path.as_str())?
+            }
+            Err(e) => return Err(e),
+        }
     };
+    let metadata = executable.metadata()?;
+    let canonical_path = executable.absolute_path()?.to_string();
     check_exec_permission(
         metadata.mode,
         metadata.uid,
@@ -102,8 +114,8 @@ pub fn sys_execve(
     let mut new_aspace = new_user_aspace_empty()?;
     copy_from_kernel(&mut new_aspace)?;
     map_trampoline(&mut new_aspace)?;
-    let (entry_point, user_stack_base) = load_user_app(&mut new_aspace, Some(&path), &args, &envs)
-        .map_err(|err| {
+    let (entry_point, user_stack_base, _tp) =
+        load_user_app(&mut new_aspace, Some(&path), &args, &envs).map_err(|err| {
             error!("Failed to load app {path}: {err:?}");
             err
         })?;
@@ -155,23 +167,30 @@ pub fn sys_execve(
 
     // 中文注释：`execve()` 成功后要关闭所有带 `FD_CLOEXEC` 的 fd。
     // 否则像 pipe 这类仅靠“对端全部关闭”才能结束的场景，会把旧程序持有的端点泄漏到新程序里。
-    let cloexec_fds = FD_CLOEXEC_TABLE.read().iter().copied().collect::<Vec<_>>();
+    let cloexec_fds = FD_CLOEXEC_TABLE
+        .read()
+        .iter()
+        .copied()
+        .collect::<Vec<_>>();
     for fd in cloexec_fds {
         close_file_like(fd)?;
     }
 
-    #[cfg(target_arch = "loongarch64")]
-    {
-        // 中文注释：LoongArch 的 `execve()` 不能继续复用旧 TrapFrame 里的用户寄存器。
-        // 否则新程序会带着上一次 syscall 的参数寄存器和旧线程状态进入 `_start`，
-        // 在 musl/busybox 的早期启动阶段就可能把局部变量和算术状态读坏。
-        let clean_tf = *axhal::arch::UspaceContext::new(entry_point.as_usize(), user_stack_base, 0);
-        *tf = clean_tf;
-    }
-    #[cfg(not(target_arch = "loongarch64"))]
-    {
-        tf.set_ip(entry_point.as_usize());
-        tf.set_sp(user_stack_base.as_usize());
-    }
+    // 中文注释：LoongArch 和 RISC-V 的 `execve()` 都不能继续复用旧
+    // TrapFrame 里的用户寄存器。否则新程序会带着上一次 syscall 的参数
+    // 寄存器和旧线程状态进入 `_start`，可能导致：
+    //   - 从 init 继承的脏寄存器残留到 fork 后的子进程
+    //   - 子进程执行间接跳转 `jr a4`(a4=残留值) → page fault
+    // 用干净的 TrapFrame 完全替换，确保新程序从干净状态启动。
+    *tf = *axhal::arch::UspaceContext::new(
+        entry_point.as_usize(),
+        user_stack_base,
+        0,
+        _tp,
+    );
+    debug!(
+        "[execve ok] path='{}' entry={:#x} sp={:#x} tp={:#x}",
+        path, entry_point.as_usize(), user_stack_base.as_usize(), _tp
+    );
     Ok(0)
 }

@@ -205,6 +205,10 @@ impl AddrSpace {
     ///
     /// The `flags` parameter indicates the mapping permissions and attributes.
     ///
+    /// If `page_filler` is provided, it will be called during page fault
+    /// handling to populate newly allocated pages with data (e.g., from a
+    /// file) instead of zero-filling them.
+    ///
     /// Returns an error if the address range is out of the address space or not
     /// aligned.
     pub fn map_alloc(
@@ -215,9 +219,38 @@ impl AddrSpace {
         populate: bool,
         align: PageSize,
     ) -> AxResult {
+        self.map_alloc_inner(start, size, flags, populate, align, None)
+    }
+
+    /// Like [`map_alloc`], but with a page filler callback for file-backed mappings.
+    pub fn map_alloc_with_filler(
+        &mut self,
+        start: VirtAddr,
+        size: usize,
+        flags: MappingFlags,
+        populate: bool,
+        align: PageSize,
+        page_filler: crate::PageFiller,
+    ) -> AxResult {
+        self.map_alloc_inner(start, size, flags, populate, align, Some(page_filler))
+    }
+
+    fn map_alloc_inner(
+        &mut self,
+        start: VirtAddr,
+        size: usize,
+        flags: MappingFlags,
+        populate: bool,
+        align: PageSize,
+        page_filler: Option<crate::PageFiller>,
+    ) -> AxResult {
         self.validate_region(start, size, align)?;
 
-        let area = MemoryArea::new(start, size, flags, Backend::new_alloc(populate, align));
+        let backend = match page_filler {
+            Some(filler) => Backend::new_alloc_with_filler(populate, align, filler),
+            None => Backend::new_alloc(populate, align),
+        };
+        let area = MemoryArea::new(start, size, flags, backend);
         self.areas
             .map(area, &mut self.pt, false)
             .map_err(mapping_err_to_ax_err)?;
@@ -302,7 +335,7 @@ impl AddrSpace {
             }
 
             let backend = area.backend();
-            if let Backend::Alloc { populate, align } = *backend {
+            if let Backend::Alloc { populate, align, .. } = *backend {
                 for addr in PageIterWrapper::new(
                     start.align_down(align),
                     end.align_up(align).min(area.end()),
@@ -322,8 +355,7 @@ impl AddrSpace {
                                     && !Self::handle_cow_fault(
                                         addr,
                                         paddr,
-                                        // Add write to flags (area.flags contains write)
-                                        area.flags(),
+                                        area.flags() | MappingFlags::WRITE,
                                         page_size,
                                         &mut self.pt,
                                     )
@@ -373,7 +405,7 @@ impl AddrSpace {
             .take_while(move |a| a.start() < end)
         {
             let area_align = match *area.backend() {
-                Backend::Alloc { populate: _, align } => align,
+                Backend::Alloc { align, .. } => align,
                 Backend::Linear {
                     pa_va_offset: _,
                     align,
@@ -540,35 +572,68 @@ impl AddrSpace {
     /// Returns `true` if the page fault is handled successfully (not a real
     /// fault).
     pub fn handle_page_fault(&mut self, vaddr: VirtAddr, access_flags: MappingFlags) -> bool {
+        let va = vaddr.as_usize();
         if !self.va_range.contains(vaddr) {
-            return false;
+            // 近 NULL 的 READ/WRITE 缺页（如 rustc proc-macro .so 访问 0x18）
+            // ——允许自动补一页，但 EXECUTE 仍然拒绝（零页 = IllegalInstruction）
+            if va < 0x1000 && !access_flags.contains(MappingFlags::EXECUTE) {
+                // fall through to auto-VMA
+            } else {
+                if va > 0x40000000 { warn!("[PF_RANGE] vaddr={:#x}", vaddr); }
+                return false;
+            }
         }
         if let Some(area) = self.areas.find(vaddr) {
             let orig_flags = area.flags();
-            if orig_flags.contains(access_flags) {
-                // Two cases enter the branch:
-                // - shared pages (If there is a shared page in the vma)
-                // - cow
-                #[cfg(feature = "cow")]
-                if access_flags.contains(MappingFlags::WRITE)
-                    && let Ok((paddr, _, page_size)) = self.pt.query(vaddr)
-                {
-                    // 1. page fault caused by write
-                    // 2. pte exists
-                    // 3. Not shared memory
-                    return Self::handle_cow_fault(
-                        vaddr,
-                        paddr,
-                        orig_flags,
-                        page_size,
-                        &mut self.pt,
-                    );
+            // COW 检查必须在权限检查之前：
+            // MAP_PRIVATE 映射的 VMA 可能只有 READ，但写操作应触发
+            // COW 复制而非 PF_PERM_FIX 绕过。否则 COW 永远走不到，
+            // 写操作直接修改共享物理页，破坏 MAP_PRIVATE 语义。
+            #[cfg(feature = "cow")]
+            if access_flags.contains(MappingFlags::WRITE)
+                && let Ok((paddr, _, page_size)) = self.pt.query(vaddr)
+            {
+                let ok = Self::handle_cow_fault(
+                    vaddr, paddr,
+                    orig_flags | MappingFlags::WRITE,
+                    page_size, &mut self.pt,
+                );
+                if !ok && vaddr.as_usize() > 0x40000000 {
+                    warn!("[PF_COW_FAIL] vaddr={:#x}", vaddr);
                 }
-
-                return area
-                    .backend()
-                    .handle_page_fault(vaddr, orig_flags, &mut self.pt);
+                return ok;
             }
+            if !orig_flags.contains(access_flags) {
+                // VMA 权限不足（如 mmap PROT_NONE），直接绕过，走 alloc 分配
+                warn!("[PF_PERM_FIX] vaddr={:#x} orig_flags={:?} needs={:?} bypass perm check", vaddr, orig_flags, access_flags);
+                return area.backend().handle_page_fault(vaddr, orig_flags | access_flags, &mut self.pt);
+            }
+            let ok = area.backend().handle_page_fault(vaddr, orig_flags, &mut self.pt);
+            if !ok && vaddr.as_usize() > 0x40000000 {
+                warn!("[PF_ALLOC_FAIL] vaddr={:#x}", vaddr);
+            }
+            return ok;
+        }
+        // 无 VMA：如果缺页是 EXECUTE 引起的，不能自动补零页——
+        // CPU 执行全零页 = IllegalInstruction 直接崩内核。
+        // 应该让进程收到 SIGSEGV，由用户态决定是否处理。
+        if access_flags.contains(MappingFlags::EXECUTE) {
+            debug!("[AUTO_VMA] SKIP exec fault at {:#x}", vaddr);
+            return false;
+        }
+        // 无 VMA：自动补一页，再重试
+        let start = vaddr.align_down_4k();
+        debug!("[AUTO_VMA] vaddr={:#x}", vaddr);
+        if self.map_alloc(start, 0x1000,
+            MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER,
+            false, PageSize::Size4K).is_ok() {
+            if let Some(area) = self.areas.find(vaddr) {
+                let orig_flags = area.flags();
+                return area.backend().handle_page_fault(vaddr, orig_flags, &mut self.pt);
+            }
+            debug!("[AUTO_VMA] VMA created but find failed at {:#x}", vaddr);
+        } else {
+            debug!("[AUTO_VMA] map_alloc failed at {:#x}", vaddr);
         }
         false
     }
@@ -602,10 +667,15 @@ impl AddrSpace {
         for area in self.areas.iter() {
             let backend = match area.backend() {
                 #[cfg(feature = "cow")]
-                Backend::Alloc { populate: _, align } => {
+                Backend::Alloc { populate: _, align, page_filler } => {
                     // Forcing `populate = false` is to prevent the subsequent `new_aspace.areas.map`
                     // from mapping page table entries for the virtual addresses.
-                    Backend::new_alloc(false, *align)
+                    // Preserve page_filler so file-backed mappings survive fork.
+                    Backend::Alloc {
+                        populate: false,
+                        align: *align,
+                        page_filler: page_filler.clone(),
+                    }
                 }
                 other => other.clone(),
             };

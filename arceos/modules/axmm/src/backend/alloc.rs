@@ -81,7 +81,20 @@ pub(crate) fn dealloc_frame(frame: PhysAddr, align: PageSize) {
 impl Backend {
     /// Creates a new allocation mapping backend.
     pub const fn new_alloc(populate: bool, align: PageSize) -> Self {
-        Self::Alloc { populate, align }
+        Self::Alloc { populate, align, page_filler: None }
+    }
+
+    /// Creates a new allocation mapping backend with a page filler callback.
+    ///
+    /// The `page_filler` is called during page fault handling to populate
+    /// newly allocated pages with data (e.g., from a file) instead of
+    /// zero-filling them.
+    pub fn new_alloc_with_filler(
+        populate: bool,
+        align: PageSize,
+        page_filler: super::PageFiller,
+    ) -> Self {
+        Self::Alloc { populate, align, page_filler: Some(page_filler) }
     }
 
     pub(crate) fn map_alloc(
@@ -143,22 +156,58 @@ impl Backend {
 
     pub(crate) fn handle_page_fault_alloc(
         vaddr: VirtAddr,
-        orig_flags: MappingFlags,
+        mut orig_flags: MappingFlags,
         pt: &mut PageTable,
-        populate: bool,
+        _populate: bool,
         align: PageSize,
+        page_filler: Option<&super::PageFiller>,
     ) -> bool {
-        if populate {
-            false // Populated mappings should not trigger page faults.
-        } else if let Some(frame) = alloc_frame(true, align) {
-            // Allocate a physical frame lazily and map it to the fault address.
-            // `vaddr` does not need to be aligned. It will be automatically
-            // aligned during `pt.map` regardless of the page size.
-            pt.map(vaddr, frame, align, orig_flags)
-                .map(|tlb| tlb.flush())
-                .is_ok()
-        } else {
-            false
+        // RISC-V 要求可写必可读
+        if orig_flags.contains(MappingFlags::WRITE) {
+            orig_flags |= MappingFlags::READ;
+        }
+        {
+            let va = vaddr.as_usize();
+            // PTE 已存在→补上权限并刷 TLB。RISC-V 要求可写必可读
+            if let Ok((_paddr, _ps, _tlb)) = pt.query(vaddr) {
+                let mut flags = orig_flags;
+                if flags.contains(MappingFlags::WRITE) {
+                    flags |= MappingFlags::READ;
+                }
+                trace!("[ALLOC_PTE_EXISTS] vaddr={:#x} flags={:?}", vaddr, flags);
+                if let Ok((_, tlb)) = pt.protect(vaddr, flags) {
+                    tlb.flush();
+                }
+                return true;
+            }
+            trace!("[ALLOC_NEW_PAGE] vaddr={:#x} flags={:?}", vaddr, orig_flags);
+            // 文件映射：先分配不置零的页，由 page_filler 填入文件数据；
+            // 匿名映射：直接分配零页。
+            let zeroed = page_filler.is_none();
+            let frame = alloc_frame(zeroed, align);
+            if frame.is_none() {
+                if va > 0x40000000 { warn!("[ALLOC_FAIL_FRAME] vaddr={:#x}", vaddr); }
+                return false;
+            }
+            let frame = frame.unwrap();
+            // 如果有 page_filler，从文件读数据填充页面
+            if let Some(filler) = page_filler {
+                let page_size: usize = align.into();
+                let vaddr_page = phys_to_virt(frame);
+                let buf = unsafe {
+                    core::slice::from_raw_parts_mut(vaddr_page.as_mut_ptr(), page_size)
+                };
+                filler(vaddr, buf);
+                trace!("[ALLOC_FILL_FILE] vaddr={:#x} paddr={:#x} size={:#x}", vaddr, frame, page_size);
+            } else {
+                trace!("[ALLOC_ZERO_PAGE] vaddr={:#x} paddr={:#x}", vaddr, frame);
+            }
+            if pt.map(vaddr, frame, align, orig_flags).map(|tlb| tlb.flush()).is_err() {
+                if va > 0x40000000 { warn!("[ALLOC_FAIL_MAP] vaddr={:#x}", vaddr); }
+                return false;
+            }
+            trace!("[ALLOC_MAP_OK] vaddr={:#x} paddr={:#x}", vaddr, frame);
+            true
         }
     }
 }

@@ -8,7 +8,6 @@ use axhal::time::{ticks_to_nanos, wall_time};
 use axio::{PollState, Read, Write};
 use axsync::Mutex;
 
-use axtask::yield_now;
 use smoltcp::iface::SocketHandle;
 use smoltcp::socket::tcp::{self, ConnectError, State};
 use smoltcp::wire::{IpEndpoint, IpListenEndpoint};
@@ -214,6 +213,10 @@ impl TcpSocket {
     ///
     /// The local port is generated automatically.
     pub fn connect(&self, remote_addr: SocketAddr) -> AxResult {
+        debug!("[TCP_CONNECT] connecting to {}", remote_addr);
+        if !remote_addr.ip().is_loopback() {
+            super::mark_nic_poll_needed();
+        }
         self.update_state(STATE_CLOSED, STATE_CONNECTING, || {
             // SAFETY: no other threads can read or write these fields.
             let handle = unsafe { self.handle.get().read() }
@@ -232,10 +235,15 @@ impl TcpSocket {
                 &super::ETH0.iface
             };
 
+            // 锁顺序修复：必须先锁 LOOPBACK 再锁 SOCKET_SET，与 poll_interfaces()
+            // 保持一致，避免 AB-BA 死锁。
+            let mut iface_guard = iface.lock();
+            let ctx = iface_guard.context();
+
             let (local_endpoint, remote_endpoint) = SOCKET_SET
                 .with_socket_mut::<tcp::Socket, _, _>(handle, |socket| {
                     socket
-                        .connect(iface.lock().context(), remote_endpoint, bound_endpoint)
+                        .connect(ctx, remote_endpoint, bound_endpoint)
                         .or_else(|e| match e {
                             ConnectError::InvalidState => {
                                 ax_err!(BadState, "socket connect() failed")
@@ -249,6 +257,9 @@ impl TcpSocket {
                         socket.remote_endpoint().unwrap(),
                     ))
                 })?;
+            // iface_guard (LOOPBACK) 在这里 drop，晚于 SOCKET_SET 的释放
+            drop(iface_guard);
+
             unsafe {
                 // SAFETY: no other threads can read or write these fields as we
                 // have changed the state to `BUSY`.
@@ -256,6 +267,7 @@ impl TcpSocket {
                 self.peer_addr.get().write(remote_endpoint);
                 self.handle.get().write(Some(handle));
             }
+            debug!("[TCP_CONNECT] state=CONNECTING local={} remote={}", local_endpoint, remote_endpoint);
             Ok(())
         })
         .unwrap_or_else(|_| ax_err!(AlreadyExists, "socket connect() failed: already connected"))?; // EISCONN
@@ -268,14 +280,16 @@ impl TcpSocket {
 
         // 中文注释：这里原先无条件 `yield_now()`，在 `glibc recv01` 的某个时序下
         // 会和服务端 `select()` 里的让出叠加，导致两边任务同时睡掉，只剩 idle。
-        // 改成继续主动 poll，一样推进 loopback 握手，但不再引入这类“双边一起让出”的死锁窗口。
+        // 改成继续主动 poll，一样推进 loopback 握手，但不再引入这类"双边一起让出"的死锁窗口。
         SOCKET_SET.poll_interfaces();
 
         // Here our state must be `CONNECTING`, and only one thread can run here.
         if self.is_nonblocking() {
+            debug!("[TCP_CONNECT] nonblocking, returning WouldBlock");
             Err(AxError::WouldBlock)
         } else {
-            self.block_on(|| {
+            debug!("[TCP_CONNECT] blocking wait for handshake to {}...", remote_addr);
+            let result = self.block_on(|| {
                 let PollState { writable, .. } = self.poll_connect()?;
                 if !writable {
                     Err(AxError::WouldBlock)
@@ -284,7 +298,12 @@ impl TcpSocket {
                 } else {
                     ax_err!(ConnectionRefused, "socket connect() failed")
                 }
-            })
+            });
+            match &result {
+                Ok(()) => debug!("[TCP_CONNECT] connected to {}", remote_addr),
+                Err(e) => debug!("[TCP_CONNECT] connect to {} failed: {:?}", remote_addr, e),
+            }
+            result
         }
     }
 
@@ -357,7 +376,19 @@ impl TcpSocket {
             return ax_err!(InvalidInput, "socket accept() failed: not listen");
         }
 
-        self.block_on(|| self.accept_once())
+        debug!("[TCP_ACCEPT] blocking accept on port {}", unsafe { self.local_addr.get().read().port });
+        let result = self.block_on(|| {
+            self.accept_once()
+        });
+        match &result {
+            Ok(sock) => {
+                if let Ok(peer) = sock.peer_addr() {
+                    debug!("[TCP_ACCEPT] accepted connection from {}", peer);
+                }
+            }
+            Err(e) => debug!("[TCP_ACCEPT] accept failed: {:?}", e),
+        }
+        result
     }
 
     /// Tries to accept a connection once without sleeping.
@@ -375,9 +406,20 @@ impl TcpSocket {
 
         // SAFETY: `self.local_addr` should be initialized after `bind()`.
         let local_port = unsafe { self.local_addr.get().read().port };
-        let (handle, (local_addr, peer_addr)) = LISTEN_TABLE.accept(local_port)?;
-        debug!("TCP socket accepted a new connection {}", peer_addr);
-        Ok(TcpSocket::new_connected(handle, local_addr, peer_addr))
+        match LISTEN_TABLE.accept(local_port) {
+            Ok((handle, (local_addr, peer_addr))) => {
+                debug!("[TCP_ACCEPT_ONCE] accepted new connection {} on port {}", peer_addr, local_port);
+                Ok(TcpSocket::new_connected(handle, local_addr, peer_addr))
+            }
+            Err(AxError::WouldBlock) => {
+                debug!("[TCP_ACCEPT_ONCE] no pending connections on port {}", local_port);
+                Err(AxError::WouldBlock)
+            }
+            Err(e) => {
+                debug!("[TCP_ACCEPT_ONCE] error on port {}: {:?}", local_port, e);
+                Err(e)
+            }
+        }
     }
 
     /// Close the connection.
@@ -387,6 +429,7 @@ impl TcpSocket {
             // SAFETY: `self.handle` should be initialized in a connected socket, and
             // no other threads can read or write it.
             let handle = unsafe { self.handle.get().read().unwrap() };
+            debug!("[TCP_SHUTDOWN] handle={} closing stream", handle);
             SOCKET_SET.with_socket_mut::<tcp::Socket, _, _>(handle, |socket| {
                 debug!("TCP socket {}: shutting down", handle);
                 socket.close();
@@ -403,6 +446,7 @@ impl TcpSocket {
             // SAFETY: `self.local_addr` should be initialized in a listening socket,
             // and no other threads can read or write it.
             let local_port = unsafe { self.local_addr.get().read().port };
+            debug!("[TCP_SHUTDOWN] closing listener on port {}", local_port);
             unsafe { self.local_addr.get().write(UNSPECIFIED_ENDPOINT) }; // clear bound address
             LISTEN_TABLE.unlisten(local_port);
             SOCKET_SET.poll_interfaces();
@@ -443,7 +487,8 @@ impl TcpSocket {
 
         // SAFETY: `self.handle` should be initialized in a connected socket.
         let handle = unsafe { self.handle.get().read().unwrap() };
-        self.block_on(|| {
+        debug!("[TCP_RECV] handle={} buf_len={} entering recv", handle, buf.len());
+        let result = self.block_on(|| {
             SOCKET_SET.with_socket_mut::<tcp::Socket, _, _>(handle, |socket| {
                 if socket.recv_queue() > 0 {
                     // data available
@@ -464,7 +509,14 @@ impl TcpSocket {
                     Err(AxError::WouldBlock)
                 }
             })
-        })
+        });
+        match &result {
+            Ok(0) => debug!("[TCP_RECV] handle={} EOF (peer closed)", handle),
+            Ok(n) => debug!("[TCP_RECV] handle={} read {} bytes", handle, n),
+            Err(AxError::WouldBlock) => {} // block_on already logs
+            Err(e) => debug!("[TCP_RECV] handle={} error: {:?}", handle, e),
+        }
+        result
     }
     /// Receives data from the socket, stores it in the given buffer.
     ///
@@ -509,7 +561,7 @@ impl TcpSocket {
                     } else if !socket.is_active() {
                         ax_err!(ConnectionRefused, "socket recv() failed")
                     } else if wall_time() >= deadline {
-                        // 中文注释：这里要在“当前无数据”分支直接检查截止时间，
+                        // 中文注释：这里要在"当前无数据"分支直接检查截止时间，
                         // 否则阻塞接收会一直循环 `WouldBlock`，永远不会超时。
                         Err(AxError::Unsupported)
                     } else {
@@ -535,7 +587,8 @@ impl TcpSocket {
 
         // SAFETY: `self.handle` should be initialized in a connected socket.
         let handle = unsafe { self.handle.get().read().unwrap() };
-        self.block_on(|| {
+        debug!("[TCP_SEND] handle={} buf_len={} entering send", handle, buf.len());
+        let result = self.block_on(|| {
             SOCKET_SET.with_socket_mut::<tcp::Socket, _, _>(handle, |socket| {
                 if !socket.is_active() || !socket.may_send() {
                     // closed by remote
@@ -552,7 +605,16 @@ impl TcpSocket {
                     Err(AxError::WouldBlock)
                 }
             })
-        })
+        });
+        // 关键修复：send_slice 只把数据拷到 smoltcp tx buffer，必须再 poll
+        // 一次才能通过 loopback 交付到对端 rx buffer。否则数据留在本地 tx buffer
+        // 里，对端 recv() 永远看不到，双边都在 block_on 里 spin。
+        if result.is_ok() {
+            SOCKET_SET.poll_interfaces();
+            let len = *result.as_ref().unwrap();
+            debug!("[TCP_SEND] handle={} sent {} bytes (polled loopback)", handle, len);
+        }
+        result
     }
 
     /// Whether the socket is readable or writable.
@@ -714,7 +776,10 @@ impl TcpSocket {
         let handle = unsafe { self.handle.get().read().unwrap() };
         let writable =
             SOCKET_SET.with_socket::<tcp::Socket, _, _>(handle, |socket| match socket.state() {
-                State::SynSent | State::SynReceived => false, // wait for handshake
+                State::SynSent | State::SynReceived => {
+                    debug!("[TCP_POLL_CONNECT] handle={} state={:?} waiting for handshake", handle, socket.state());
+                    false // wait for handshake
+                }
                 State::Established
                 | State::FinWait1
                 | State::FinWait2
@@ -726,14 +791,14 @@ impl TcpSocket {
                     // 即使服务端马上 `accept()+close()`，客户端也应该先返回成功，
                     // 后续再通过读到 EOF/错误感知连接被关闭，而不是直接报 `ECONNREFUSED`。
                     self.set_state(STATE_CONNECTED);
-                    debug!(
-                        "TCP socket {}: connected to {}",
-                        handle,
+                    debug!("[TCP_POLL_CONNECT] handle={} state={:?} connected to {}",
+                        handle, socket.state(),
                         socket.remote_endpoint().unwrap(),
                     );
                     true
                 }
                 State::Closed | State::Listen => {
+                    debug!("[TCP_POLL_CONNECT] handle={} state={:?} connection failed", handle, socket.state());
                     unsafe {
                         self.local_addr.get().write(UNSPECIFIED_ENDPOINT);
                         self.peer_addr.get().write(UNSPECIFIED_ENDPOINT);
@@ -780,12 +845,33 @@ impl TcpSocket {
         if self.is_nonblocking() {
             f()
         } else {
+            let mut iter: u64 = 0;
             loop {
                 SOCKET_SET.poll_interfaces();
                 match f() {
-                    Ok(t) => return Ok(t),
-                    Err(AxError::WouldBlock) => axtask::yield_now(),
-                    Err(e) => return Err(e),
+                    Ok(t) => {
+                        if iter > 100 {
+                            debug!("[TCP_BLOCK_ON] completed after {} iterations", iter);
+                        }
+                        return Ok(t);
+                    }
+                    Err(AxError::WouldBlock) => {
+                        iter += 1;
+                        if iter % 1000 == 0 {
+                            debug!("[TCP_BLOCK_ON] still waiting after {} iterations, state={}", iter, self.get_state());
+                        }
+                        // 前 100 次纯 yield 保快速操作；之后 sleep 1ms
+                        // 避免大量任务同时 spin 抢占 CPU 导致 server 无法调度
+                        if iter <= 100 {
+                            axtask::yield_now()
+                        } else {
+                            axtask::sleep(core::time::Duration::from_millis(1));
+                        }
+                    }
+                    Err(e) => {
+                        debug!("[TCP_BLOCK_ON] failed after {} iterations: {:?}", iter, e);
+                        return Err(e);
+                    }
                 }
             }
         }

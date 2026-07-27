@@ -634,29 +634,54 @@ impl DirNodeOps<RawMutex> for MemoryNode {
         Ok(())
     }
 
-    // TODO: atomicity
     fn rename(&self, src_name: &str, dst_dir: &DirNode<RawMutex>, dst_name: &str) -> VfsResult<()> {
         let dst_node = dst_dir.downcast::<Self>()?;
-        if let Ok(entry) = dst_dir.lookup(dst_name) {
-            let src_entry = self.lookup(src_name)?;
-            if entry.inode() == src_entry.inode() {
-                return Ok(());
-            }
-        }
+        let same_dir = self.inode.ino == dst_node.inode.ino;
 
-        let src_entry = self
-            .inode
-            .as_dir()?
-            .entries
-            .lock()
-            .remove(src_name)
-            .ok_or(VfsError::ENOENT)?;
-        dst_node
-            .inode
-            .as_dir()?
-            .entries
-            .lock()
-            .insert(dst_name.into(), src_entry);
+        // 不能调 dst_dir.lookup() / self.lookup() — 那会走 VFS DirNode::lookup
+        // 尝试 lock self.cache，但 VFS rename 已经持有该锁 → 死锁。
+        // 直接操作 tmpfs 内部 entries map，绕过 VFS 层。
+        if same_dir {
+            let mut entries = self.inode.as_dir()?.entries.lock();
+            // 检查 src == dst（同 inode），直接返回
+            if let (Some(src_entry), Some(dst_entry)) =
+                (entries.get(src_name), entries.get(dst_name))
+            {
+                if src_entry.get().metadata.lock().inode
+                    == dst_entry.get().metadata.lock().inode
+                {
+                    return Ok(());
+                }
+            }
+            let src_entry = entries.remove(src_name).ok_or(VfsError::ENOENT)?;
+            entries.insert(dst_name.into(), src_entry);
+        } else {
+            // 不同目录：分别 lock，不会死锁
+            let src_entry = self
+                .inode
+                .as_dir()?
+                .entries
+                .lock()
+                .remove(src_name)
+                .ok_or(VfsError::ENOENT)?;
+            // 检查 dst 是否已存在且同 inode（不同目录时仍需走 lookup）
+            if let Some(dst_entry) =
+                dst_node.inode.as_dir()?.entries.lock().get(dst_name)
+            {
+                if dst_entry.get().metadata.lock().inode
+                    == src_entry.get().metadata.lock().inode
+                {
+                    // 同 inode，不需要 insert，src 已 remove，目标已存在
+                    return Ok(());
+                }
+            }
+            dst_node
+                .inode
+                .as_dir()?
+                .entries
+                .lock()
+                .insert(dst_name.into(), src_entry);
+        }
         Ok(())
     }
 }

@@ -132,10 +132,10 @@ impl<M: RawMutex + Send + Sync + 'static, O: SimpleDirOps<M> + 'static> DirNodeO
                 DOTDOT => this_entry
                     .parent()
                     .map_or_else(|| this_entry.metadata(), |parent| parent.metadata()),
-                other => {
-                    let entry = this_dir.lookup(other)?;
-                    entry.metadata()
-                }
+                other => match this_dir.lookup(other) {
+                    Ok(entry) => entry.metadata(),
+                    Err(_) => continue,
+                },
             }?;
             if !sink.accept(&name, metadata.inode, metadata.node_type, i as u64 + 1) {
                 break;

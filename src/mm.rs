@@ -1,13 +1,18 @@
 use axhal::{
     mem::VirtAddr,
     paging::MappingFlags,
-    trap::{PAGE_FAULT, register_trap_handler},
+    trap::{ADDRESS_ERROR, PAGE_FAULT, register_trap_handler},
 };
 use axsignal::{SignalInfo, Signo};
 use axtask::current;
+use core::sync::atomic::{AtomicU64, Ordering};
 use linux_raw_sys::general::{RLIMIT_STACK, SI_KERNEL};
-use starry_api::signal::send_signal_process;
+use starry_api::signal::{force_exit_current, send_signal_process};
 use starry_core::{mm::is_accessing_user_memory, task::StarryTaskExt};
+
+/// SIGSEGV 死循环检测：记录上次页错误的 (tid, vaddr)，相同则 SIGKILL
+static LAST_SEGV_TID: AtomicU64 = AtomicU64::new(0);
+static LAST_SEGV_VADDR: AtomicU64 = AtomicU64::new(0);
 
 fn handle_user_page_fault(
     ext: &StarryTaskExt,
@@ -54,23 +59,22 @@ fn handle_page_fault(vaddr: VirtAddr, access_flags: MappingFlags, is_user: bool)
     let ext = StarryTaskExt::of(&curr);
 
     if !handle_user_page_fault(ext, vaddr, access_flags) {
-        // 中文注释：这里不要再打印任务名字符串。
-        // 当前 `splice02` 崩溃现场里，怀疑任务名或相关字符串元数据已经被破坏，
-        // 若继续走 `curr.id_name()` 的 `{:?}` 格式化，可能在 `core::fmt`
-        // 里再次 panic，把真正的首个页错误现场覆盖掉。
-        warn!(
-            "segmentation fault: task_id={}, tid={}, pid={}, fault_vaddr={:#x}",
-            curr.id().as_u64(),
-            ext.thread.tid(),
-            ext.thread.process().pid(),
-            vaddr
-        );
-        send_signal_process(
-            ext.thread.process(),
-            SignalInfo::new(Signo::SIGSEGV, SI_KERNEL as _),
-        )
-        .expect("Failed to send SIGSEGV");
+        let tid = curr.id().as_u64();
+        let pid = ext.thread.process().pid();
+        warn!("[PF_FAIL] pid={} tid={} vaddr={:#x} flags={:?}", pid, tid, vaddr.as_usize(), access_flags);
+        // 无法处理的页错误 → 直接杀进程，避免无限重试。
+        // 不能在 user 态发 SIGSEGV——进程可能已经在信号处理中，传回去也是死循环。
+        force_exit_current(139);
     }
 
+    // 必须返回 true，否则 trap handler 会 panic
     true
+}
+
+/// LA64 Address Error handler: 用户态 ADE（如 proc-macro / lld 数据损坏）
+/// → 杀进程，不 panic。等效 Linux SIGBUS。
+#[register_trap_handler(ADDRESS_ERROR)]
+fn handle_address_error(badv: VirtAddr, _from_user: bool) -> bool {
+    warn!("[ADE] badv={:#x} — force exit", badv);
+    force_exit_current(139);
 }

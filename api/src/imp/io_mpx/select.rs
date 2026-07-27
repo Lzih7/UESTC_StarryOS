@@ -14,6 +14,15 @@ use linux_raw_sys::{
     select_macros::{FD_ISSET, FD_SET, FD_ZERO},
 };
 
+fn poll_net_interfaces_if_needed() {
+    if axconfig::PLATFORM == "riscv64-starfive-vf2" {
+        // 中文注释：VF2 真机当前没有启用可用 NIC，但 shell 会频繁走 select/pselect。
+        // 这里先跳过网络轮询，避免访问未初始化的 axnet 全局状态。
+        return;
+    }
+    axnet::poll_interfaces();
+}
+
 struct FdSet(Bitmap<{ __FD_SETSIZE as usize }>);
 
 impl FdSet {
@@ -148,7 +157,7 @@ fn do_select(
 
     let deadline = timeout.map(|t| wall_time() + t);
     loop {
-        axnet::poll_interfaces();
+        poll_net_interfaces_if_needed();
 
         let res = sets.poll(
             readfds.as_deref_mut(),

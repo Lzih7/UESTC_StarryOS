@@ -4,9 +4,50 @@ use alloc::sync::Arc;
 use axerrno::{AxResult, LinuxError, LinuxResult};
 use axio::{BufReader, PollState, prelude::*};
 use axsync::Mutex;
+use core::sync::atomic::AtomicU32;
 use linux_raw_sys::general::S_IFCHR;
 
 use super::Kstat;
+
+// termios c_iflag 里和 CR/NL 输入处理相关的位（与 Linux 一致）。
+const IGNCR: u32 = 0x0000_0080;
+const ICRNL: u32 = 0x0000_0100;
+const INLCR: u32 = 0x0000_0040;
+
+/// 当前 console 的 termios 输入标志位，由 `sys_ioctl(TCSETS)` 同步写入。
+/// 默认带 `ICRNL`，匹配 Linux console 的 cooked 初值：用户敲 Enter(\r) 会被转成 \n。
+/// vim 等全屏程序进 raw 模式后会清掉这些标志，此时按键字节必须原样透传，
+/// 否则 Enter / 方向键 / Ctrl-M 等的解析会被破坏。
+pub static CONSOLE_INPUT_FLAGS: AtomicU32 = AtomicU32::new(ICRNL);
+
+/// 按 `CONSOLE_INPUT_FLAGS` 对刚从 console 读入的一段原始字节做 termios 输入处理。
+/// 返回处理后的有效字节数（开启 `IGNCR` 丢字节时可能小于入参长度）。
+fn apply_termios_input(buf: &mut [u8]) -> usize {
+    let iflag = CONSOLE_INPUT_FLAGS.load(core::sync::atomic::Ordering::Relaxed);
+    if iflag & (ICRNL | INLCR | IGNCR) == 0 {
+        return buf.len();
+    }
+    let mut w = 0;
+    for i in 0..buf.len() {
+        let c = buf[i];
+        match c {
+            b'\r' if iflag & IGNCR != 0 => continue,
+            b'\r' if iflag & ICRNL != 0 => {
+                buf[w] = b'\n';
+                w += 1;
+            }
+            b'\n' if iflag & INLCR != 0 => {
+                buf[w] = b'\r';
+                w += 1;
+            }
+            _ => {
+                buf[w] = c;
+                w += 1;
+            }
+        }
+    }
+    w
+}
 
 struct StdinRaw;
 
@@ -19,13 +60,7 @@ impl Read for StdinRaw {
             if len == 0 {
                 break;
             }
-            read_len += len;
-
-            for c in &mut buf[..len] {
-                if *c == b'\r' {
-                    *c = b'\n';
-                }
-            }
+            read_len += apply_termios_input(&mut buf[read_len..read_len + len]);
         }
         Ok(read_len)
     }
@@ -119,8 +154,18 @@ impl super::FileLike for Stdin {
     }
 
     fn poll(&self) -> LinuxResult<PollState> {
+        // 中文注释：先检查 BufReader 内部缓冲区是否有未消费数据。
+        // 如果为空，尝试调用 fill_buf() 从 console 读取新数据到缓冲区。
+        // QEMU 的 SBI console_read 在无数据时返回 0（不阻塞），
+        // 所以 fill_buf 不会卡死。
+        let mut inner = self.inner.lock();
+        let has_data = if inner.buffer().len() > 0 {
+            true
+        } else {
+            inner.fill_buf().is_ok_and(|b| !b.is_empty())
+        };
         Ok(PollState {
-            readable: true,
+            readable: has_data,
             writable: true,
         })
     }
@@ -151,5 +196,44 @@ impl super::FileLike for Stdout {
             readable: true,
             writable: true,
         })
+    }
+}
+
+/// `/dev/tty` – delegates to stdin/stdout so interactive prompts
+/// (e.g. git credential) work without a separate device node.
+pub struct DevTty;
+
+impl super::FileLike for DevTty {
+    fn read(&self, buf: &mut [u8]) -> LinuxResult<usize> {
+        stdin().read(buf)
+    }
+
+    fn write(&self, buf: &[u8]) -> LinuxResult<usize> {
+        stdout().write(buf)
+    }
+
+    fn stat(&self) -> LinuxResult<Kstat> {
+        Ok(Kstat {
+            mode: S_IFCHR | 0o620u32,
+            ..Default::default()
+        })
+    }
+
+    fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+
+    fn poll(&self) -> LinuxResult<PollState> {
+        stdin().poll()
+    }
+
+    fn close(self: Arc<Self>) -> LinuxResult {
+        use core::sync::atomic::Ordering;
+        const ICRNL: u32 = 0x0000_0100;
+        let flags = CONSOLE_INPUT_FLAGS.load(Ordering::Relaxed);
+        if flags & ICRNL == 0 {
+            CONSOLE_INPUT_FLAGS.store(flags | ICRNL, Ordering::Relaxed);
+        }
+        Ok(())
     }
 }

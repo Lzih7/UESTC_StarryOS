@@ -384,15 +384,16 @@ fn validate_msync_range(
 
 fn is_private_anonymous_backend(backend: &axmm::Backend) -> bool {
     // 中文注释：`MAP_POPULATE` 只影响匿名页是在 `mmap()` 时预分配，
-    // 还是在缺页时按需分配；它不改变“匿名私有映射”这一类型本身。
+    // 还是在缺页时按需分配；它不改变”匿名私有映射”这一类型本身。
     //
-    // 这里当前内核里还有一个实现细节：私有文件映射也会暂时走 `Alloc` 后端，
-    // 但它们在 `mmap()` 时会被立即 populate，因此可用 `populate == false`
-    // 把“匿名私有映射”和“私有文件映射”区分开，满足 madvise02 的判定需求。
+    // 私有文件映射也会走 `Alloc` 后端，但带有 `page_filler`；
+    // 匿名私有映射没有。通过 `page_filler: None` 可以把它们区分开，
+    // 即使 fork 后 `populate` 被改为 `false` 也能正确判断。
     matches!(
         backend,
         axmm::Backend::Alloc {
             populate: false,
+            page_filler: None,
             ..
         }
     )
@@ -608,6 +609,7 @@ pub fn sys_mmap(
     let mut shared_cache_key = None;
     let mut shared_cache_pages = None;
     let mut load_file_data = false;
+    let mut private_page_filler: Option<axmm::PageFiller> = None;
 
     if !map_flags.contains(MmapFlags::ANONYMOUS) && fd >= 0 {
         use crate::file::get_file_like;
@@ -668,11 +670,27 @@ pub fn sys_mmap(
                     writable: permission_flags.contains(MmapProt::WRITE),
                     file: file.clone_inner(),
                 });
+            } else if map_flags.contains(MmapFlags::PRIVATE) {
+                // Create a PageFiller for MAP_PRIVATE file mappings.
+                // This ensures that if pages are later reclaimed (e.g., by
+                // fork or MADV_DONTNEED), subsequent page faults will read
+                // file data instead of filling zero pages.
+                let filler_handle = file.clone_inner();
+                let filler_offset = offset;
+                let filler_start = start_addr;
+                debug!("[MMAP_FILLER_CREATE] vaddr={:#x} file_offset={} size={:#x}",
+                    filler_start, filler_offset, aligned_length);
+                private_page_filler = Some(Arc::new(
+                    move |vaddr: VirtAddr, buf: &mut [u8]| {
+                        // Zero first for file holes and short reads.
+                        buf.fill(0);
+                        let off = vaddr.as_usize().wrapping_sub(filler_start.as_usize());
+                        let file_pos = filler_offset.wrapping_add(off as u64);
+                        let mut f = filler_handle.lock();
+                        let _ = read_file_range(&mut f, file_pos, buf);
+                    },
+                ));
             }
-            // NOTE: 原 text cache 拦截路径已移除。
-            // ENABLE_TEXT_CACHE 仅影响 map_elf 中的 TEXT_PAGE_CACHE（主二进制/ld.so），
-            // 不再拦截 sys_mmap 的 PRIVATE+EXEC 映射以避免内存泄漏。
-            // glibc 动态库的 text 页按普通 Alloc 方式分配，进程退出时正确释放。
         }
     }
 
@@ -695,6 +713,15 @@ pub fn sys_mmap(
                     permission_flags.into(),
                     shared_cache_pages.clone(),
                     page_size,
+                )?;
+            } else if let Some(filler) = private_page_filler.take() {
+                aspace.map_alloc_with_filler(
+                    start_addr,
+                    aligned_length,
+                    permission_flags.into(),
+                    populate,
+                    page_size,
+                    filler,
                 )?;
             } else {
                 aspace.map_alloc(
@@ -719,8 +746,11 @@ pub fn sys_mmap(
         let offset = offset as usize;
         let length = core::cmp::min(length, file_size - offset);
         let mut buf = vec![0u8; length];
-        file.read_at(&mut buf, offset as u64)?;
-        if load_file_data || shared_cache_key.is_none() {
+        let nread = file.read_at(&mut buf, offset as u64)?;
+        debug!("[MMAP_POPULATE] vaddr={:#x} file_size={} offset={} len={} nread={} first_bytes={:02x?}",
+            start_addr, file_size, offset, length, nread, &buf[..buf.len().min(32)]);
+        if load_file_data || shared_cache_key.is_none()
+        {
             aspace.write(start_addr, page_size, &buf)?;
         }
     }
@@ -854,19 +884,32 @@ pub fn sys_madvise(addr: usize, length: usize, advice: i32) -> LinuxResult<isize
             }
 
             // 中文注释：匿名私有映射执行 MADV_DONTNEED 后，应当把已分配页丢弃掉，
-            // 让后续再次访问时重新拿到“按需分配的零页”。这正是 madvise03 在验证的语义。
-            if let axmm::Backend::Alloc {
-                populate: false,
-                align,
-            } = *area.backend()
-            {
-                let flags = area.flags();
-                aspace
-                    .unmap(start, length)
-                    .map_err(|_| LinuxError::ENOMEM)?;
-                aspace
-                    .map_alloc(start, length, flags, false, align)
-                    .map_err(|_| LinuxError::ENOMEM)?;
+            // 让后续再次访问时重新拿到”按需分配的零页”。这正是 madvise03 在验证的语义。
+            //
+            // 对于文件映射（page_filler 非空），需要保留 page_filler，
+            // 否则后续缺页时补回来的是零页而不是文件数据。
+            //
+            // 先提取 backend 信息（align, flags, page_filler），
+            // 释放 area 对 aspace 的不可变借用，再执行可变借用操作。
+            let backend_info = match area.backend() {
+                axmm::Backend::Alloc {
+                    populate: false,
+                    align,
+                    page_filler,
+                } => Some((*align, area.flags(), page_filler.clone())),
+                _ => None,
+            };
+            if let Some((align, flags, page_filler)) = backend_info {
+                aspace.unmap(start, length).map_err(|_| LinuxError::ENOMEM)?;
+                if let Some(filler) = page_filler {
+                    aspace
+                        .map_alloc_with_filler(start, length, flags, false, align, filler)
+                        .map_err(|_| LinuxError::ENOMEM)?;
+                } else {
+                    aspace
+                        .map_alloc(start, length, flags, false, align)
+                        .map_err(|_| LinuxError::ENOMEM)?;
+                }
                 axhal::arch::flush_tlb(None);
                 Ok(0)
             } else {
