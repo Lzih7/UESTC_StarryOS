@@ -194,8 +194,6 @@ echo "==== shell ready (arch=$ARCH) ===="
 
 # 修复 buildstorm 脚本里硬编码的 PATH
 sed -i 's|^export PATH=/root/.cargo/bin|export PATH=/tmp/bin:/musl/bin:/root/.cargo/bin|' /glibc/buildstorm_testcode.sh 2>/dev/null
-# 修复 cagent 输出关键字：pass→success, reject→fail（对齐平台实际 judge）
-sed -i 's| pass | success |g; s| reject | fail |g' /glibc/cagent_testcode.sh 2>/dev/null
 
 cd /glibc
 
@@ -242,9 +240,9 @@ if [ "$USE_INLINE_CAGENT" = "1" ]; then
         fi
 
         if [ $success -eq 1 ]; then
-            echo "testcase cagent ${test_name} success ${duration}"
+            echo "testcase cagent ${test_name} pass ${duration}"
         else
-            echo "testcase cagent ${test_name} fail ${duration}"
+            echo "testcase cagent ${test_name} reject ${duration}"
         fi
 
         rm -f "$output_file"
