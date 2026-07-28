@@ -200,7 +200,7 @@ cd /glibc
 # ================================================================
 # cagent 测试（内联版，带 sleep 5 防 server 早杀）
 # ================================================================
-USE_INLINE_CAGENT=1
+USE_INLINE_CAGENT=0
 
 # cagent date 测试需要 GNU date，删掉 busybox date
 rm -f /musl/bin/date
