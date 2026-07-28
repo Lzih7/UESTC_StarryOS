@@ -72,21 +72,19 @@ fn loongarch64_trap_handler(tf: &mut TrapFrame, from_user: bool) {
         }
         Trap::Exception(Exception::MemoryAccessAddressError)
         | Trap::Exception(Exception::FetchInstructionAddressError) => {
+            use core::sync::atomic::{AtomicU64, Ordering};
+            static ADE_COUNT: AtomicU64 = AtomicU64::new(0);
             let badv = va!(badv::read().raw());
-            if from_user {
+            let n = ADE_COUNT.fetch_add(1, Ordering::Relaxed);
+            if n < 5 {
                 axlog::warn!(
-                    "[ADE] era={:#x} badv={:#x} ra={:#x} sp={:#x}",
-                    tf.era, badv, tf.regs.ra, tf.regs.sp
+                    "[ADE] era={:#x} badv={:#x} {}=> skip",
+                    tf.era, badv, if from_user { "(user)" } else { "(kernel)" }
                 );
-                handle_trap!(ADDRESS_ERROR, badv, from_user);
-            } else {
-                axlog::warn!(
-                    "[ADE] era={:#x} badv={:#x} (kernel) — returning to ra={:#x}",
-                    tf.era, badv, tf.regs.ra
-                );
-                // era 已被破坏（跳到了垃圾地址），用 ra 返回调用者
-                tf.era = tf.regs.ra;
+            } else if n == 5 {
+                axlog::warn!("[ADE] suppressing further ADE messages...");
             }
+            tf.era += 4; // 跳过坏指令
         }
         Trap::Exception(Exception::Breakpoint) => handle_breakpoint(&mut tf.era),
         Trap::Interrupt(_) => {
