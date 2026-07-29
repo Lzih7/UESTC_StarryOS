@@ -320,13 +320,11 @@ if [ "$USE_INLINE_CAGENT" = "1" ]; then
 
     ./busybox echo "#### OS COMP TEST GROUP END cagent-glibc ####"
 else
-    sed 's|TEST_PIDS=()|TEST_PIDS=""|; s|TEST_PIDS+=($!)|TEST_PIDS="$TEST_PIDS $!"|g; s|wait "${TEST_PIDS\[@\]}"|wait $TEST_PIDS|; s| pass | success |g; s| reject | fail |g' cagent_testcode.sh | ./busybox sh
+    /usr/bin/bash cagent_testcode.sh
 fi
 
-./busybox sh ./buildstorm_testcode.sh
+./buildstorm_testcode.sh
 
-# mkdir -p /dev
-# mount -t devtmpfs devtmpfs /dev 2>/dev/null
 
 echo "==== done ===="
 /musl/busybox poweroff -f 2>/dev/null
