@@ -320,9 +320,11 @@ if [ "$USE_INLINE_CAGENT" = "1" ]; then
 
     ./busybox echo "#### OS COMP TEST GROUP END cagent-glibc ####"
 else
+    cat cagent_testcode.sh
     ./cagent_testcode.sh
 fi
 
+cat buildstorm_testcode.sh
 ./buildstorm_testcode.sh
 
 # mkdir -p /dev
