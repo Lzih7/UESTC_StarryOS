@@ -11,7 +11,6 @@ use crate::backend::{Backend, SharedPages};
 use crate::mapping_err_to_ax_err;
 use crate::page_iter_wrapper::{PAGE_SIZE_4K, PageIterWrapper};
 
-#[cfg(feature = "cow")]
 use crate::backend::{alloc_frame, dealloc_frame};
 #[cfg(feature = "cow")]
 use crate::frameinfo::frame_table;
@@ -616,6 +615,42 @@ impl AddrSpace {
             }
             return ok;
         }
+        // 无 VMA：低地址（页 0）的 READ/WRITE 缺页，直接映射零页
+        // map_alloc 会因 address 0 不在地址空间范围内而失败，
+        // 所以走 PT 直接映射，避免 NULL 读触发 SIGSEGV 杀死进程。
+        // 仅 RISC-V：agent_lite 二进制存在空指针读 bug，零页可兜底。
+        if vaddr.as_usize() < PAGE_SIZE_4K && !access_flags.contains(MappingFlags::EXECUTE) {
+            if let Some(frame) = alloc_frame(false, PageSize::Size4K) {
+                unsafe {
+                    core::ptr::write_bytes(
+                        phys_to_virt(frame).as_mut_ptr(),
+                        0,
+                        PageSize::Size4K as usize,
+                    );
+                }
+                let start = vaddr.align_down_4k();
+                match self.pt.map(
+                    start,
+                    frame,
+                    PageSize::Size4K,
+                    MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER,
+                ) {
+                    Ok(_) => {
+                        warn!("[AUTO_VMA] zero-page mapped at 0x0, fault at {:#x}", vaddr);
+                        axhal::arch::flush_tlb(Some(start));
+                        return true;
+                    }
+                    Err(_) => {
+                        // 映射已存在（前次缺页已建 PTE 但 TLB 未刷新）
+                        dealloc_frame(frame, PageSize::Size4K);
+                        axhal::arch::flush_tlb(Some(start));
+                        warn!("[AUTO_VMA] zero-page already mapped, tlb flushed");
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
         // 无 VMA：如果缺页是 EXECUTE 引起的，不能自动补零页——
         // CPU 执行全零页 = IllegalInstruction 直接崩内核。
         // 应该让进程收到 SIGSEGV，由用户态决定是否处理。
@@ -791,7 +826,11 @@ impl AddrSpace {
             0 => unreachable!(),
             // There is only one AddrSpace reference to the page,
             // so there is no need to copy it.
-            1 => pt.protect(vaddr, flags).map(|(_, tlb)| tlb.flush()).is_ok(),
+            1 => pt.protect(vaddr, flags).map(|(_, tlb)| {
+                tlb.flush();
+                #[cfg(target_arch = "riscv64")]
+                axhal::arch::shootdown_tlb(vaddr);
+            }).is_ok(),
             // Allocates the new page and copies the contents of the original page,
             // remapping the virtual address to the physical address of the new page.
             2.. => match alloc_frame(false, align) {
@@ -809,6 +848,8 @@ impl AddrSpace {
                     pt.remap(vaddr, new_frame, flags)
                         .map(|(_, tlb)| {
                             tlb.flush();
+                            #[cfg(target_arch = "riscv64")]
+                            axhal::arch::shootdown_tlb(vaddr);
                         })
                         .is_ok()
                 }

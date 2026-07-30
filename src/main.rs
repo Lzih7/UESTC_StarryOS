@@ -44,6 +44,7 @@ extern crate axruntime;
 // ============================================================================
 
 use alloc::{format, string::{String, ToString}, vec::Vec};
+use axerrno::LinuxError;
 use axfs_ng::FS_CONTEXT;
 use axfs_ng_vfs::NodePermission;
 // 从 alloc 库导入字符串相关工具。
@@ -75,39 +76,69 @@ mod syscall;
 
 /// 预缓存 ELF 文件列表（riscv64 架构）
 ///
-/// 这些是启动测试脚本时频繁使用的 ELF 文件，预加载可避免重复解析：
-/// - `/musl/busybox` - musl libc 版本的 busybox 工具集
-/// - `/glibc/busybox` - glibc 版本的 busybox
-/// - `/musl/lib/libc.so` - musl 动态链接器
-/// - `/glibc/lib/ld-linux-riscv64-lp64d.so.1` - glibc 动态链接器
-#[cfg(target_arch = "riscv64")]
-const CACHED_ELFS: &[&str] = &[
-    "/musl/busybox",
-    "/glibc/busybox",
-    "/musl/lib/libc.so",
-    "/glibc/lib/ld-linux-riscv64-lp64d.so.1",
-    "/glibc/lib/libc.so.6",
-    "/glibc/lib/libm.so.6",
-    "/glibc/lib/libgcc_s.so.1",
-    "/bin/bash",
-];
+    /// CACHED_ELFS：启动时由内核一次性 parse 并缓存解析好的 ELF 结构。
+    /// 后续 exec 时命中则 Arc::clone（零解析开销），miss 才从磁盘加载。
+    /// 只预缓存 <4MB 的小文件，大文件走 /tmp 预热。
 
+    #[cfg(target_arch = "riscv64")]
+    const ARCH_LD_SO: &str = "/glibc/lib/ld-linux-riscv64-lp64d.so.1";
+    #[cfg(target_arch = "loongarch64")]
+    const ARCH_LD_SO: &str = "/glibc/lib/ld-linux-loongarch-lp64d.so.1";
 
-/// 预缓存 ELF 文件列表（loongarch64 架构）
-///
-/// 与 riscv64 类似，但动态链接器名称不同：
-/// - LoongArch 架构的 glibc 动态链接器路径不同
-#[cfg(target_arch = "loongarch64")]
-const CACHED_ELFS: &[&str] = &[
-    "/musl/busybox",
-    "/glibc/busybox",
-    "/musl/lib/libc.so",
-    "/glibc/lib/ld-linux-loongarch-lp64d.so.1",
-    "/glibc/lib/libc.so.6",
-    "/glibc/lib/libm.so.6",
-    "/glibc/lib/libgcc_s.so.1",
-];
-
+    const CACHED_ELFS: &[&str] = &[
+        // -- 核心 --
+        "/musl/busybox",
+        "/glibc/busybox",
+        "/musl/lib/libc.so",
+        ARCH_LD_SO,
+        "/glibc/lib/libc.so.6",
+        "/glibc/lib/libm.so.6",
+        "/glibc/lib/libgcc_s.so.1",
+        // -- cagent 高频系统命令 (<4MB) --
+        "/usr/bin/date",
+        "/usr/bin/ls",
+        "/usr/bin/wc",
+        "/usr/bin/find",
+        "/usr/bin/grep",
+        "/usr/bin/nproc",
+        "/usr/bin/du",
+        "/usr/bin/uname",
+        "/usr/bin/stat",
+        "/usr/bin/cat",
+        "/usr/bin/rm",
+        "/usr/bin/mkdir",
+        "/usr/bin/expr",
+        "/usr/bin/cut",
+        "/usr/bin/head",
+        "/usr/bin/tail",
+        "/usr/bin/sort",
+        "/usr/bin/sed",
+        "/usr/bin/tr",
+        "/usr/bin/basename",
+        "/usr/bin/dirname",
+        "/usr/bin/cp",
+        "/usr/bin/mv",
+        "/usr/bin/xargs",
+        "/usr/bin/touch",
+        "/usr/bin/tee",
+        "/usr/bin/test",
+        "/usr/bin/mount",
+        "/usr/bin/umount",
+        "/usr/bin/ln",
+        "/usr/bin/od",
+        "/usr/bin/printf",
+        "/usr/bin/awk",
+        "/usr/bin/sync",
+        "/usr/bin/which",
+        "/usr/bin/strings",
+        // -- 其他（<4MB） --
+        "/usr/bin/strip",
+        "/usr/bin/ss",
+        "/usr/bin/bash",
+        "/bin/bash",
+        "/bin/sh",
+        "/glibc/agent_lite",
+    ];
 #[cfg(target_arch = "riscv64")]
 const EMBEDDED_LIBGCC_S_SO: &[u8] = include_bytes!("/usr/riscv64-linux-gnu/lib/libgcc_s.so.1");
 
@@ -301,18 +332,20 @@ fn main() {
     // -------------------------------------------------------------------------
     // 将常用 ELF 文件解析结果缓存到内存。
     // 避免每次执行 busybox/sh 时重新解析 ELF 头，加速启动。
-    warn!("pre-warming {} ELF files...", CACHED_ELFS.len());
+    ax_println!("[prewarm] pre-warming {} ELF files...", CACHED_ELFS.len());
     let pw_t0 = axhal::time::wall_time_nanos();
     for elf in CACHED_ELFS {
-        warn!("  caching: {elf}");
-        // 中文注释：这里的预缓存只是启动优化，个别文件缺失不应该直接把整机拉死。
-        // 特别是不同测试盘的布局略有差异时，先打印告警并继续进入真正的功能测试。
         if let Err(err) = insert_elf_cache(elf) {
-            warn!("    skip: {elf}: {:?}", err);
+            // 文件不存在就静默跳过，其他错误打印
+            if err != LinuxError::ENOENT {
+                ax_println!("[prewarm]   skip: {elf}: {:?}", err);
+            }
+        } else {
+            ax_println!("[prewarm]   cached: {elf}");
         }
     }
     let pw_t1 = axhal::time::wall_time_nanos();
-    warn!("pre-warm done in {:.2}s", (pw_t1 - pw_t0) as f64 / 1_000_000_000.0);
+    ax_println!("[prewarm] pre-warm done in {:.2}s", (pw_t1 - pw_t0) as f64 / 1_000_000_000.0);
 
     // -------------------------------------------------------------------------
     // 步骤 6：执行 init 脚本

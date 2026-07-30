@@ -80,6 +80,25 @@ pub fn flush_tlb(vaddr: Option<VirtAddr>) {
     }
 }
 
+/// TLB shootdown: invalidate `vaddr` on ALL harts via SBI RFENCE.
+/// Must be called after modifying page tables that may be cached in remote TLBs.
+pub fn shootdown_tlb(vaddr: VirtAddr) {
+    // Flush local first
+    asm::sfence_vma(0, vaddr.as_usize());
+    // SBI RFENCE: invalidate on all other harts
+    unsafe {
+        core::arch::asm!(
+            "ecall",
+            in("a7") 0x52464E43u64, // EID = "RFNC"
+            in("a6") 1u64,            // FID = remote_sfence_vma
+            in("a0") 0u64,            // hart_mask
+            in("a1") 0u64,            // hart_mask_base
+            in("a2") vaddr.as_usize(),
+            in("a3") 0x1000u64,       // size = 4K
+        );
+    }
+}
+
 /// Writes Supervisor Trap Vector Base Address Register (`stvec`).
 #[inline]
 pub fn set_trap_vector_base(stvec: usize) {

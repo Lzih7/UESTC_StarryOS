@@ -127,7 +127,7 @@ pub fn clear_text_cache() {
     TEXT_PAGE_CACHE.write().clear();
 }
 
-static CACHED_ELF: RwLock<BTreeMap<u128, Arc<ElfFile>>> = RwLock::new(BTreeMap::new());
+static CACHED_ELF: RwLock<BTreeMap<(u64, u64), Arc<ElfFile>>> = RwLock::new(BTreeMap::new());
 static CACHED_ELF_DATA: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
 /// Computes a cache key from (device, inode) of a Location.
@@ -135,8 +135,8 @@ static CACHED_ELF_DATA: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 /// file to share the cached ELF — important when init.sh creates hardlinks
 /// of rustc/cargo in /usr/local/bin to bypass PATH search limitations.
 #[inline]
-fn elf_cache_key(device: u64, inode: u64) -> u128 {
-    ((device as u128) << 64) | (inode as u128)
+fn elf_cache_key(device: u64, inode: u64) -> (u64, u64) {
+    (device, inode)
 }
 
 /// Clears the cached ELF files and frees the underlying file data.
