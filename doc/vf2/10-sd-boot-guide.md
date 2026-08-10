@@ -15,7 +15,7 @@
 - 串口有日志
 - 内核进入 `main()`
 - 根文件系统挂载成功
-- `init.sh` 跑通
+- `init 脚本` 跑通
 - 进入 shell
 
 ## 2. 先回答：需要关心 U-Boot 吗
@@ -182,19 +182,15 @@
 
 ### 5.2 根文件系统
 
-对你当前项目来说，最实用的根文件系统来源不是完整比赛盘，而是：
+对你当前项目来说，最实用的根文件系统来源是：
 
-- `extra_rv.img`
-
-你现在已经有最小 rootfs 生成链路：
+- `arceos/alpine-linux-riscv64-ext4fs.img`（通过 `./gen3_img.sh` 解压）
 
 ```bash
-make extra_imgs
+./gen3_img.sh
 ```
 
-它会生成：
-
-- `extra_rv.img`
+产物：`arceos/alpine-linux-riscv64-ext4fs.img`（~690MB），Alpine Linux 最小 rootfs。
 
 这份镜像的设计目标就是：
 
@@ -205,20 +201,20 @@ make extra_imgs
 
 - 一上来就跑完整测试
 
-## 6. 你该怎么使用 `extra_rv.img`
+## 6. 你该怎么使用 Alpine rootfs
 
 这里有一个很重要的理解：
 
-- 在 `QEMU` 里，`extra_rv.img` 可以被直接当整块盘挂进去
+- 在 `QEMU` 里，Alpine 镜像可以被直接当整块盘挂进去
 - 在真实 `VisionFive 2` 上，更推荐把它当作 **rootfs 内容来源**
 
 也就是说，第一阶段不要执着于：
 
-- “直接把 `extra_rv.img` 原样塞给板子”
+- “直接把 Alpine `.img` 原样塞给板子”
 
 而是更建议这样做：
 
-1. 先在宿主机生成 `extra_rv.img`
+1. 先在宿主机执行 `./gen3_img.sh` 生成 Alpine 镜像
 2. 挂载这份镜像
 3. 把里面的文件同步到 SD 卡的 `rootfs` 分区
 
@@ -253,7 +249,7 @@ make extra_imgs
 
 - `ext4`
 
-这个分区里放的就是你从 `extra_rv.img` 同步出来的最小 rootfs 内容。
+这个分区里放的就是你从 Alpine 镜像同步出来的最小 rootfs 内容。
 
 ## 8. 第一天先不要做的事
 
@@ -335,31 +331,14 @@ arceos/modules/axhal/src/platform/riscv64_visionfive2/
 
 - `mount_all()`
 - `/musl/busybox`
-- `init.sh`
+- `init 脚本`
 - `/bin/sh`
 
 都会失败。
 
-## 10. `BOOT_MODE=shell` 这件事在板子上怎么生效
+## 10. VF2 上怎么"直接进 shell、不跑测试"
 
-你当前仓库已经支持：
-
-- `BOOT_MODE=shell`
-
-它的意义是：
-
-- 启动后不跑测试
-- 只做最小初始化
-- 直接进入 shell
-
-但要注意：
-
-- 这不是上板后在 U-Boot 命令行里临时敲个变量就完事
-- 你现在这套实现是**构建时把 `BOOT_MODE=shell` 编进系统**
-
-所以真正上板时要保证：
-
-- 你烧录到板子上的内核，是按 `BOOT_MODE=shell` 构建的版本
+VF2 / 2k1000 走的是 `3.sh` 这个最小启动脚本：它只做最基本的 rootfs 与环境准备，然后直接进入交互 shell，本身就跳过测试套件。所以不需要额外的启动模式开关——内核按 `RUN_TYPE=3` 构建即可，烧到板子上的就是这个"直接进 shell"的版本。
 
 ## 11. 买板后建议按这个顺序做
 
@@ -410,14 +389,14 @@ arceos/modules/axhal/src/platform/riscv64_visionfive2/
 - 分区识别
 - ext4 根盘
 
-### 第五步：让 `init.sh` 跑到 shell
+### 第五步：让 `init 脚本` 跑到 shell
 
 目标：
 
 - 串口里看到：
 
 ```text
-#### BOOT_MODE=shell: skip all tests and enter interactive shell ####
+==== VF2 shell ready (arch=riscv64) ====
 ```
 
 一旦看到这行，说明真正的最小闭环已经打通了。
@@ -485,7 +464,7 @@ cat /tmp/test
 - 真正的大头工作仍然在你当前仓库这边：
   - `VisionFive 2` 平台适配
   - SD 根盘驱动
-  - `BOOT_MODE=shell` 闭环
+  - `3.sh` 直接进 shell 的闭环
 
 如果你下一步继续，我建议直接再写一份更细的文档：
 

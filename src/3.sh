@@ -1,5 +1,5 @@
 #!/bin/sh
-# vf2_2k1000.sh — VF2 真机最小启动脚本，无预热，直接进 shell
+# 3.sh — VF2 真机最小启动脚本，无预热，直接进 shell
 # 兼容 Debian/glibc 测试盘和 Alpine/musl 盘两种 rootfs
 
 # ---- 探测 busybox 位置 ----

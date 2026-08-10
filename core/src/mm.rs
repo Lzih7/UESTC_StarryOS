@@ -132,7 +132,7 @@ static CACHED_ELF_DATA: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
 /// Computes a cache key from (device, inode) of a Location.
 /// Using inode (not directory entry pointer) allows hardlinks to the same
-/// file to share the cached ELF — important when init.sh creates hardlinks
+/// file to share the cached ELF — important when the init script creates hardlinks
 /// of rustc/cargo in /usr/local/bin to bypass PATH search limitations.
 #[inline]
 fn elf_cache_key(device: u64, inode: u64) -> (u64, u64) {

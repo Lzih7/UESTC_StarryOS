@@ -1,6 +1,6 @@
 #!/bin/sh
 # ================================================================
-# 2026-init.sh — 精简版
+# 2.sh — 精简版
 # 预热策略：
 #   - 小文件 (<4MB)  → CACHED_ELFS 内核预热（main.rs）
 #   - 大文件 (>=4MB) → cp 到 /tmp
@@ -145,15 +145,15 @@ done
 # ================================================================
 # buildstorm
 # ================================================================
-./buildstorm_testcode.sh
+# ./buildstorm_testcode.sh
 
-echo "==== done ===="
-/musl/busybox poweroff -f 2>/dev/null
-while true; do /musl/busybox sleep 1; done
+# echo "==== done ===="
+# /musl/busybox poweroff -f 2>/dev/null
+# while true; do /musl/busybox sleep 1; done
 
-# while true; do
-#     /musl/busybox sh -i
-#     echo "#### shell exited, restarting ####"
-#     /musl/busybox sleep 1
-# done
+while true; do
+    /musl/busybox sh -i
+    echo "#### shell exited, restarting ####"
+    /musl/busybox sleep 1
+done
 

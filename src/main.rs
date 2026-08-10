@@ -151,8 +151,8 @@ const EMBEDDED_LIBGCC_S_SO: &[u8] = include_bytes!(
 const EMBEDDED_LIBGCC_S_SO: &[u8] = &[];
 
 fn ensure_libgcc_runtime() {
-    // 2026-init.sh / vf2_2k1000.sh 不需要内核嵌入的 libgcc_s.so.1
-    if option_env!("INIT_SH") == Some("2026-init.sh") || option_env!("INIT_SH") == Some("vf2_2k1000.sh") {
+    // 2.sh / 3.sh（非 1.sh 路线）不需要内核嵌入的 libgcc_s.so.1
+    if init_sh_name() != "1.sh" {
         return;
     }
     // 中文注释：评测盘是系统提供的，不能直接修改；
@@ -184,26 +184,26 @@ fn ensure_libgcc_runtime() {
     );
 }
 
-fn build_init_script() -> (&'static str, String) {
-    match option_env!("INIT_SH") {
-        Some("2026-init.sh") => ("/musl/busybox", include_str!("2026-init.sh").to_string()),
-        Some("vf2_2k1000.sh") => ("/musl/busybox", include_str!("vf2_2k1000.sh").to_string()),
-        Some(init_sh) if !init_sh.is_empty() && init_sh != "init.sh" => {
-            warn!("unknown INIT_SH={init_sh}, fallback to contest init.sh");
-            (
-                "/musl/busybox",
-                include_str!("init.sh")
-                    .replace("__RV_LTP_CASES__", include_str!("rv_case"))
-                    .replace("__LA_LTP_CASES__", include_str!("la_case")),
-            )
-        }
-        _ => (
-            "/musl/busybox",
-            include_str!("init.sh")
-                .replace("__RV_LTP_CASES__", include_str!("rv_case"))
-                .replace("__LA_LTP_CASES__", include_str!("la_case")),
-        ),
+/// RUN_TYPE → init 脚本名：1=1.sh(初赛) / 2=2.sh(决赛线上) / 3=3.sh(决赛现场)
+fn init_sh_name() -> &'static str {
+    match option_env!("RUN_TYPE") {
+        Some("1") => "1.sh",
+        Some("2") => "2.sh",
+        Some("3") => "3.sh",
+        _ => "2.sh",
     }
+}
+
+fn build_init_script() -> (&'static str, String) {
+    let script = match init_sh_name() {
+        "1.sh" => include_str!("1.sh")
+            .replace("__RV_LTP_CASES__", include_str!("rv_case"))
+            .replace("__LA_LTP_CASES__", include_str!("la_case")),
+        "2.sh" => include_str!("2.sh").to_string(),
+        "3.sh" => include_str!("3.sh").to_string(),
+        _ => include_str!("2.sh").to_string(),
+    };
+    ("/musl/busybox", script)
 }
 
 // ============================================================================
@@ -216,7 +216,7 @@ fn build_init_script() -> (&'static str, String) {
 /// 1. 创建 init 进程（所有用户进程的父进程）
 /// 2. 挂载虚拟文件系统（VFS）
 /// 3. 预缓存常用 ELF 文件
-/// 4. 运行 init.sh 脚本启动测试套件
+/// 4. 运行 init 脚本启动测试套件
 ///
 /// 注意：此函数不会返回，内核持续运行直到系统关闭。
 #[unsafe(no_mangle)]
@@ -240,12 +240,12 @@ fn main() {
     ensure_libgcc_runtime();
 
     // -------------------------------------------------------------------------
-    // 步骤 2.5：2026-init.sh 场景下，内核阶段确保 ld.so 就绪
+    // 步骤 2.5：2.sh 场景下，内核阶段确保 ld.so 就绪
     // -------------------------------------------------------------------------
     // 跨文件系统 symlink（ext4 /lib → tmpfs /tmp/lib）在 VFS 层可能
     // 解析失败。直接把 ld.so 复制到 /lib/ 下作为普通文件更可靠。
-    // 此逻辑仅在 INIT_SH=2026-init.sh 时编译，不影响原有 LTP 路径。
-    if option_env!("INIT_SH") == Some("2026-init.sh") || option_env!("INIT_SH") == Some("vf2_2k1000.sh") {
+    // 此逻辑仅在 RUN_TYPE=2/3（2.sh / 3.sh）时编译，不影响初赛 LTP 路径。
+    if init_sh_name() != "1.sh" {
         let fs = FS_CONTEXT.lock();
 
         if fs.metadata("/lib").is_err() {
@@ -281,7 +281,7 @@ fn main() {
                     }
                 }
                 Err(e) => {
-                    warn!("[kernel] ld.so not found at {ld_src}: {e:?} — skipping, init.sh will handle");
+                    warn!("[kernel] ld.so not found at {ld_src}: {e:?} — skipping, init script will handle");
                 }
             }
         }
@@ -290,9 +290,9 @@ fn main() {
     // -------------------------------------------------------------------------
     // 步骤 3：设置环境变量
     // -------------------------------------------------------------------------
-    // 设置传给 init.sh 的环境变量。
-    // ARCH 用于区分架构；LTP_CASES 用于选择测试项；BOOT_MODE 用于切换启动模式；
-    // INIT_SH 用于切换启动脚本。
+    // 设置传给 init 脚本的环境变量。
+    // ARCH 用于区分架构；LTP_CASES 用于选择测试项；
+    // RUN_TYPE 用于选择 init 脚本与比赛路线（1=初赛 1.sh / 2=决赛线上 2.sh / 3=决赛现场 3.sh）。
     let mut envs = Vec::with_capacity(7);
     envs.push(format!("ARCH={}", option_env!("ARCH").unwrap_or("unknown")));
     if let Some(cases) = option_env!("LTP_CASES") {
@@ -300,31 +300,25 @@ fn main() {
             envs.push(format!("LTP_CASES={cases}"));
         }
     }
-    if let Some(boot_mode) = option_env!("BOOT_MODE") {
-        if !boot_mode.is_empty() {
-            envs.push(format!("BOOT_MODE={boot_mode}"));
+    if let Some(run_type) = option_env!("RUN_TYPE") {
+        if !run_type.is_empty() {
+            envs.push(format!("RUN_TYPE={run_type}"));
         }
     }
-    if let Some(init_sh) = option_env!("INIT_SH") {
-        if !init_sh.is_empty() {
-            envs.push(format!("INIT_SH={init_sh}"));
-            if init_sh == "2026-init.sh" || init_sh == "vf2_2k1000.sh" {
-                // 中文注释：2025 路线当前走的是最小串口 shell，
-                // 这里先把最基本的终端环境补齐，避免 `vim`/`less`
-                // 一上来就因为 `TERM` 或窗口大小缺失退化。
-                envs.push("TERM=xterm-256color".to_string());
-                envs.push("LINES=24".to_string());
-                envs.push("COLUMNS=80".to_string());
-            }
-        }
+    // 2.sh / 3.sh（非 1.sh 路线）走最小串口 shell，
+    // 这里先把最基本的终端环境补齐，避免 `vim`/`less`
+    // 一上来就因为 `TERM` 或窗口大小缺失退化。
+    if init_sh_name() != "1.sh" {
+        envs.push("TERM=xterm-256color".to_string());
+        envs.push("LINES=24".to_string());
+        envs.push("COLUMNS=80".to_string());
     }
 
     // -------------------------------------------------------------------------
     // 步骤 4：读取 init 脚本
     // -------------------------------------------------------------------------
-    // 中文注释：默认沿用比赛专用 `init.sh`；若外部 `make` 显式传入
-    // `INIT_SH=2026-init.sh`，这里就切到对应脚本。这样比赛路径保持不变，
-    // 后续扩展 2026 也只需要在这里补一个分支。
+    // 按 RUN_TYPE 选择 init 脚本：1=1.sh(初赛) / 2=2.sh(决赛线上) /
+    // 3=3.sh(决赛现场)。映射集中在 init_sh_name()，扩展路线只改那里。
     let (init_runner, init) = build_init_script();
 
     // -------------------------------------------------------------------------
@@ -351,7 +345,7 @@ fn main() {
     // 步骤 6：执行 init 脚本
     // -------------------------------------------------------------------------
     // Runtime detection: try busybox paths in order, avoid panic if
-    // compile-time INIT_SH doesn't match the actual disk image.
+    // compile-time RUN_TYPE doesn't match the actual disk image.
     let busybox_path = if FS_CONTEXT.lock().resolve("/bin/busybox").is_ok() {
         "/bin/busybox"
     } else if FS_CONTEXT.lock().resolve("/musl/busybox").is_ok() {
@@ -361,9 +355,9 @@ fn main() {
     } else {
         init_runner
     };
-    let exit_code = if option_env!("INIT_SH") == Some("2026-init.sh") || option_env!("INIT_SH") == Some("vf2_2k1000.sh") {
-        let runner = if option_env!("INIT_SH") == Some("vf2_2k1000.sh") { busybox_path } else { init_runner };
-        warn!("Running {} init script via {}", option_env!("INIT_SH").unwrap_or(""), runner);
+    let exit_code = if init_sh_name() != "1.sh" {
+        let runner = if init_sh_name() == "3.sh" { busybox_path } else { init_runner };
+        warn!("Running {} init script via {}", init_sh_name(), runner);
         let args = [runner, "sh", "-c", init.as_str()]
             .map(|s| s.to_string())
             .to_vec();

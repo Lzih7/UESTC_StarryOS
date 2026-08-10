@@ -1,6 +1,7 @@
 use core::ffi::c_char;
+use core::sync::atomic::Ordering;
 
-use alloc::{string::ToString, vec::Vec};
+use alloc::{string::{String, ToString}, vec::Vec};
 use axerrno::{LinuxError, LinuxResult};
 use axfs_ng::FS_CONTEXT;
 use axfs_ng_vfs::NodePermission;
@@ -62,11 +63,20 @@ pub fn sys_execve(
         .iter()
         .map(|arg| arg.get_as_str().map(Into::into))
         .collect::<Result<Vec<_>, _>>()?;
-    let envs = nullable!(envp.get_as_null_terminated())?
+    let envs: Vec<String> = nullable!(envp.get_as_null_terminated())?
         .unwrap_or(&[])
         .iter()
         .map(|env| env.get_as_str().map(Into::into))
         .collect::<Result<Vec<_>, _>>()?;
+
+    // 解析 STARRY_PIN_CPU=N，钉住进程到指定 CPU
+    for env in &envs {
+        if let Some(val) = env.strip_prefix("STARRY_PIN_CPU=") {
+            if let Ok(cpu) = val.parse::<i32>() {
+                StarryTaskExt::of(&current()).process_data().cpu_pin.store(cpu, Ordering::Relaxed);
+            }
+        }
+    }
 
     let curr = current();
     let ext = StarryTaskExt::of(&curr);

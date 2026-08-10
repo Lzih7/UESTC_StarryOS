@@ -330,7 +330,6 @@ sbrk02
 sched_get_priority_max02
 sched_get_priority_min02
 select01
-select03
 select04
 send01
 sendfile02

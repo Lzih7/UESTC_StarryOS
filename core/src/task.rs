@@ -334,6 +334,9 @@ pub struct ProcessData {
     pub madvise_dodump_ranges: RwLock<Vec<(usize, usize)>>,
     /// 被 `MADV_WIPEONFORK` 标记的地址区间，元素为 [start, end)。
     pub wipe_on_fork_ranges: RwLock<Vec<(usize, usize)>>,
+    /// CPU pin：>=0 时进程及子线程只在该 CPU 上运行。
+    /// init 脚本通过 `STARRY_PIN_CPU=N` 环境变量控制。
+    pub cpu_pin: AtomicI32,
 }
 
 static CORE_PATTERN: RwLock<String> = RwLock::new(String::new());
@@ -384,6 +387,7 @@ impl ProcessData {
             madvise_dontdump_ranges: RwLock::new(Vec::new()),
             madvise_dodump_ranges: RwLock::new(Vec::new()),
             wipe_on_fork_ranges: RwLock::new(Vec::new()),
+            cpu_pin: AtomicI32::new(-1),
         }
     }
 

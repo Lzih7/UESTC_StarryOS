@@ -634,7 +634,7 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
             SimpleDir::new_maker(fs.clone(), Arc::new(fs_dir))
         });
 
-        // /proc/sys/vm/drop_caches — 释放可回收内存（init.sh 调用）
+        // /proc/sys/vm/drop_caches — 释放可回收内存（init 脚本调用）
         sys.add("vm", {
             let mut vm_dir = DirMapping::new();
             vm_dir.add(

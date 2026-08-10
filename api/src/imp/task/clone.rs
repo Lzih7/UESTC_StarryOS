@@ -7,7 +7,7 @@ use axhal::arch::{TrapFrame, UspaceContext};
 use axprocess::Pid;
 use axsignal::Signo;
 use axsync::Mutex;
-use axtask::{TaskExtProxy, current};
+use axtask::{AxCpuMask, TaskExtProxy, current};
 use bitflags::bitflags;
 use linux_raw_sys::general::*;
 use starry_core::{
@@ -104,8 +104,8 @@ pub fn sys_clone(
         flags, stack, current().id().as_u64());
 
     // 预判式回收：fork 频繁时主动释放 tmpfs 避免 OOM
-    // 2026-init.sh 预热了工具链到 tmpfs，不能 truncate
-    if option_env!("INIT_SH") != Some("2026-init.sh") {
+    // 2.sh（RUN_TYPE=2）预热了工具链到 tmpfs，不能 truncate
+    if option_env!("RUN_TYPE") != Some("2") {
         let n = FORK_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         if n % FORK_RECLAIM_INTERVAL == 0 {
             starry_core::vfs::reclaim_all_tmpfs();
@@ -316,6 +316,11 @@ pub fn sys_clone(
     add_thread_to_table(&thread);
     *new_task.task_ext_mut() = Some(unsafe { TaskExtProxy::from_impl(StarryTaskExt::new(thread)) });
     let task = axtask::spawn_task(new_task);
+    // 继承父进程的 CPU pin
+    let pin = ext.process_data().cpu_pin.load(Ordering::Relaxed);
+    if pin >= 0 {
+        task.set_cpumask(AxCpuMask::one_shot(pin as usize));
+    }
     StarryTaskExt::of(&task)
         .thread_data()
         .init_task(|| Arc::downgrade(&task));

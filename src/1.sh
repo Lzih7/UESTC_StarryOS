@@ -100,17 +100,7 @@ echo "pre-warming glibc pages"
 /glibc/busybox true 2>/dev/null || true
 echo "pre-warm done"
 
-# 中文注释：比赛环境默认开机就跑测试；当 `BOOT_MODE=shell` 时，
-# 这里只完成最基本的 rootfs/链接/环境准备，然后直接进入交互 shell。
-# 为了保证“不要关机”，用户即使在 shell 里执行 `exit`，这里也会自动再拉起一次。
-if [ "$BOOT_MODE" = "shell" ]; then
-    echo "#### BOOT_MODE=shell: skip all tests and enter interactive shell ####"
-    while true; do
-        /bin/sh
-        echo "#### shell exited, restarting ####"
-        sleep 1
-    done
-fi
+# 中文注释：默认开机即跑测试，跑完按脚本自身逻辑收尾。
 
 
 
@@ -235,7 +225,7 @@ run_one_netperf_suite() {
     cleanup_background_test_processes
 
     # 中文注释：这里也尽量贴近测试盘原始写法，直接复用 `netperf_testcode.sh`
-    # 的主体内容，不再把 5 个 case 展开到 `init.sh`。
+    # 的主体内容，不再把 5 个 case 展开到 `1.sh`。
     # 测试盘里的 musl/glibc 两份脚本本身已经会输出
     # `#### OS COMP TEST GROUP START/END netperf-musl/glibc ####`。
     #
@@ -401,13 +391,13 @@ run_other_tests() {
 
     cd /musl
     timeout 60 ./libctest_testcode.sh
-    timeout 60 ./libcbench_testcode.sh
+    STARRY_PIN_CPU=0 timeout 60 ./libcbench_testcode.sh
 
     cleanup_background_test_processes
 
     cd /glibc
     # timeout 60 ./libctest_testcode.sh
-    timeout 60 ./libcbench_testcode.sh
+    STARRY_PIN_CPU=0timeout 60 ./libcbench_testcode.sh
 
     cd /tmp
     ln -v -sf /musl/busybox busybox

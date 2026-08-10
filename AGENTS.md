@@ -88,8 +88,8 @@ When fixing a bug or adding a feature:
 
 ## Key Files
 
-- `src/main.rs` - kernel entry: mounts VFS, sets envs, embeds libgcc_s.so.1, caches ELFs, runs `init.sh`
-- `src/init.sh` - test entry script: LTP ~200 cases + other suites (busybox, lua, iozone, cyclictest, iperf, netperf, libc, lmbench)
+- `src/main.rs` - kernel entry: mounts VFS, sets envs, embeds libgcc_s.so.1, caches ELFs, runs the init script (`1.sh`/`2.sh`/`3.sh` by `RUN_TYPE`)
+- `src/1.sh` - test entry script: LTP ~200 cases + other suites (busybox, lua, iozone, cyclictest, iperf, netperf, libc, lmbench)
 - `src/syscall.rs` - syscall dispatcher (full list: fs, mm, task, signal, net, shm, time)
 - `src/entry.rs` - user app launcher (load ELF, create process/thread, spawn)
 - `src/mm.rs` - page fault handler with stack extension, SIGSEGV delivery
@@ -102,7 +102,7 @@ When fixing a bug or adding a feature:
 
 ## Testing Notes
 
-- Tests run through `src/init.sh`
+- Tests run through `src/1.sh`
 - `CASES="..."` selects specific LTP cases; `CASES=other` runs all non-LTP groups
 - Supported non-LTP selectors: `other`, `glibc-pthread_cancel`, `cyclictest-{glibc,musl}`, `iozone-{glibc,musl}`, `iperf-{glibc,musl}`, `lmbench-{glibc,musl}`, `netperf-{glibc,musl}`
 - Testcase source code is located in `auto-test/testsuits-for-oskernel-pre-2025/`
