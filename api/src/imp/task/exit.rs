@@ -80,35 +80,7 @@ pub fn do_exit(exit_code: i32, group_exit: bool) -> ! {
         debug!("exit robust list failed: {:?}", err);
     }
 
-    let is_last = thread.exit(exit_code);
-    if !is_last {
-        warn!(
-            "[THREAD_EXIT] pid={} tid={} code={} clear_child_tid={:#x}",
-            process.pid(),
-            curr.id().as_u64(),
-            exit_code,
-            clear_child_tid_addr
-        );
-        axtask::yield_now();
-    }
-
-    // group_exit 时先杀其他线程，确保它们在地址空间被 unmap 前退出。
-    // 多核下如果在 unmap 后才发 SIGKILL，其他线程还在用户空间跑
-    // (如 glibc _dl_fini)，会因代码段被 unmap 而 page fault / 断言失败。
-    if group_exit && !process.is_group_exited() {
-        process.group_exit();
-        let sig = SignalInfo::new(Signo::SIGKILL, SI_KERNEL as _);
-        for thr in process.threads() {
-            let _ = send_signal_thread(&thr, sig.clone());
-        }
-        if let Some(data) = process.data::<ProcessData>() {
-            data.wake_private_futex_waiters();
-        }
-    }
-
-    // 只有最后一个退出的线程才执行地址空间清理和进程退出，
-    // 避免在其他线程还在使用地址空间时 unmap 导致 page fault。
-    if is_last {
+    if thread.exit(exit_code) || group_exit {
         // 中文注释：`ProcessData.scope` 会跟着 zombie 进程一起存活到父进程 wait/reap，
         // 如果这里不主动把作用域里的 fd 表清空，像 `iperf3 -s -D` 这种 daemon
         // 即使已经被 `kill -9`，监听 socket 也会因为 `Arc<dyn FileLike>` 还挂在
@@ -182,6 +154,19 @@ pub fn do_exit(exit_code: i32, group_exit: bool) -> ! {
 
         clear_proc_shm(process.pid());
         clear_process_file_mappings(process.pid());
+    }
+    if group_exit && !process.is_group_exited() {
+        process.group_exit();
+        let sig = SignalInfo::new(Signo::SIGKILL, SI_KERNEL as _);
+        for thr in process.threads() {
+            let _ = send_signal_thread(&thr, sig.clone());
+        }
+        if let Some(data) = process.data::<ProcessData>() {
+            // 中文注释：glibc 的 `pthread_cond_wait()` 最终会睡在 futex 上。
+            // `exit_group()` 只投递 `SIGKILL` 还不够，阻塞线程可能永远醒不过来，
+            // 这里补一次显式唤醒，让它们回到内核路径后尽快观察到组退出。
+            data.wake_private_futex_waiters();
+        }
     }
     axtask::exit(exit_code)
 }
