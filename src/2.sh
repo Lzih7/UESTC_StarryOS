@@ -111,17 +111,17 @@ if [ -f "$BUILDSTORM_SCRIPT" ]; then
     echo "==== stripped buildstorm env overrides ===="
 fi
 
-CAGENT_SCRIPT="/glibc/cagent_testcode.sh"
-if [ -f "$CAGENT_SCRIPT" ]; then
-    /musl/bin/sed -i \
-        -e '/^LAUNCH_STAGGER=/d' \
-        -e '/^TEST_PIDS=\[\]$/a\
-LAUNCH_STAGGER=${LAUNCH_STAGGER:-0.02}' \
-        -e 's/^    TEST_PIDS+=(\$!)$/    TEST_PIDS+=(\$!)\
-    sleep "$LAUNCH_STAGGER"/' \
-        "$CAGENT_SCRIPT"
-    echo "==== patched cagent launch stagger ===="
-fi
+# CAGENT_SCRIPT="/glibc/cagent_testcode.sh"
+# if [ -f "$CAGENT_SCRIPT" ]; then
+#     /musl/bin/sed -i \
+#         -e '/^LAUNCH_STAGGER=/d' \
+#         -e '/^TEST_PIDS=\[\]$/a\
+# LAUNCH_STAGGER=${LAUNCH_STAGGER:-0.02}' \
+#         -e 's/^    TEST_PIDS+=(\$!)$/    TEST_PIDS+=(\$!)\
+#     sleep "$LAUNCH_STAGGER"/' \
+#         "$CAGENT_SCRIPT"
+#     echo "==== patched cagent launch stagger ===="
+# fi
 
 echo 'nameserver 10.0.2.3' > /etc/resolv.conf
 echo '127.0.0.1 localhost' > /etc/hosts
