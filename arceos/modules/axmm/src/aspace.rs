@@ -1,13 +1,13 @@
 use core::fmt;
 
-use alloc::sync::Arc;
+use alloc::{format, string::String, sync::Arc};
 use axerrno::{AxError, AxResult, ax_err};
 use axhal::mem::phys_to_virt;
 use axhal::paging::{MappingFlags, PageSize, PageTable, PagingError};
 use memory_addr::{MemoryAddr, PhysAddr, VirtAddr, VirtAddrRange, is_aligned};
 use memory_set::{MemoryArea, MemorySet};
 
-use crate::backend::{Backend, SharedPages};
+use crate::backend::{Backend, FilePageProvider, SharedPages};
 use crate::mapping_err_to_ax_err;
 use crate::page_iter_wrapper::{PAGE_SIZE_4K, PageIterWrapper};
 
@@ -293,6 +293,63 @@ impl AddrSpace {
         Ok(result)
     }
 
+    /// Add a new file-backed page-cache mapping (read-only, demand-paged,
+    /// shared across address spaces that share the same `provider`).
+    ///
+    /// `provider` supplies physical frames from a file page cache. `file_offset`
+    /// is the byte offset within the backing file that corresponds to `start`.
+    /// Pages are mapped read-only on first access (page fault); the frames come
+    /// from the provider and are not freed on unmap.
+    pub fn map_filecache(
+        &mut self,
+        start: VirtAddr,
+        size: usize,
+        flags: MappingFlags,
+        provider: Arc<dyn FilePageProvider>,
+        file_offset: usize,
+        align: PageSize,
+        debug_name: Option<Arc<str>>,
+    ) -> AxResult {
+        self.validate_region(start, size, align)?;
+        let area = MemoryArea::new(
+            start,
+            size,
+            flags,
+            Backend::new_filecache(provider, start, file_offset, align, debug_name),
+        );
+        self.areas
+            .map(area, &mut self.pt, false)
+            .map_err(mapping_err_to_ax_err)?;
+        Ok(())
+    }
+
+    /// Add a new writable shared file-backed page-cache mapping.
+    ///
+    /// Unlike `map_filecache`, pages from `provider` keep the area's writable
+    /// permissions so updates land in the shared cache frame itself.
+    pub fn map_filecache_shared(
+        &mut self,
+        start: VirtAddr,
+        size: usize,
+        flags: MappingFlags,
+        provider: Arc<dyn FilePageProvider>,
+        file_offset: usize,
+        align: PageSize,
+        debug_name: Option<Arc<str>>,
+    ) -> AxResult {
+        self.validate_region(start, size, align)?;
+        let area = MemoryArea::new(
+            start,
+            size,
+            flags,
+            Backend::new_filecache_shared(provider, start, file_offset, align, debug_name),
+        );
+        self.areas
+            .map(area, &mut self.pt, false)
+            .map_err(mapping_err_to_ax_err)?;
+        Ok(())
+    }
+
     /// Ensures that the specified virtual memory region is fully mapped.
     ///
     /// This function walks through the given virtual address range and attempts to ensure
@@ -336,48 +393,49 @@ impl AddrSpace {
             }
 
             let backend = area.backend();
-            if let Backend::Alloc { populate, align, .. } = *backend {
-                for addr in PageIterWrapper::new(
-                    start.align_down(align),
-                    end.align_up(align).min(area.end()),
-                    align,
-                )
-                .unwrap()
-                {
-                    match self.pt.query(addr) {
-                        #[allow(unused_variables)]
-                        Ok((paddr, flags, page_size)) => {
-                            #[cfg(feature = "cow")]
-                            {
-                                // if the page is already mapped and write intentions, try cow.
-                                if flags.contains(MappingFlags::WRITE) {
-                                    continue;
-                                } else if _access_flags.contains(MappingFlags::WRITE)
-                                    && !Self::handle_cow_fault(
-                                        addr,
-                                        paddr,
-                                        area.flags() | MappingFlags::WRITE,
-                                        page_size,
-                                        &mut self.pt,
-                                    )
-                                {
-                                    return Err(AxError::NoMemory);
-                                }
-                            }
-                        }
-                        // If the page is not mapped, try map it.
-                        Err(PagingError::NotMapped) => {
-                            if !populate {
-                                if !backend.handle_page_fault(addr, area.flags(), &mut self.pt) {
-                                    return Err(AxError::NoMemory);
-                                }
-                            } else {
-                                return Err(AxError::BadAddress);
-                            }
-                        }
-                        Err(_) => return Err(AxError::BadAddress),
-                    };
+            let (populate, align) = match *backend {
+                Backend::Alloc { populate, align, .. } => (populate, align),
+                Backend::FileCache { align, .. } | Backend::FileCacheShared { align, .. } => {
+                    (false, align)
                 }
+                _ => continue,
+            };
+
+            for addr in PageIterWrapper::new(
+                start.align_down(align),
+                end.align_up(align).min(area.end()),
+                align,
+            )
+            .unwrap()
+            {
+                match self.pt.query(addr) {
+                    #[allow(unused_variables)]
+                    Ok((paddr, flags, page_size)) => {
+                        #[cfg(feature = "cow")]
+                        {
+                            if !flags.contains(MappingFlags::WRITE)
+                                && _access_flags.contains(MappingFlags::WRITE)
+                                && !Self::handle_cow_fault(
+                                    addr, paddr,
+                                    area.flags() | MappingFlags::WRITE,
+                                    page_size, &mut self.pt,
+                                )
+                            {
+                                return Err(AxError::NoMemory);
+                            }
+                        }
+                    }
+                    Err(PagingError::NotMapped) => {
+                        if !populate {
+                            if !backend.handle_page_fault(addr, area.flags(), &mut self.pt) {
+                                return Err(AxError::NoMemory);
+                            }
+                        } else {
+                            return Err(AxError::BadAddress);
+                        }
+                    }
+                    Err(_) => return Err(AxError::BadAddress),
+                };
             }
             start = area.end();
             assert!(start.is_aligned(PageSize::Size4K));
@@ -412,6 +470,7 @@ impl AddrSpace {
                     align,
                 } => align,
                 Backend::Shared { ref pages } => pages.align,
+                Backend::FileCache { align, .. } | Backend::FileCacheShared { align, .. } => align,
             };
 
             let unmap_start = start.max(area.start());
@@ -553,16 +612,15 @@ impl AddrSpace {
             }
 
             // This area overlaps with the memory region
-            if !area.flags().contains(access_flags) {
-                return false;
+            if area.flags().contains(access_flags) {
+                range.start = area.end();
+                if range.is_empty() {
+                    return true;
+                }
             }
-
-            range.start = area.end();
-            if range.is_empty() {
-                return true;
-            }
+            // 如果当前 VMA flags 不满足，保持 range.start 不变，
+            // 继续检查后续 VMA（重叠 VMA 的允许语义）
         }
-
         false
     }
 
@@ -606,7 +664,12 @@ impl AddrSpace {
             }
             if !orig_flags.contains(access_flags) {
                 // VMA 权限不足（如 mmap PROT_NONE），直接绕过，走 alloc 分配
-                warn!("[PF_PERM_FIX] vaddr={:#x} orig_flags={:?} needs={:?} bypass perm check", vaddr, orig_flags, access_flags);
+                debug!(
+                    "[PF_PERM_FIX] vaddr={:#x} orig_flags={:?} needs={:?} bypass perm check",
+                    vaddr,
+                    orig_flags,
+                    access_flags
+                );
                 return area.backend().handle_page_fault(vaddr, orig_flags | access_flags, &mut self.pt);
             }
             let ok = area.backend().handle_page_fault(vaddr, orig_flags, &mut self.pt);
@@ -620,32 +683,30 @@ impl AddrSpace {
         // 所以走 PT 直接映射，避免 NULL 读触发 SIGSEGV 杀死进程。
         // 仅 RISC-V：agent_lite 二进制存在空指针读 bug，零页可兜底。
         if vaddr.as_usize() < PAGE_SIZE_4K && !access_flags.contains(MappingFlags::EXECUTE) {
+            // 页 0 的零页兜底统一映射成可读写，避免先 READ 后 WRITE
+            // 命中同一页时因为首个 fault 只给了只读权限而再次缺页。
+            let map_flags = MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER;
             if let Some(frame) = alloc_frame(false, PageSize::Size4K) {
                 unsafe {
                     core::ptr::write_bytes(
                         phys_to_virt(frame).as_mut_ptr(),
                         0,
-                        PageSize::Size4K as usize,
+                        PAGE_SIZE_4K,
                     );
                 }
-                let start = vaddr.align_down_4k();
                 match self.pt.map(
-                    start,
+                    vaddr.align_down_4k(),
                     frame,
                     PageSize::Size4K,
-                    MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER,
+                    map_flags,
                 ) {
-                    Ok(_) => {
-                        warn!("[AUTO_VMA] zero-page mapped at 0x0, fault at {:#x}", vaddr);
-                        axhal::arch::flush_tlb(Some(start));
+                    Ok(tlb) => {
+                        tlb.flush();
                         return true;
                     }
                     Err(_) => {
-                        // 映射已存在（前次缺页已建 PTE 但 TLB 未刷新）
                         dealloc_frame(frame, PageSize::Size4K);
-                        axhal::arch::flush_tlb(Some(start));
-                        warn!("[AUTO_VMA] zero-page already mapped, tlb flushed");
-                        return true;
+                        return false;
                     }
                 }
             }
@@ -668,7 +729,6 @@ impl AddrSpace {
                 let orig_flags = area.flags();
                 return area.backend().handle_page_fault(vaddr, orig_flags, &mut self.pt);
             }
-            debug!("[AUTO_VMA] VMA created but find failed at {:#x}", vaddr);
         } else {
             debug!("[AUTO_VMA] map_alloc failed at {:#x}", vaddr);
         }
@@ -725,13 +785,25 @@ impl AddrSpace {
                 .map_err(mapping_err_to_ax_err)?;
 
             let align = match area.backend() {
-                Backend::Alloc { align, .. } => *align,
-                // Linear-backed regions are usually allocated by the kernel and are shared
-                Backend::Linear { .. } | Backend::Shared { .. } => continue,
+                // FileCache must go through the per-page COW loop below, NOT be
+                // skipped: ld.so relocates .so data/got segments by writing them,
+                // which COWs those pages into *private* frames in the parent. If we
+                // skipped FileCache on fork, the child would re-fault from the page
+                // cache and get the UNRELOCATED file data (GOTs/pointers == 0) → the
+                // child crashes (NULL deref) before it can execve. Sharing the parent's
+                // currently-mapped pages (cache-shared or COW-private alike) preserves
+                // the relocations; still-lazy pages stay lazy and re-fault from cache.
+                  Backend::Alloc { align, .. } | Backend::FileCache { align, .. } => *align,
+                // Linear-backed regions are usually allocated by the kernel and are shared.
+                  Backend::Linear { .. } | Backend::Shared { .. } | Backend::FileCacheShared { .. } => continue,
             };
 
             #[cfg(feature = "cow")]
+            let writable_area = area.flags().contains(MappingFlags::WRITE);
+            #[cfg(feature = "cow")]
             let cow_flags = area.flags() - MappingFlags::WRITE;
+            #[cfg(feature = "cow")]
+            let mut needs_parent_tlb_sync = false;
 
             for vaddr in PageIterWrapper::new(area.start(), area.end(), align)
                 .expect("Failed to create page iterator")
@@ -775,15 +847,25 @@ impl AddrSpace {
                         #[cfg(feature = "cow")]
                         {
                             frame_table().inc_ref(paddr);
-
-                            self.pt
-                                .protect(vaddr, cow_flags)
-                                .map(|(_, tlb)| tlb.flush())
-                                .expect("protect failed");
+                            if writable_area {
+                                // Only writable mappings need parent-side COW
+                                // permission downgrades. Batch the TLB shootdown
+                                // once per area instead of once per page.
+                                self.pt
+                                    .protect(vaddr, cow_flags)
+                                    .map(|(_, tlb)| tlb.ignore())
+                                    .expect("protect failed");
+                                needs_parent_tlb_sync = true;
+                            }
                             new_aspace
                                 .pt
-                                .map(vaddr, paddr, page_size, cow_flags)
-                                .map(|tlb| tlb.flush())
+                                .map(
+                                    vaddr,
+                                    paddr,
+                                    page_size,
+                                    if writable_area { cow_flags } else { area.flags() },
+                                )
+                                .map(|tlb| tlb.ignore())
                                 .expect("map failed");
 
                             continue;
@@ -793,6 +875,13 @@ impl AddrSpace {
                     Err(PagingError::NotMapped) => continue,
                     Err(_) => return Err(AxError::BadAddress),
                 };
+            }
+            #[cfg(any(
+                all(feature = "cow", target_arch = "riscv64"),
+                all(feature = "cow", target_arch = "loongarch64")
+            ))]
+            if needs_parent_tlb_sync {
+                axhal::arch::shootdown_tlb_range(area.start(), area.size());
             }
         }
         Ok(new_aspace)
@@ -826,14 +915,17 @@ impl AddrSpace {
             0 => unreachable!(),
             // There is only one AddrSpace reference to the page,
             // so there is no need to copy it.
-            1 => pt.protect(vaddr, flags).map(|(_, tlb)| {
-                tlb.flush();
-                #[cfg(target_arch = "riscv64")]
-                axhal::arch::shootdown_tlb(vaddr);
-            }).is_ok(),
+            1 => {
+                pt.protect(vaddr, flags).map(|(_, tlb)| {
+                    tlb.flush();
+                      #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+                    axhal::arch::shootdown_tlb(vaddr);
+                }).is_ok()
+            },
             // Allocates the new page and copies the contents of the original page,
             // remapping the virtual address to the physical address of the new page.
-            2.. => match alloc_frame(false, align) {
+            2.. => {
+                match alloc_frame(false, align) {
                 Some(new_frame) => {
                     unsafe {
                         core::ptr::copy_nonoverlapping(
@@ -842,24 +934,40 @@ impl AddrSpace {
                             align.into(),
                         )
                     };
-
                     dealloc_frame(paddr, align);
-
                     pt.remap(vaddr, new_frame, flags)
                         .map(|(_, tlb)| {
                             tlb.flush();
-                            #[cfg(target_arch = "riscv64")]
+                              #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
                             axhal::arch::shootdown_tlb(vaddr);
                         })
                         .is_ok()
                 }
                 None => false,
+            }
             },
         }
     }
 
     pub fn find_area(&self, vaddr: VirtAddr) -> Option<&MemoryArea<Backend>> {
         self.areas.find(vaddr)
+    }
+
+    pub fn describe_vaddr(&self, vaddr: VirtAddr) -> Option<String> {
+        let area = self.find_area(vaddr)?;
+        let mut desc = format!(
+            "[{:#x}, {:#x}) flags={:?} backend={} off={:#x}",
+            area.start().as_usize(),
+            area.end().as_usize(),
+            area.flags(),
+            area.backend().debug_kind(),
+            vaddr.as_usize().saturating_sub(area.start().as_usize()),
+        );
+        if let Some(name) = area.backend().debug_name() {
+            desc.push_str(" file=");
+            desc.push_str(name);
+        }
+        Some(desc)
     }
 }
 

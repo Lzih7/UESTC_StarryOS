@@ -349,6 +349,13 @@ fn handle_syscall_impl(tf: &mut TrapFrame, sysno: Sysno) -> LinuxResult<isize> {
             tf.arg5() as _,
         ),
         Sysno::munmap => sys_munmap(tf.arg0(), tf.arg1() as _),
+        Sysno::mremap => sys_mremap(
+            tf.arg0(),
+            tf.arg1() as _,
+            tf.arg2() as _,
+            tf.arg3() as _,
+            tf.arg4(),
+        ),
         Sysno::mprotect => sys_mprotect(tf.arg0(), tf.arg1() as _, tf.arg2() as _),
         Sysno::mlock => sys_mlock(tf.arg0(), tf.arg1() as _),
         Sysno::munlock => sys_munlock(tf.arg0(), tf.arg1() as _),

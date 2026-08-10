@@ -483,6 +483,11 @@ int ext4_dir_find_entry(struct ext4_dir_search_result *result,
 	uint64_t inode_size = ext4_inode_get_size(sb, parent->inode);
 	uint32_t total_blocks = (uint32_t)(inode_size / block_size);
 
+	/* [诊断] 记录目录查找 */
+	if (name_len >= 3 && memcmp(name, "bit", 3) == 0)
+		printf("FIND_ENTRY name=%.*s inode_size=%llu total_blocks=%u\n",
+		       (int)name_len, name, (unsigned long long)inode_size, total_blocks);
+
 	/* Walk through all data blocks */
 	for (iblock = 0; iblock < total_blocks; ++iblock) {
 		/* Load block address */
@@ -663,8 +668,8 @@ int ext4_dir_find_in_block(struct ext4_block *block, struct ext4_sblock *sb,
 
 	/* Walk through the block and check entries */
 	while ((uint8_t *)de < addr_limit) {
-		/* Termination condition */
-		if ((uint8_t *)de + name_len > addr_limit)
+		/* 检查 entry header (最小 8 字节) 是否完整，而不是 name_len */
+		if ((uint8_t *)de + 8 > addr_limit)
 			break;
 
 		/* Valid entry - check it */

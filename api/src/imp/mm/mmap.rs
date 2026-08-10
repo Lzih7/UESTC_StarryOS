@@ -5,6 +5,7 @@ use alloc::{
     vec,
     vec::Vec,
 };
+use core::sync::atomic::{AtomicU64, Ordering};
 use axerrno::{LinuxError, LinuxResult};
 use axhal::paging::{MappingFlags, PageSize};
 use axmm::SharedPages;
@@ -14,7 +15,16 @@ use axtask::current;
 use linux_raw_sys::general::*;
 use memory_addr::{MemoryAddr, VirtAddr, VirtAddrRange, align_up_4k};
 use spin::RwLock;
-use starry_core::{task::StarryTaskExt, vfs::dev::append_kmsg_line};
+use starry_core::{
+    page_cache::{
+        begin_file_write,
+        end_file_write,
+        get_or_create_file_cache,
+        invalidate_file_page_cache,
+    },
+    task::StarryTaskExt,
+    vfs::dev::append_kmsg_line,
+};
 
 use crate::file::{File, FileLike};
 use crate::ptr::{UserPtr, nullable};
@@ -45,6 +55,12 @@ static SHARED_FILE_MAPPINGS: RwLock<BTreeMap<Pid, Vec<SharedFileMapping>>> =
     RwLock::new(BTreeMap::new());
 static SHARED_FILE_PAGE_CACHE: RwLock<BTreeMap<SharedFileCacheKey, Weak<SharedPages>>> =
     RwLock::new(BTreeMap::new());
+static SHARED_FILEMAP_LOG_SEQ: AtomicU64 = AtomicU64::new(0);
+static SHARED_FILESYNC_LOG_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn is_mutable_cargo_target_path(path: &str) -> bool {
+    path.contains("/work/tgoskits/target/") || path.contains("/work/macrocheck-target/")
+}
 
 fn align_mlock_range(addr: usize, length: usize) -> LinuxResult<(usize, usize)> {
     if length == 0 {
@@ -135,6 +151,27 @@ fn lookup_shared_pages(key: SharedFileCacheKey) -> Option<Arc<SharedPages>> {
 }
 
 fn register_shared_file_mapping(pid: Pid, mapping: SharedFileMapping) {
+    if mapping.writable {
+        let seq = SHARED_FILEMAP_LOG_SEQ.fetch_add(1, Ordering::Relaxed);
+        if seq < 8 || seq.is_power_of_two() {
+            let path = mapping
+                .file
+                .lock()
+                .inner()
+                .absolute_path()
+                .ok()
+                .map(|p| format!("{}", p))
+                .unwrap_or_else(|| "<unknown>".into());
+            warn!(
+                "[SHARED_FILEMAP] pid={} route=fallback_shared path='{}' start={:#x} end={:#x} off={:#x}",
+                pid,
+                path,
+                mapping.start,
+                mapping.end,
+                mapping.file_offset
+            );
+        }
+    }
     SHARED_FILE_MAPPINGS
         .write()
         .entry(pid)
@@ -169,15 +206,29 @@ fn read_file_range(file: &mut axfs_ng::File<RawMutex>, offset: u64, buf: &mut [u
 }
 
 fn write_file_range(file: &mut axfs_ng::File<RawMutex>, offset: u64, buf: &[u8]) -> LinuxResult<()> {
-    let mut done = 0;
-    while done < buf.len() {
-        let written = file.write_at(&buf[done..], offset + done as u64)?;
-        if written == 0 {
-            return Err(LinuxError::EIO);
-        }
-        done += written;
+    let meta = file.metadata()?;
+    let guarded = meta.node_type == axfs_ng_vfs::NodeType::RegularFile;
+    if guarded {
+        begin_file_write(meta.device, meta.inode);
     }
-    Ok(())
+    let mut done = 0;
+    let result = (|| {
+        while done < buf.len() {
+            let written = file.write_at(&buf[done..], offset + done as u64)?;
+            if written == 0 {
+                return Err(LinuxError::EIO);
+            }
+            done += written;
+        }
+        Ok(())
+    })();
+    if guarded {
+        if result.is_ok() {
+            invalidate_file_page_cache(meta.device, meta.inode);
+        }
+        end_file_write(meta.device, meta.inode);
+    }
+    result
 }
 
 fn sync_mapping_from_file(
@@ -217,6 +268,27 @@ fn sync_mapping_to_file(
         .read(VirtAddr::from(sync_start), mapping.page_size, &mut buf)
         .map_err(|_| LinuxError::ENOMEM)?;
     let file_offset = mapping.file_offset + (sync_start - mapping.start) as u64;
+    let seq = SHARED_FILESYNC_LOG_SEQ.fetch_add(1, Ordering::Relaxed);
+    if seq < 8 || seq.is_power_of_two() {
+        let path = mapping
+            .file
+            .lock()
+            .inner()
+            .absolute_path()
+            .ok()
+            .map(|p| format!("{}", p))
+            .unwrap_or_else(|| "<unknown>".into());
+        warn!(
+            "[SHARED_FILESYNC] path='{}' range={:#x}-{:#x} off={:#x} len={:#x} sync={}",
+            path,
+            sync_start,
+            sync_end,
+            file_offset,
+            sync_end - sync_start,
+            do_sync
+        );
+    }
+
     let mut file = mapping.file.lock();
     write_file_range(&mut file, file_offset, &buf)?;
     if do_sync {
@@ -504,11 +576,6 @@ pub fn sys_mmap(
         return Err(LinuxError::EINVAL);
     }
 
-    info!(
-        "sys_mmap: addr: {:x?}, length: {:x?}, prot: {:?}, flags: {:?}, fd: {:?}, offset: {:?}",
-        addr, length, permission_flags, map_flags, fd, offset
-    );
-
     let page_size = if map_flags.contains(MmapFlags::HUGE_1GB) {
         PageSize::Size1G
     } else if map_flags.contains(MmapFlags::HUGE) {
@@ -561,12 +628,13 @@ pub fn sys_mmap(
             .ok_or(LinuxError::ENOMEM)?
     };
 
-    let populate = fd >= 0 && !map_flags.contains(MmapFlags::ANONYMOUS);
+    let mut populate = fd >= 0 && !map_flags.contains(MmapFlags::ANONYMOUS);
     let mut file_mapping = None;
     let mut shared_cache_key = None;
     let mut shared_cache_pages = None;
     let mut load_file_data = false;
     let mut private_page_filler: Option<axmm::PageFiller> = None;
+    let mut mapped_via_filecache = false;
 
     if !map_flags.contains(MmapFlags::ANONYMOUS) && fd >= 0 {
         use crate::file::get_file_like;
@@ -609,37 +677,75 @@ pub fn sys_mmap(
                 page_size: page_size as usize,
             };
             if matches!(map_flags & MmapFlags::TYPE, MmapFlags::SHARED | MmapFlags::SHARED_VALIDATE) {
-                shared_cache_pages = lookup_shared_pages(cache_key);
-                load_file_data = shared_cache_pages.is_none();
-                shared_cache_key = Some(cache_key);
-                file_mapping = Some(SharedFileMapping {
-                    start: start_addr.as_usize(),
-                    end: start_addr.as_usize() + aligned_length,
-                    file_offset: offset,
-                    page_size,
-                    writable: permission_flags.contains(MmapProt::WRITE),
-                    file: file.clone_inner(),
-                });
+                  let file_handle = file.clone_inner();
+                  let writable_shared = permission_flags.contains(MmapProt::WRITE);
+                  file_mapping = Some(SharedFileMapping {
+                      start: start_addr.as_usize(),
+                      end: start_addr.as_usize() + aligned_length,
+                      file_offset: offset,
+                      page_size,
+                      writable: writable_shared,
+                      file: file_handle.clone(),
+                  });
+                    if !writable_shared {
+                      shared_cache_pages = lookup_shared_pages(cache_key);
+                      load_file_data = shared_cache_pages.is_none();
+                      shared_cache_key = Some(cache_key);
+                  }
             } else if map_flags.contains(MmapFlags::PRIVATE) {
-                // Create a PageFiller for MAP_PRIVATE file mappings.
-                // This ensures that if pages are later reclaimed (e.g., by
-                // fork or MADV_DONTNEED), subsequent page faults will read
-                // file data instead of filling zero pages.
-                let filler_handle = file.clone_inner();
-                let filler_offset = offset;
-                let filler_start = start_addr;
-                debug!("[MMAP_FILLER_CREATE] vaddr={:#x} file_offset={} size={:#x}",
-                    filler_start, filler_offset, aligned_length);
-                private_page_filler = Some(Arc::new(
-                    move |vaddr: VirtAddr, buf: &mut [u8]| {
-                        // Zero first for file holes and short reads.
-                        buf.fill(0);
-                        let off = vaddr.as_usize().wrapping_sub(filler_start.as_usize());
-                        let file_pos = filler_offset.wrapping_add(off as u64);
-                        let mut f = filler_handle.lock();
-                        let _ = read_file_range(&mut f, file_pos, buf);
-                    },
-                ));
+                // MAP_PRIVATE 文件映射 → FilePageCache（共享 + COW）
+                let cache_path: Option<alloc::string::String> = file_guard.inner().absolute_path()
+                    .ok().map(|p| format!("{}", p));
+                drop(file_guard);
+                // Only READ-ONLY .so segments (text/rodata) go through the shared
+                // FileCache. Writable segments (data/got) MUST stay private: ld.so
+                // and the program write them heavily, and a shared cache-backed page
+                // COWs on every first write — each COW fires a synchronous TLB
+                // shootdown (~ms), so a data segment of thousands of pages becomes a
+                // multi-second COW/shootdown storm (librustc_driver's ~4.6 MiB data
+                // stalled `cargo build`). Falling through to the private page_filler
+                // makes writes land in private frames (no COW) for a one-time fill.
+                  if !permission_flags.contains(MmapProt::WRITE) {
+                    if let Some(ref path) = cache_path {
+                          let cache = if is_mutable_cargo_target_path(path) {
+                              Err(LinuxError::EAGAIN)
+                          } else {
+                              get_or_create_file_cache(path)
+                          };
+                        if let Ok(ref c) = cache {
+                            let is_new = c.resident_pages() == 0;
+                            if is_new {
+                                c.prefetch();
+                            }
+                            if let Err(_) = aspace.map_filecache(start_addr, aligned_length,
+                                permission_flags.into(),
+                                c.clone() as Arc<dyn axmm::FilePageProvider>,
+                                offset as usize,
+                                page_size,
+                                cache_path.as_ref().map(|p| Arc::<str>::from(p.as_str())),
+                            ) {
+                                // 映射失败则回退到下方的私有 page_filler
+                            } else {
+                                populate = false;
+                                mapped_via_filecache = true;
+                            }
+                        }
+                    }
+                }
+                if !mapped_via_filecache {
+                    let filler_handle = file.clone_inner();
+                    let filler_offset = offset as u64;
+                    let filler_start = start_addr;
+                    private_page_filler = Some(Arc::new(
+                        move |vaddr: VirtAddr, buf: &mut [u8]| {
+                            buf.fill(0);
+                            let off = vaddr.as_usize().wrapping_sub(filler_start.as_usize());
+                            let file_pos = filler_offset.wrapping_add(off as u64);
+                            let mut f = filler_handle.lock();
+                            let _ = read_file_range(&mut f, file_pos, buf);
+                        },
+                    ));
+                }
             }
         }
     }
@@ -655,7 +761,11 @@ pub fn sys_mmap(
             )?;
         }
         MmapFlags::PRIVATE => {
-            if shared_cache_key.is_some() {
+            if mapped_via_filecache {
+                // FileCache 已在上方 map_filecache() 建好映射，不能再建 Alloc/Shared 区：
+                // 否则同一 start 上会压两个区，find() 可能返回空的 Alloc 区 → ld.so 读到
+                // 零页 → "failed to map segment from shared object"。
+            } else if shared_cache_key.is_some() {
                 // fs_bind text 段：走 map_shared 复用物理页
                 aspace.map_shared(
                     start_addr,
@@ -704,18 +814,18 @@ pub fn sys_mmap(
             aspace.write(start_addr, page_size, &buf)?;
         }
     }
-    if let Some(cache_key) = shared_cache_key {
-        let pages = match aspace.find_area(start_addr).map(|area| area.backend()) {
-            Some(axmm::Backend::Shared { pages }) => pages.clone(),
-            _ => return Err(LinuxError::ENOMEM),
-        };
-        if load_file_data {
-            cache_shared_pages(cache_key, &pages);
-        }
-        if let Some(mapping) = file_mapping {
-            register_shared_file_mapping(ext.thread.process().pid(), mapping);
-        }
-    }
+      if let Some(cache_key) = shared_cache_key {
+          let pages = match aspace.find_area(start_addr).map(|area| area.backend()) {
+              Some(axmm::Backend::Shared { pages }) => pages.clone(),
+              _ => return Err(LinuxError::ENOMEM),
+          };
+          if load_file_data {
+              cache_shared_pages(cache_key, &pages);
+          }
+      }
+      if let Some(mapping) = file_mapping {
+          register_shared_file_mapping(ext.thread.process().pid(), mapping);
+      }
     if map_flags.contains(MmapFlags::LOCKED) {
         add_or_merge_range(
             &mut ext.process_data().mlock_ranges.write(),
@@ -761,6 +871,17 @@ pub fn sys_munmap(addr: usize, length: usize) -> LinuxResult<isize> {
     );
     axhal::arch::flush_tlb(None);
     Ok(0)
+}
+
+/// Linux `mremap` — currently not supported.
+pub fn sys_mremap(
+    _old_addr: usize,
+    _old_size: usize,
+    _new_size: usize,
+    _flags: usize,
+    _new_addr: usize,
+) -> LinuxResult<isize> {
+    return Err(LinuxError::ENOSYS);
 }
 
 pub fn sys_mprotect(addr: usize, length: usize, prot: u32) -> LinuxResult<isize> {

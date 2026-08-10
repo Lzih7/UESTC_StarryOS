@@ -18,6 +18,7 @@ fn check_region(start: VirtAddr, layout: Layout, access_flags: MappingFlags) -> 
     let range =
         VirtAddrRange::try_from_start_size(start, layout.size()).ok_or(LinuxError::EFAULT)?;
     if !aspace.check_region_access(range, access_flags) {
+        debug!("[CK_REGION] fail start={:#x} size={:#x} need={:?}", start, layout.size(), access_flags);
         return Err(LinuxError::EFAULT);
     }
 

@@ -5,7 +5,10 @@ use core::{
     time::Duration,
 };
 
-use alloc::{ffi::CString, sync::Arc};
+use alloc::{
+    ffi::CString,
+    sync::Arc,
+};
 use axerrno::{LinuxError, LinuxResult};
 use axfs_ng::FS_CONTEXT;
 use axfs_ng_vfs::{DeviceId, Metadata, MetadataUpdate, NodePermission, NodeType, path::Path};
@@ -21,6 +24,7 @@ use linux_raw_sys::{
     ioctl::{BLKGETSIZE, BLKGETSIZE64, BLKRAGET, BLKRASET, BLKROGET, BLKROSET},
     loop_device::{LOOP_CLR_FD, LOOP_GET_STATUS, LOOP_SET_FD, LOOP_SET_STATUS},
 };
+use starry_core::page_cache::invalidate_file_page_cache;
 use starry_core::{
     task::{StarryTaskExt, current, current_umask},
     vfs::dev,
@@ -708,7 +712,7 @@ pub fn sys_unlinkat(dirfd: i32, path: UserConstPtr<c_char>, flags: usize) -> Lin
         return Ok(0);
     }
 
-    with_fs(dirfd, |fs| {
+    let result = with_fs(dirfd, |fs| {
         let entry = fs.resolve_no_follow(Path::new(path))?;
 
         if remove_dir {
@@ -741,8 +745,12 @@ pub fn sys_unlinkat(dirfd: i32, path: UserConstPtr<c_char>, flags: usize) -> Lin
         check_sticky_delete_perm(&parent_meta, &entry_meta)?;
 
         parent.unlink(entry.name(), remove_dir)?;
+        if !remove_dir && entry_meta.node_type == NodeType::RegularFile {
+            invalidate_file_page_cache(entry_meta.device, entry_meta.inode);
+        }
         Ok(0)
-    })
+    });
+    result
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1149,20 +1157,35 @@ pub fn sys_renameat2(
     old_path: UserConstPtr<c_char>,
     new_dirfd: i32,
     new_path: UserConstPtr<c_char>,
-    flags: u32,
+    _flags: u32,
 ) -> LinuxResult<isize> {
     let old_path = old_path.get_as_str()?;
     let new_path = new_path.get_as_str()?;
-    warn!(
-        "[rename] {} -> {}",
-        old_path, new_path
-    );
 
-    let (old_dir, old_name) = with_fs(old_dirfd, |fs| fs.resolve_parent(Path::new(old_path)))?;
-    let (new_dir, new_name) = with_fs(new_dirfd, |fs| fs.resolve_nonexistent(new_path.into()))?;
+    let result = (|| -> LinuxResult<isize> {
+        let src_meta = with_fs(old_dirfd, |fs| {
+        let entry = fs.resolve_no_follow(Path::new(old_path))?;
+        entry.metadata().map_err(Into::into)
+    })?;
+        let dst_meta = with_fs(new_dirfd, |fs| match fs.resolve_no_follow(Path::new(new_path)) {
+        Ok(entry) => entry.metadata().map(Some).map_err(Into::into),
+        Err(LinuxError::ENOENT) => Ok(None),
+        Err(err) => Err(err),
+    })?;
 
-    old_dir.rename(&old_name, &new_dir, new_name)?;
-    Ok(0)
+        let (old_dir, old_name) = with_fs(old_dirfd, |fs| fs.resolve_parent(Path::new(old_path)))?;
+        let (new_dir, new_name) = with_fs(new_dirfd, |fs| fs.resolve_nonexistent(new_path.into()))?;
+
+        old_dir.rename(&old_name, &new_dir, new_name)?;
+        if src_meta.node_type == NodeType::RegularFile {
+            invalidate_file_page_cache(src_meta.device, src_meta.inode);
+        }
+        if let Some(meta) = dst_meta.as_ref().filter(|m| m.node_type == NodeType::RegularFile) {
+            invalidate_file_page_cache(meta.device, meta.inode);
+        }
+        Ok(0)
+    })();
+    result
 }
 
 pub fn sys_sync() -> LinuxResult<isize> {

@@ -72,3 +72,15 @@ pub fn ipi_write_action(cpu: usize, action: u32) {
 pub fn send_ipi_single(cpu: usize, action: u32) {
     ipi_write_action(cpu, action);
 }
+
+pub fn ipi_read_status() -> u32 {
+    iocsr_read_u32(LOONGARCH_IOCSR_IPI_STATUS)
+}
+
+pub fn ipi_enable(action: u32) {
+    iocsr_write_u32(LOONGARCH_IOCSR_IPI_EN, action);
+}
+
+pub fn ipi_clear(action: u32) {
+    iocsr_write_u32(LOONGARCH_IOCSR_IPI_CLEAR, action);
+}

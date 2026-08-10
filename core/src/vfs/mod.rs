@@ -109,6 +109,7 @@ impl ProcMountTable {
         {
             self.attach_peer_group_index(peer_group, record.target.as_str(), index);
         }
+        self.mark_proc_mounts_dirty();
         self.records.push(Some(record));
         self.active_slots.push(index);
         self.mark_proc_mounts_dirty();

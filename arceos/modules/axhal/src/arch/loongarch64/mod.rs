@@ -127,6 +127,26 @@ pub fn flush_tlb(vaddr: Option<VirtAddr>) {
     }
 }
 
+#[cfg(feature = "smp")]
+pub fn shootdown_tlb(vaddr: VirtAddr) {
+    crate::mp::shootdown_tlb_page(vaddr);
+}
+
+#[cfg(not(feature = "smp"))]
+pub fn shootdown_tlb(vaddr: VirtAddr) {
+    flush_tlb(Some(vaddr));
+}
+
+#[cfg(feature = "smp")]
+pub fn shootdown_tlb_range(start: VirtAddr, size: usize) {
+    crate::mp::shootdown_tlb_range(start, size);
+}
+
+#[cfg(not(feature = "smp"))]
+pub fn shootdown_tlb_range(_start: VirtAddr, _size: usize) {
+    flush_tlb(None);
+}
+
 /// Writes Exception Entry Base Address Register (`eentry`).
 ///
 /// - ECFG: <https://loongson.github.io/LoongArch-Documentation/LoongArch-Vol1-EN.html#exception-configuration>

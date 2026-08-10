@@ -4,18 +4,25 @@ use loongArch64::register::{
 };
 
 /// The maximum number of IRQs.
-pub const MAX_IRQ_COUNT: usize = 12;
+pub const MAX_IRQ_COUNT: usize = 13;
 
 /// The timer IRQ number.
 pub const TIMER_IRQ_NUM: usize = estat::Interrupt::Timer as usize;
+/// The inter-processor interrupt IRQ number.
+pub const IPI_IRQ_NUM: usize = estat::Interrupt::IPI as usize;
 
 /// Enables or disables the given IRQ.
 pub fn set_enable(irq_num: usize, enabled: bool) {
-    if irq_num == TIMER_IRQ_NUM {
-        let old_value = ecfg::read().lie();
+    let old_value = ecfg::read().lie();
+    let bit = match irq_num {
+        TIMER_IRQ_NUM => Some(LineBasedInterrupt::TIMER),
+        IPI_IRQ_NUM => Some(LineBasedInterrupt::IPI),
+        _ => None,
+    };
+    if let Some(bit) = bit {
         let new_value = match enabled {
-            true => old_value | LineBasedInterrupt::TIMER,
-            false => old_value & !LineBasedInterrupt::TIMER,
+            true => old_value | bit,
+            false => old_value & !bit,
         };
         ecfg::set_lie(new_value);
     }

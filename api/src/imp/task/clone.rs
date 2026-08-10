@@ -191,12 +191,18 @@ pub fn sys_clone(
         let builder = parent.fork(tid);
 
         let aspace = if flags.contains(CloneFlags::VM) && !flags.contains(CloneFlags::VFORK) {
+            // 线程 / 其他真正的 CLONE_VM 语义：共享同一个地址空间容器。
             ext.process_data().aspace.clone()
         } else {
-            // 中文注释：`vfork()` 子进程虽然会先阻塞父进程，但子进程后续一旦
-            // `execve()`，新的程序镜像不能把父进程正在等待的旧地址空间一起替换掉。
-            // 这里对 `CLONE_VFORK` 走独立地址空间副本，避免父进程恢复后写回
-            // `waitpid()` 状态时访问到已经被子进程 `execve()` 改写的用户栈。
+            // 中文注释：`CLONE_VFORK | CLONE_VM`（glibc `posix_spawn` 常见组合）
+            // 若直接共享同一个 `Arc<Mutex<AddrSpace>>`，子进程 `execve()` 成功后
+            // `*aspace = new_aspace` 会把父进程仍在等待中的地址空间对象整体替换掉，
+            // 父进程恢复执行时可能在原来的 text/so 映射上触发 EXECUTE page fault。
+            //
+            // 这里对 vfork 非线程路径退一步：仍让父进程等待子进程 `execve/_exit`，
+            // 但子进程拿一份独立的 COW 地址空间副本，避免 exec 覆盖父进程的
+            // `ProcessData.aspace` 容器本身。这样比 Linux 共享 VM 语义更保守，
+            // 但能保持 `posix_spawn`/`cargo` 链路稳定。
             let mut aspace = {
                 let result = ext.process_data().aspace.lock().try_clone();
                 match result {
@@ -226,6 +232,7 @@ pub fn sys_clone(
             aspace,
             signal_actions,
             exit_signal,
+            flags.contains(CloneFlags::VFORK),
         );
         process_data.umask = AtomicU32::new(ext.process_data().umask.load(Ordering::SeqCst));
         
@@ -313,6 +320,16 @@ pub fn sys_clone(
     }
 
     let thread = process.new_thread(tid).data(thread_data).build();
+    if flags.contains(CloneFlags::THREAD) {
+        warn!(
+            "[THREAD_CLONE] pid={} parent_tid={} child_tid={} tls={:#x} stack={:#x}",
+            process.pid(),
+            curr.id().as_u64(),
+            tid,
+            tls,
+            stack
+        );
+    }
     add_thread_to_table(&thread);
     *new_task.task_ext_mut() = Some(unsafe { TaskExtProxy::from_impl(StarryTaskExt::new(thread)) });
     let task = axtask::spawn_task(new_task);
@@ -324,6 +341,18 @@ pub fn sys_clone(
     StarryTaskExt::of(&task)
         .thread_data()
         .init_task(|| Arc::downgrade(&task));
+
+    // `CLONE_VFORK`：父进程必须阻塞，直到子进程 `execve()` 或 `_exit()`。
+    // 子进程通过 `vfork_done` 标志 + `vfork_wq.notify_all()` 唤醒父进程。
+    // 使用 `wait_until` 检查标志位，避免"子进程先唤醒、父进程后睡眠"的丢失唤醒竞态。
+    if flags.contains(CloneFlags::VFORK) {
+        let parent_data = ext.process_data();
+        parent_data
+            .vfork_wq
+            .wait_until(|| parent_data.vfork_done.load(Ordering::Acquire));
+        // 复位标志位，便于父进程后续再次 vfork。
+        parent_data.vfork_done.store(false, Ordering::Release);
+    }
 
     Ok(tid as _)
 }

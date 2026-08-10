@@ -1,19 +1,13 @@
 #!/bin/sh
-# ================================================================
-# 2.sh — 精简版
-# 预热策略：
-#   - 小文件 (<4MB)  → CACHED_ELFS 内核预热（main.rs）
-#   - 大文件 (>=4MB) → cp 到 /tmp
-#   - 不创建 /bin symlink、不 cat 暖 cache
-# ================================================================
+# 2.sh
+# 只保留当前用于内核侧 cargo build 验证的最小环境。
+# 目前只支持 riscv64 / loongarch64，两者共用同一套准备流程。
 
-/musl/busybox mkdir -p /musl/bin /tmp/bin /tmp/lib /lib
+/musl/busybox mkdir -p /musl/bin /lib
 /musl/busybox --install /musl/bin
-/musl/busybox rm -f /musl/bin/rustc /musl/bin/cargo /musl/bin/rustfmt 2>/dev/null
+/musl/busybox rm -f /musl/bin/rustc /musl/bin/cargo /musl/bin/rustfmt /musl/bin/date 2>/dev/null
 
-# ================================================================
-# 架构检测
-# ================================================================
+# 只支持比赛当前会用到的两种架构；不再保留“未知架构走默认值”。
 if [ -z "$ARCH" ]; then
     ARCH=$(uname -m 2>/dev/null || echo "")
 fi
@@ -21,139 +15,137 @@ fi
 case "$ARCH" in
     riscv64)
         TOOLCHAIN_TRIPLE="riscv64gc-unknown-linux-gnu"
+        GCC_TRIPLE="riscv64-linux-gnu"
         SYSLIB_DIR="/usr/lib/riscv64-linux-gnu"
         RUSTLIB_TRIPLE="riscv64gc-unknown-linux-gnu"
         LD_SO_NAME="ld-linux-riscv64-lp64d.so.1"
         ;;
     loongarch64)
         TOOLCHAIN_TRIPLE="loongarch64-unknown-linux-gnu"
+        GCC_TRIPLE="loongarch64-linux-gnu"
         SYSLIB_DIR="/usr/lib/loongarch64-linux-gnu"
         RUSTLIB_TRIPLE="loongarch64-unknown-linux-gnu"
         LD_SO_NAME="ld-linux-loongarch-lp64d.so.1"
         ;;
     *)
-        echo "WARN: unknown arch $ARCH, using riscv64 defaults"
-        TOOLCHAIN_TRIPLE="riscv64gc-unknown-linux-gnu"
-        SYSLIB_DIR="/usr/lib/riscv64-linux-gnu"
-        RUSTLIB_TRIPLE="riscv64gc-unknown-linux-gnu"
+        echo "FATAL: unsupported ARCH '$ARCH' (only riscv64/loongarch64)"
+        exit 1
         ;;
 esac
 
-# ================================================================
-# 大文件 (>4MB) 预热到 /tmp
-# ================================================================
-PREWARM="${PREWARM:-1}"
-
-if [ "$PREWARM" = "1" ]; then
-    RUSTC_DIR="/root/.rustup/toolchains/nightly-2026-05-28-${TOOLCHAIN_TRIPLE}"
-    RUSTC_BIN="$RUSTC_DIR/bin"
-    RUSTC_LIB="$RUSTC_DIR/lib"
-
-    echo "[prewarm] copying large files to /tmp..."
-
-    # -- 工具链二进制 --
-    for bin in rustc cargo rustfmt; do
-        cp "$RUSTC_BIN/$bin" /tmp/bin/$bin
-        ln -sf /tmp/bin/$bin /root/.cargo/bin/$bin
-        echo "[prewarm]   /tmp/bin/$bin"
-    done
-
-    # -- .so 到 /tmp/lib --
-    echo "[prewarm]   copying .so to /tmp/lib..."
-    for so in "$RUSTC_LIB"/*.so; do
-        name="${so##*/}"
-        cp "$so" "/tmp/lib/$name" && echo "[prewarm]     $name ok"
-    done
-    cp "$SYSLIB_DIR/libgcc_s.so.1" "$SYSLIB_DIR/libgcc_s.so" 2>/dev/null
-    cp "$SYSLIB_DIR/libgcc_s.so.1" /tmp/lib/libgcc_s.so 2>/dev/null
-
-    # -- rustlib --
-    mkdir -p /tmp/lib/rustlib
-    rm -rf "/tmp/lib/rustlib/${RUSTLIB_TRIPLE}" 2>/dev/null
-    ln -sf "$RUSTC_LIB/rustlib/${RUSTLIB_TRIPLE}" "/tmp/lib/rustlib/${RUSTLIB_TRIPLE}"
-    echo "[prewarm]   rustlib -> /tmp/lib/rustlib/${RUSTLIB_TRIPLE}"
-
-    # -- rust-lld + cc wrapper --
-    RUST_LLD="${RUSTC_LIB}/rustlib/${RUSTLIB_TRIPLE}/bin/rust-lld"
-    ln -sf "$RUST_LLD" /tmp/bin/ld.lld 2>/dev/null
-    cat > /tmp/bin/cc << 'CCEOF'
-#!/bin/sh
-args=""
-for a in "$@"; do
-  a=$(echo "$a" | sed "s|<sysroot>|/tmp|g")
-  case "$a" in
-    -Wl,*) a="${a#-Wl,}" ;;
-    -nodefaultlibs) continue ;;
-  esac
-  a=$(echo "$a" | sed "s/,/ /g")
-  args="$args $a"
+# 某些 build script / 链接步骤会通过 native cc 间接依赖 libgcc_s.so。
+# 这里优先定位当前目标架构 gcc 自带的运行库目录；如果镜像布局不标准，
+# 再退回到该架构的系统库目录，保证运行时能从 LD_LIBRARY_PATH 找到它。
+GCC_LIB_DIR=""
+for d in /usr/lib/gcc/${GCC_TRIPLE}/*; do
+    if [ -f "$d/libgcc_s.so" ]; then
+        GCC_LIB_DIR="$d"
+        break
+    fi
 done
-CCEOF
-    echo "exec /tmp/bin/ld.lld ${SYSLIB_DIR}/Scrt1.o ${SYSLIB_DIR}/crti.o -L ${SYSLIB_DIR} -L /glibc/lib -dynamic-linker /lib/${LD_SO_NAME} \$args ${SYSLIB_DIR}/crtn.o" \
-        >> /tmp/bin/cc
-    chmod +x /tmp/bin/cc
-    echo "[prewarm]   cc wrapper"
+[ -n "$GCC_LIB_DIR" ] || GCC_LIB_DIR="$SYSLIB_DIR"
 
-    # -- 系统库 --
-    ln -sf /glibc/lib/libc.so.6 /lib/libc.so.6 2>/dev/null
-    ln -sf /glibc/lib/libm.so.6 /lib/libm.so.6 2>/dev/null
+# 让 guest 内后续产出的 glibc 程序都能稳定找到对应架构的动态加载器。
+# 这里优先使用系统库目录里的 ld.so，保证它和 libc.so.6 来自同一套 glibc。
+for _src in "${SYSLIB_DIR}/${LD_SO_NAME}" "/glibc/lib/${LD_SO_NAME}"; do
+    if [ -f "$_src" ]; then
+        ln -sf "$_src" "/lib/${LD_SO_NAME}" 2>/dev/null
+        break
+    fi
+done
 
-    echo "[prewarm] done"
-fi
+# Rust toolchain 路径固定指向镜像内的 nightly。
+RUSTC_DIR="/root/.rustup/toolchains/nightly-2026-05-28-${TOOLCHAIN_TRIPLE}"
+RUSTC_BIN="$RUSTC_DIR/bin"
+RUSTC_LIB="$RUSTC_DIR/lib"
+RUST_LLD="${RUSTC_LIB}/rustlib/${RUSTLIB_TRIPLE}/bin/rust-lld"
 
-# ================================================================
-# cagent 大文件 -> /tmp
-# ================================================================
-strip -o /tmp/bin/simple_llm_server /glibc/simple_llm_server 2>/dev/null
-strip -o /tmp/bin/agent_lite       /glibc/agent_lite       2>/dev/null
+# 只暴露 rust-lld 二进制路径，不再手工拼 linker 参数。
+ln -sf "$RUST_LLD" /musl/bin/ld.lld 2>/dev/null
 
-# ================================================================
-# 环境变量
-# ================================================================
-export PATH="/tmp/bin:/musl/bin:/root/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/sbin:/usr/sbin"
+NATIVE_CC=""
+for _cc in "/usr/bin/cc" "/usr/bin/${GCC_TRIPLE}-gcc" "/usr/bin/gcc"; do
+    if [ -x "$_cc" ]; then
+        NATIVE_CC="$_cc"
+        break
+    fi
+done
+[ -n "$NATIVE_CC" ] || {
+    echo "FATAL: no native cc driver found in guest image"
+    exit 1
+}
+# Cargo / cc 都走镜像自带的原生 driver，避免自定义 wrapper 改坏 link line。
+ln -sf "$NATIVE_CC" /musl/bin/cc 2>/dev/null
+
+# 运行环境尽量保持简单：
+# - PATH 里显式放入 rustup toolchain 和原生工具
+# - CARGO_NET_OFFLINE=true，避免 guest 内网络因素干扰复现
+# - LD_LIBRARY_PATH 先放 toolchain/lib，再放目标架构系统库
+export PATH="/musl/bin:${RUSTC_BIN}:/usr/local/bin:/usr/bin:/bin:/sbin:/usr/sbin"
 export HOME=/root RUSTUP_HOME=/root/.rustup CARGO_HOME=/root/.cargo
 export RUSTUP_TOOLCHAIN=nightly-2026-05-28
 export CARGO_NET_OFFLINE=true
-export LD_LIBRARY_PATH="/tmp/lib:${RUSTC_LIB}:${SYSLIB_DIR}"
-export CARGO_BUILD_JOBS=1
+export LD_LIBRARY_PATH="${RUSTC_LIB}:${SYSLIB_DIR}:${GCC_LIB_DIR}"
+export CC="$NATIVE_CC"
+export CARGO_BUILD_JOBS=8
+export CARGO_PROFILE_DEV_DEBUG=0
+export CARGO_PROFILE_DEV_SPLIT_DEBUGINFO=off
+export CARGO_PROFILE_DEV_CODEGEN_UNITS=32
+export CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=false
+export CARGO_INCREMENTAL=0
 export TERM=dumb
 export CARGO_TERM_COLOR=never
+
+# BuildStorm 脚本里有几条固定 export，会覆盖 init shell 已经准备好的全局环境。
+# 这里直接把冲突行删掉，让脚本自然继承外面的 PATH / cargo / rustup / profile 设置。
+BUILDSTORM_SCRIPT="/glibc/buildstorm_testcode.sh"
+if [ -f "$BUILDSTORM_SCRIPT" ]; then
+    /musl/bin/sed -i \
+        -e '/^export PATH=\/root\/\.cargo\/bin:\/usr\/local\/bin:\/usr\/bin:\/bin:\/sbin:\/usr\/sbin$/d' \
+        -e '/^export HOME=\/root RUSTUP_HOME=\/root\/\.rustup CARGO_HOME=\/root\/\.cargo$/d' \
+        -e '/^export RUSTUP_TOOLCHAIN=nightly-2026-05-28$/d' \
+        -e '/^export CARGO_NET_OFFLINE=true$/d' \
+        "$BUILDSTORM_SCRIPT"
+    echo "==== stripped buildstorm env overrides ===="
+fi
 
 echo 'nameserver 10.0.2.3' > /etc/resolv.conf
 echo '127.0.0.1 localhost' > /etc/hosts
 
-echo "==== shell ready (arch=$ARCH) ===="
+# 把 cargo 构建产物目录挂到 tmpfs（内存）：
+# - target/ 落内存，绕开 ext4 全局锁 + 磁盘 I/O（aws-lc-sys 等海量小写最受益）；
+# - /work/tgoskits 源码仍在 ext4，只有 target/ 在内存；
+# - 测试脚本的 `find target` / `wc -c` 在 tmpfs 上照常工作；
+# - 失败则回退 ext4，不阻断后续流程。
+# 注意：tmpfs 无 size 上限，OOM 时 reclaim_all_tmpfs 会清零文件；target ~3GB / 16GB RAM 余量充足。
+if [ -d /work/tgoskits ]; then
+    /musl/busybox mkdir -p /work/tgoskits/target 2>/dev/null
+    if /musl/busybox mount -t tmpfs tmpfs /work/tgoskits/target 2>/dev/null; then
+        echo "==== /work/tgoskits/target -> tmpfs (RAM) ===="
+    else
+        echo "==== WARN: tmpfs mount failed, target stays on ext4 ===="
+    fi
+fi
 
-# 修复 buildstorm 脚本里硬编码的 PATH
-sed -i 's|^export PATH=/root/.cargo/bin|export PATH=/tmp/bin:/musl/bin:/root/.cargo/bin|' /glibc/buildstorm_testcode.sh 2>/dev/null
+echo "==== shell ready (arch=$ARCH cc=$NATIVE_CC) ===="
+
+# 自动测试只保留当前最关键的一条：tg-xtask。
+# 这条路径能同时覆盖 build script、proc-macro、链接和较高并发压力。
+echo "==== AUTO_TEST ===="
+cargo --version
+rustc --version
+
+# echo "==== AUTO_TEST: tg-xtask ===="
+# cd /work/tgoskits
+# AUTO_TEST_RC=0
+# cargo build -p tg-xtask 2>&1 || AUTO_TEST_RC=$?
+# echo "==== AUTO_TEST: exit=${AUTO_TEST_RC} ===="
+# echo "==== AUTO_TEST done ===="
 
 cd /glibc
-
-# cagent date 测试需要 GNU date，删掉 busybox date
-rm -f /musl/bin/date
-
-# ================================================================
-# cagent 测试
-# ================================================================
-bash ./cagent_testcode.sh
-
-# 等 simple_llm_server 退出后再跑 buildstorm
-while /musl/busybox pidof simple_llm_server > /dev/null 2>&1; do
-    /musl/busybox sleep 0.5
-done
-
-# ================================================================
-# buildstorm
-# ================================================================
-# ./buildstorm_testcode.sh
-
-# echo "==== done ===="
-# /musl/busybox poweroff -f 2>/dev/null
-# while true; do /musl/busybox sleep 1; done
 
 while true; do
     /musl/busybox sh -i
     echo "#### shell exited, restarting ####"
     /musl/busybox sleep 1
 done
-

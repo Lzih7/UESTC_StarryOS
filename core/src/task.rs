@@ -291,6 +291,14 @@ pub struct ProcessData {
 
     /// The child exit wait queue
     pub child_exit_wq: WaitQueue,
+    /// `vfork()` / `clone(CLONE_VFORK)` 父进程阻塞在此队列上，
+    /// 等待子进程 `execve()` 或 `_exit()` 唤醒。
+    pub vfork_wq: WaitQueue,
+    /// `vfork_wq` 的伴随标志：子进程 `execve()`/`_exit()` 时置位，
+    /// 父进程用 `wait_until(|| vfork_done)` 避免丢失唤醒的竞态。
+    pub vfork_done: AtomicBool,
+    /// 当前进程是否由 `vfork()` / `clone(CLONE_VFORK)` 创建。
+    pub is_vfork_child: bool,
     /// 进程因默认 stop 信号进入停止态时，用这个等待队列挂起/恢复执行。
     pub stop_wq: WaitQueue,
     /// The exit signal of the thread
@@ -348,17 +356,21 @@ impl ProcessData {
         aspace: Arc<Mutex<AddrSpace>>,
         signal_actions: Arc<Mutex<SignalActions>>,
         exit_signal: Option<Signo>,
+        is_vfork_child: bool,
     ) -> Self {
         Self {
             exe_path: RwLock::new(exe_path),
             aspace,
             scope: RwLock::new(Scope::new()),
             heap_bottom: AtomicUsize::new(starry_config::USER_HEAP_BASE),
-            heap_top: AtomicUsize::new(starry_config::USER_HEAP_BASE),
+            heap_top: AtomicUsize::new(starry_config::USER_HEAP_BASE + starry_config::USER_HEAP_SIZE),
 
             rlim: RwLock::default(),
 
             child_exit_wq: WaitQueue::new(),
+            vfork_wq: WaitQueue::new(),
+            vfork_done: AtomicBool::new(false),
+            is_vfork_child,
             stop_wq: WaitQueue::new(),
             exit_signal,
 

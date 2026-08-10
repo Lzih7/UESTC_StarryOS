@@ -13,7 +13,7 @@ mod frameinfo;
 
 pub mod page_iter_wrapper;
 pub use self::aspace::AddrSpace;
-pub use self::backend::{Backend, PageFiller, SharedPages};
+pub use self::backend::{alloc_phys_frame, Backend, FilePageProvider, PageFiller, SharedPages};
 
 use axerrno::{AxError, AxResult};
 use axhal::mem::phys_to_virt;

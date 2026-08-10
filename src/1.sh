@@ -96,9 +96,7 @@ echo
 # 这里在启动阶段用 glibc busybox 跑一次空操作，把 ld-linux / libc.so /
 # libgcc_s.so / libm.so 全部页预先 fault 进 page cache，后续每次
 # fork+exec 都能走热路径。
-echo "pre-warming glibc pages"
-/glibc/busybox true 2>/dev/null || true
-echo "pre-warm done"
+# 不再预热 — 依赖 lwext4 bcache 和 ELF FilePageCache
 
 # 中文注释：默认开机即跑测试，跑完按脚本自身逻辑收尾。
 
@@ -165,15 +163,13 @@ __RV_LTP_CASES__
         case "$f" in
             fs_bind*)
                 if [ "$text_cache_on" -eq 0 ]; then
-                    echo "=== ENTER text_page_cache for fs_bind block at $f ==="
-                    echo 1 > /proc/sys/vm/text_page_cache
+                    echo "=== ENTER fs_bind block at $f (text page cache always on) ==="
                     text_cache_on=1
                 fi
                 ;;
             *)
                 if [ "$text_cache_on" -eq 1 ]; then
-                    echo "=== EXIT text_page_cache before non-fs_bind case $f ==="
-                    echo 0 > /proc/sys/vm/text_page_cache
+                    echo "=== EXIT fs_bind block before non-fs_bind case $f ==="
                     text_cache_on=0
                 fi
                 ;;
@@ -186,8 +182,7 @@ __RV_LTP_CASES__
         echo "FAIL LTP CASE $f : $ret"
     done
     if [ "$text_cache_on" -eq 1 ]; then
-        echo "=== EXIT text_page_cache after trailing fs_bind block ==="
-        echo 0 > /proc/sys/vm/text_page_cache
+        echo "=== EXIT fs_bind block after trailing block ==="
     fi
     cd ../../..
 
@@ -397,7 +392,7 @@ run_other_tests() {
 
     cd /glibc
     # timeout 60 ./libctest_testcode.sh
-    STARRY_PIN_CPU=0timeout 60 ./libcbench_testcode.sh
+    STARRY_PIN_CPU=0 timeout 60 ./libcbench_testcode.sh
 
     cd /tmp
     ln -v -sf /musl/busybox busybox

@@ -10,11 +10,16 @@ pub mod mp;
 pub mod time;
 
 /// Initializes the platform devices for the primary CPU.
-pub fn platform_init() {}
+pub fn platform_init() {
+    #[cfg(feature = "smp")]
+    self::mp::init_tlb_shootdown_ipi();
+}
 
 /// Initializes the platform devices for secondary CPUs.
 #[cfg(feature = "smp")]
-pub fn platform_init_secondary() {}
+pub fn platform_init_secondary() {
+    self::mp::init_tlb_shootdown_ipi();
+}
 
 unsafe extern "C" {
     fn rust_main(cpu_id: usize, dtb: usize);

@@ -23,7 +23,7 @@ fn handle_page_fault(tf: &TrapFrame, mut access_flags: MappingFlags, is_user: bo
     let vaddr = va!(badv::read().raw());
     // 低地址 fault 打印完整寄存器帮助定位
     if is_user && vaddr.as_usize() < 0x10000 {
-        axlog::warn!(
+        axlog::debug!(
             "[pf-low] vaddr={:#x} era={:#x} access={:?}\n  ra={:#x} sp={:#x} tp={:#x}\n  a0={:#x} a1={:#x} a2={:#x} a3={:#x} a4={:#x} a5={:#x} a6={:#x} a7={:#x}",
             vaddr.as_usize(), tf.era, access_flags,
             tf.regs.ra, tf.regs.sp, tf.regs.tp,

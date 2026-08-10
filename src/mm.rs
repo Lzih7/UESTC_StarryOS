@@ -1,4 +1,6 @@
+use alloc::string::String;
 use axhal::{
+    arch::TrapFrame,
     mem::VirtAddr,
     paging::MappingFlags,
     trap::{ADDRESS_ERROR, PAGE_FAULT, register_trap_handler},
@@ -78,4 +80,48 @@ fn handle_page_fault(vaddr: VirtAddr, access_flags: MappingFlags, is_user: bool)
 fn handle_address_error(badv: VirtAddr, _from_user: bool) -> bool {
     warn!("[ADE] badv={:#x} — force exit", badv);
     force_exit_current(139);
+}
+
+pub fn log_unhandled_user_exception(
+    tf: &TrapFrame,
+    raw_scause: usize,
+    stval: VirtAddr,
+    from_user: bool,
+) {
+    if !from_user {
+        return;
+    }
+    let curr = current();
+    let ext = StarryTaskExt::of(&curr);
+    let tid = curr.id().as_u64();
+    let pid = ext.thread.process().pid();
+    let trap_pc = tf.ip();
+    let pc = VirtAddr::from(trap_pc);
+    let exe = ext.process_data().exe_path.read().clone();
+    let aspace = ext.process_data().aspace.lock();
+    let pc_area = aspace
+        .describe_vaddr(pc)
+        .unwrap_or_else(|| String::from("<none>"));
+    let stval_area = if stval != pc
+        && (starry_config::USER_SPACE_BASE
+            ..starry_config::USER_SPACE_BASE + starry_config::USER_SPACE_SIZE)
+            .contains(&stval.as_usize())
+    {
+        aspace.describe_vaddr(stval)
+    } else {
+        None
+    };
+    warn!(
+        "[UNHANDLED_USER_TRAP] pid={} tid={} scause={:#x} pc={:#x} stval={:#x} exe={} pc_area={}",
+        pid,
+        tid,
+        raw_scause,
+        trap_pc,
+        stval.as_usize(),
+        exe,
+        pc_area
+    );
+    if let Some(stval_area) = stval_area {
+        warn!("[UNHANDLED_USER_TRAP] stval_area={}", stval_area);
+    }
 }

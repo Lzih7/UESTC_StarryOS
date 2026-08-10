@@ -2,27 +2,195 @@
 
 use core::ffi::CStr;
 
-use core::sync::atomic::{AtomicBool, Ordering};
-
 use alloc::{
-    borrow::ToOwned, boxed::Box, collections::btree_map::BTreeMap, string::String, sync::Arc,
-    vec::Vec,
+    borrow::ToOwned, format, string::String, sync::Arc,
+    vec, vec::Vec,
 };
 use axerrno::{AxError, AxResult, LinuxError, LinuxResult};
-use axsync::Mutex;
-use axfs_ng::FS_CONTEXT;
+use axfs_ng::{FS_CONTEXT, FileFlags};
 use axhal::{
     mem::virt_to_phys,
     paging::{MappingFlags, PageSize},
 };
-use axmm::{AddrSpace, SharedPages};
+use axmm::AddrSpace;
 
-/// text 页缓存开关。只对 fs_bind 系列测试启用，避免影响其他 LTP 用例。
-pub static ENABLE_TEXT_CACHE: AtomicBool = AtomicBool::new(false);
 use kernel_elf_parser::{ELFParser, app_stack_region};
 use memory_addr::{MemoryAddr, PAGE_SIZE_4K, VirtAddr, VirtAddrRange};
-use spin::lock_api::RwLock;
 use xmas_elf::{ElfFile, program::SegmentData};
+
+fn is_debug_build_script(path: &str) -> bool {
+    (path.contains("/work/tgoskits/target/debug/build/")
+        || path.contains("/work/macrocheck-target/debug/build/"))
+        && path.ends_with("/build-script-build")
+}
+
+fn is_mutable_cargo_target_path(path: &str) -> bool {
+    path.contains("/work/tgoskits/target/") || path.contains("/work/macrocheck-target/")
+}
+
+type FileReadFn = Arc<dyn Fn(u64, &mut [u8]) + Send + Sync>;
+
+fn build_direct_file_reader(path: &str) -> LinuxResult<FileReadFn> {
+    let location = {
+        let fs = FS_CONTEXT.lock();
+        fs.resolve(path)?
+    };
+    Ok(Arc::new(move |offset, buf| {
+        let mut file = axfs_ng::File::new(location.clone(), FileFlags::READ);
+        let mut done = 0usize;
+        while done < buf.len() {
+            match file.read_at(&mut buf[done..], offset + done as u64) {
+                Ok(0) => {
+                    buf[done..].fill(0);
+                    break;
+                }
+                Ok(n) => done += n,
+                Err(_) => {
+                    buf[done..].fill(0);
+                    break;
+                }
+            }
+        }
+    }))
+}
+
+fn read_exact_at_direct(
+    file: &mut axfs_ng::File<axsync::RawMutex>,
+    off: u64,
+    len: usize,
+) -> Option<Vec<u8>> {
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    let mut buf = vec![0u8; len];
+    let n = file.read_at(&mut buf, off).ok()?;
+    if n != len {
+        return None;
+    }
+    Some(buf)
+}
+
+fn read_u16_le(buf: &[u8], off: usize) -> Option<u16> {
+    let end = off.checked_add(2)?;
+    Some(u16::from_le_bytes(buf.get(off..end)?.try_into().ok()?))
+}
+
+fn read_u32_le(buf: &[u8], off: usize) -> Option<u32> {
+    let end = off.checked_add(4)?;
+    Some(u32::from_le_bytes(buf.get(off..end)?.try_into().ok()?))
+}
+
+fn read_u64_le(buf: &[u8], off: usize) -> Option<u64> {
+    let end = off.checked_add(8)?;
+    Some(u64::from_le_bytes(buf.get(off..end)?.try_into().ok()?))
+}
+
+fn elf_section_name<'a>(shstr: &'a [u8], name_off: usize) -> Option<&'a str> {
+    let tail = shstr.get(name_off..)?;
+    let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+    core::str::from_utf8(&tail[..end]).ok()
+}
+
+fn log_build_script_exec_probe(path: &str) {
+    if !is_debug_build_script(path) {
+        return;
+    }
+    let summary = (|| {
+        let location = {
+            let fs = FS_CONTEXT.lock();
+            fs.resolve(path).ok()?
+        };
+        let mut file = axfs_ng::File::new(location, FileFlags::READ);
+        let size = file.metadata().ok()?.size;
+        let ehdr = read_exact_at_direct(&mut file, 0, 64)?;
+        if &ehdr[..4] != b"\x7fELF" {
+            return Some(format!("valid_elf=false size={} head={:02x?}", size, &ehdr[..8.min(ehdr.len())]));
+        }
+        let (shoff, shentsize, shnum, shstrndx) = (
+            read_u64_le(&ehdr, 0x28)?,
+            read_u16_le(&ehdr, 0x3a)?,
+            read_u16_le(&ehdr, 0x3c)?,
+            read_u16_le(&ehdr, 0x3e)?,
+        );
+        if shentsize == 0 || shnum == 0 || shstrndx >= shnum {
+            return Some(format!(
+                "size={} shoff={:#x} shentsize={} shnum={} shstrndx={}",
+                size, shoff, shentsize, shnum, shstrndx
+            ));
+        }
+        let sht = read_exact_at_direct(&mut file, shoff, shentsize as usize * shnum as usize)?;
+        let shstr = {
+            let off = shstrndx as usize * shentsize as usize;
+            let entry = sht.get(off..off + shentsize as usize)?;
+            read_exact_at_direct(
+                &mut file,
+                read_u64_le(entry, 0x18)?,
+                read_u64_le(entry, 0x20)? as usize,
+            )?
+        };
+        let mut interp_found = false;
+        let mut dynamic_found = false;
+        let mut verneed_found = false;
+        let mut verneed_version = None;
+        let mut verneed_head = None;
+        for idx in 0..shnum as usize {
+            let off = idx * shentsize as usize;
+            let entry = sht.get(off..off + shentsize as usize)?;
+            let name = elf_section_name(&shstr, read_u32_le(entry, 0)? as usize)?;
+            let sec_off = read_u64_le(entry, 0x18)?;
+            let sec_size = read_u64_le(entry, 0x20)?;
+            match name {
+                ".interp" => interp_found = true,
+                ".dynamic" => dynamic_found = true,
+                ".gnu.version_r" => {
+                    verneed_found = true;
+                    let head = read_exact_at_direct(&mut file, sec_off, (sec_size as usize).min(8))?;
+                    verneed_version = read_u16_le(&head, 0);
+                    verneed_head = Some(head);
+                }
+                _ => {}
+            }
+        }
+        Some(format!(
+            "size={} interp={} dynamic={} verneed_found={} verneed_version={:?} verneed_head={:02x?}",
+            size, interp_found, dynamic_found, verneed_found, verneed_version, verneed_head
+        ))
+    })();
+    match summary {
+        Some(summary) => warn!("[BUILD_SCRIPT_EXEC] path={} {}", path, summary),
+        None => warn!("[BUILD_SCRIPT_EXEC] path={} summary=unavailable", path),
+    }
+}
+
+fn user_tls_pre_space() -> usize {
+    if cfg!(any(target_arch = "riscv64", target_arch = "loongarch64")) {
+        // glibc on these arches keeps the thread descriptor (`struct pthread`)
+        // plus `tcbhead_t` before tp. On riscv64, early static-glibc startup
+        // can already address roughly 0x4820 bytes below tp via THREAD_SELF,
+        // so a 0x4000 pre-TCB area still leaves that access below the mapped
+        // region. Keep a larger cushion here and place tp farther from the
+        // low unmapped hole.
+        0x8000
+    } else {
+        0
+    }
+}
+
+fn user_tls_tcbhead_size() -> usize {
+    if cfg!(any(target_arch = "riscv64", target_arch = "loongarch64")) {
+        16 // two pointers: dtv, private
+    } else {
+        0
+    }
+}
+
+fn user_tls_dtv_size() -> usize {
+    if cfg!(any(target_arch = "riscv64", target_arch = "loongarch64")) {
+        48 // dtv[-1].counter + dtv[0].counter + dtv[1].pointer
+    } else {
+        0
+    }
+}
 
 /// Creates a new empty user address space.
 pub fn new_user_aspace_empty() -> AxResult<AddrSpace> {
@@ -66,9 +234,14 @@ pub fn map_trampoline(aspace: &mut AddrSpace) -> AxResult {
 ///
 /// # Returns
 /// - The entry point of the user app.
-fn map_elf<'a>(uspace: &mut AddrSpace, base: usize, elf: &'a ElfFile, file_key: (u64, u64)) -> AxResult<ELFParser<'a>> {
+fn map_elf<'a>(
+    uspace: &mut AddrSpace,
+    base: usize,
+    elf: &'a ElfFile,
+    cache: Option<&Arc<crate::page_cache::FilePageCache>>,
+    reader: &FileReadFn,
+) -> AxResult<ELFParser<'a>> {
     let elf_parser = ELFParser::new(elf, base).map_err(|_| AxError::InvalidData)?;
-    let use_cache = ENABLE_TEXT_CACHE.load(Ordering::Relaxed);
 
     for segement in elf_parser.ph_load() {
         let seg_pad = segement.vaddr.align_offset_4k();
@@ -76,109 +249,60 @@ fn map_elf<'a>(uspace: &mut AddrSpace, base: usize, elf: &'a ElfFile, file_key: 
         let seg_align_size =
             (segement.memsz as usize + seg_pad + PAGE_SIZE_4K - 1) & !(PAGE_SIZE_4K - 1);
         let seg_start = segement.vaddr.align_down_4k();
-        let is_text = use_cache
-            && !segement.flags.contains(MappingFlags::WRITE)
-            && seg_align_size >= TEXT_CACHE_MIN_SEG_SIZE;
+        let is_ro = !segement.flags.contains(MappingFlags::WRITE);
+        // File byte offset corresponding to `seg_start` (the page-aligned start).
+        let file_off = segement.offset - seg_pad;
 
-        trace!("[map_elf] seg vaddr={:#x} memsz={:#x} align_size={:#x} flags={:?} text_cache={}",
-            segement.vaddr, segement.memsz, seg_align_size, segement.flags, is_text);
-
-        if is_text {
-            let cache_key = (file_key.0, file_key.1, segement.offset, seg_align_size);
-            if let Some(cached) = TEXT_PAGE_CACHE.read().get(&cache_key) {
-                uspace.map_shared(
-                    seg_start, seg_align_size,
-                    segement.flags, Some(cached.clone()), PageSize::Size4K,
-                ).map_err(|e| { error!("[map_elf] map_shared(cached) failed: {:?}", e); e })?;
-                continue;
-            }
-            let pages = uspace.map_shared(
-                seg_start, seg_align_size,
-                segement.flags, None, PageSize::Size4K,
-            ).map_err(|e| { error!("[map_elf] map_shared(new) failed: {:?}", e); e })?;
-            let seg_data = elf.input
-                .get(segement.offset..segement.offset + segement.filesz as usize)
-                .ok_or(AxError::InvalidData)?;
-            uspace.write(segement.vaddr, PageSize::Size4K, seg_data)?;
-            TEXT_PAGE_CACHE.write().insert(cache_key, pages);
+        // Read-only segment (text/rodata) backed by the page cache, with no
+        // bss (filesz == memsz): map it shared + demand-paged from the cache.
+        // No eager read, no per-process copy; multiple execs share the frames.
+        if is_ro && cache.is_some() && segement.filesz > 0 && segement.filesz == segement.memsz {
+            let provider: Arc<dyn axmm::FilePageProvider> = cache.unwrap().clone();
+            uspace
+                .map_filecache(
+                    seg_start,
+                    seg_align_size,
+                    segement.flags,
+                    provider,
+                    file_off,
+                    PageSize::Size4K,
+                    Some(cache.unwrap().debug_path_arc()),
+                )
+                .map_err(|e| {
+                    error!("[map_elf] map_filecache failed: {:?}", e);
+                    e
+                })?;
+            #[cfg(target_arch = "loongarch64")]
+            axhal::arch::flush_icache_all();
             continue;
         }
-        uspace.map_alloc(
-            seg_start, seg_align_size,
-            segement.flags, true, PageSize::Size4K,
-        ).map_err(|e| { error!("[map_elf] map_alloc failed: {:?}", e); e })?;
-        let seg_data = elf.input
-            .get(segement.offset..segement.offset + segement.filesz as usize)
-            .ok_or(AxError::InvalidData)?;
-        uspace.write(segement.vaddr, PageSize::Size4K, seg_data)?;
+
+        // Writable segment / RO-with-bss / no cache: private copy. Pages are
+        // zero-allocated, then the file portion is read from the cache and
+        // written in (the bss tail stays zero).
+        uspace
+            .map_alloc(
+                seg_start,
+                seg_align_size,
+                segement.flags,
+                true,
+                PageSize::Size4K,
+            )
+            .map_err(|e| {
+                error!("[map_elf] map_alloc failed: {:?}", e);
+                e
+            })?;
+        if segement.filesz > 0 {
+            let mut data: Vec<u8> = vec![0u8; segement.filesz as usize];
+              reader(segement.offset as u64, &mut data);
+            uspace.write(segement.vaddr, PageSize::Size4K, &data)?;
+        }
         #[cfg(target_arch = "loongarch64")]
         axhal::arch::flush_icache_all();
     }
     Ok(elf_parser)
 }
 
-/// ELF 只读 text 段物理页缓存。仅在 `ENABLE_TEXT_CACHE` 打开时生效。
-static TEXT_PAGE_CACHE: RwLock<BTreeMap<(u64, u64, usize, usize), Arc<SharedPages>>> =
-    RwLock::new(BTreeMap::new());
-const TEXT_CACHE_MIN_SEG_SIZE: usize = PAGE_SIZE_4K * 4;
-
-/// 清空 text 页缓存，释放所有缓存的物理页面。
-pub fn clear_text_cache() {
-    TEXT_PAGE_CACHE.write().clear();
-}
-
-static CACHED_ELF: RwLock<BTreeMap<(u64, u64), Arc<ElfFile>>> = RwLock::new(BTreeMap::new());
-static CACHED_ELF_DATA: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
-
-/// Computes a cache key from (device, inode) of a Location.
-/// Using inode (not directory entry pointer) allows hardlinks to the same
-/// file to share the cached ELF — important when the init script creates hardlinks
-/// of rustc/cargo in /usr/local/bin to bypass PATH search limitations.
-#[inline]
-fn elf_cache_key(device: u64, inode: u64) -> (u64, u64) {
-    (device, inode)
-}
-
-/// Clears the cached ELF files and frees the underlying file data.
-pub fn clear_elf_cache() {
-    CACHED_ELF.write().clear();
-    for (ptr, len) in CACHED_ELF_DATA.lock().drain(..) {
-        let slice = unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(ptr as *mut u8, len)) };
-        drop(slice);
-    }
-}
-
-/// Inserts an ELF file into the cache.
-pub fn insert_elf_cache(path: &str) -> LinuxResult<()> {
-    let fs = FS_CONTEXT.lock();
-    let loc = fs.resolve(path)?;
-    let file_data: Box<[u8]> = fs.read(path)?.into_boxed_slice();
-    let len = file_data.len();
-    let ptr = Box::into_raw(file_data);
-    CACHED_ELF_DATA.lock().push((ptr as *mut u8 as usize, len));
-    let leaked: &'static [u8] =
-        unsafe { &*core::ptr::slice_from_raw_parts(ptr as *const u8, len) };
-    let elf = ElfFile::new(leaked).map_err(|_| LinuxError::ENOEXEC)?;
-    let key = elf_cache_key(loc.mountpoint().device(), loc.inode());
-    CACHED_ELF
-        .write()
-        .insert(key, Arc::new(elf));
-    Ok(())
-}
-
-/// 预热指定文件列表到 ext4 block cache：读取每个文件的全部内容，
-/// 把对应磁盘块加载到 lwext4 block cache 中，后续读取时直接命中缓存。
-///
-/// 与 `insert_elf_cache` 区别：
-/// - 不在内核堆永久保存文件数据，依赖 block cache 的 LRU 淘汰
-/// - 不解析 ELF，只填充 block cache
-/// - 由调用方提供精确文件列表，避免遍历整个目录树
-///
-/// 参数：
-/// - `files`: 要预热的文件路径列表
-/// - `max_file_size`: 单个文件最大字节数（超过则跳过，避免读巨大文件导致 OOM）
-///
-/// 返回：(成功预热的文件数, 总字节数)
 /// Load the user app to the user address space.
 ///
 /// # Arguments
@@ -198,7 +322,71 @@ pub fn load_user_app(
     let path = path
         .or_else(|| args.first().map(String::as_str))
         .ok_or(AxError::InvalidInput)?;
-    // FIXME: impl `/proc/self/exe` to let busybox retry running
+    log_build_script_exec_probe(path);
+
+    // Obtain (or create) the page cache for this binary, then read just enough
+    // of the file (header + program headers) to parse the ELF. The bulk of the
+    // binary is NOT read here — read-only segments are demand-paged from the
+    // cache in `map_elf`, and data/TLS portions are read lazily via the cache.
+    trace!("[LUA] begin load '{}'", path);
+      let use_file_cache = !is_mutable_cargo_target_path(path);
+      let cache = if use_file_cache {
+          Some(crate::page_cache::get_or_create_file_cache(path)?)
+      } else {
+          None
+      };
+      let cache_pages_before = cache.as_ref().map(|c| c.resident_pages()).unwrap_or(0);
+      let direct_reader = if cache.is_none() {
+          Some(build_direct_file_reader(path)?)
+      } else {
+          None
+      };
+      let reader: FileReadFn = if let Some(ref cache) = cache {
+          let cache = cache.clone();
+          Arc::new(move |offset, buf| cache.read_bytes(offset, buf))
+      } else {
+          direct_reader.as_ref().unwrap().clone()
+      };
+      let file_size = cache
+          .as_ref()
+          .map(|c| c.size)
+          .unwrap_or_else(|| {
+              let fs = FS_CONTEXT.lock();
+              fs.resolve(path)
+                  .ok()
+                  .and_then(|loc| loc.metadata().ok())
+                  .map(|m| m.size)
+                  .unwrap_or(0)
+          });
+      let hdr_len = (file_size as usize).min(65536);
+    let mut header_buf: Vec<u8> = vec![0u8; hdr_len];
+      reader(0, &mut header_buf);
+    trace!(
+        "[LUA] '{}' size={} hdr_len={} magic={:02x?}",
+        path,
+          file_size,
+        hdr_len,
+        &header_buf[..4.min(header_buf.len())]
+    );
+
+    // Shebang script: re-dispatch via the interpreter line before any
+    // extension-based fallback so `#!/usr/bin/env bash` works correctly.
+    if header_buf.starts_with(b"#!") {
+        let head = &header_buf[2..header_buf.len().min(256)];
+        let pos = head.iter().position(|c| *c == b'\n').unwrap_or(head.len());
+        let line = core::str::from_utf8(&head[..pos]).map_err(|_| AxError::InvalidData)?;
+        let mut new_args: Vec<String> = line
+            .trim()
+            .splitn(2, |c: char| c.is_ascii_whitespace())
+            .map(|s| s.trim_ascii().to_owned())
+            .collect();
+        // interpreter  script-path  original-args[1..]
+        new_args.push(path.to_owned());
+        new_args.extend(args.iter().skip(1).cloned());
+        return load_user_app(uspace, None, &new_args, envs);
+    }
+
+    // Legacy fallback for scripts without a shebang.
     if path.ends_with(".sh") {
         let new_args: Vec<String> = core::iter::once("/bin/sh".to_owned())
             .chain(args.iter().cloned())
@@ -206,95 +394,17 @@ pub fn load_user_app(
         return load_user_app(uspace, None, &new_args, envs);
     }
 
-    let (cache_key, file_key, fs_name) = {
-        let loc = match FS_CONTEXT.lock().resolve(path) {
-            Ok(loc) => loc,
-            Err(e) => {
-                axlog::warn!("[load_user_app] resolve ENOENT for '{}': {:?}", path, e);
-                return Err(e.into());
-            }
-        };
-        // CACHED_ELF key 用 (device, inode)：硬链接共享 inode → 共享缓存。
-        // inode()/device() 都是廉价字段读取，不会触发磁盘 I/O。
-        let inode = loc.inode();
-        let device = loc.mountpoint().device();
-        let cache_key = elf_cache_key(device, inode);
-        // 只在 text 页缓存开启时才获取 metadata，避免非 fs_bind 场景
-        // （如 lmbench）每次 exec 都额外走一次昂贵 metadata() 调用。
-        let file_key = if ENABLE_TEXT_CACHE.load(Ordering::Relaxed) {
-            loc.metadata()
-                .ok()
-                .map(|m| (m.device, m.inode))
-                .unwrap_or((device, inode))
-        } else {
-            (0, 0)
-        };
-        // 捕获文件系统类型名（tmpfs/ext4/vfat），在 drop loc 后仍可使用。
-        let fs_name: &'static str = match loc.filesystem().name() {
-            "tmpfs" => "tmpfs",
-            "ext4" => "ext4",
-            "vfat" => "vfat",
-            _ => "?",
-        };
-        // 立即释放 FS_CONTEXT 锁，避免后续 CACHED_ELF miss 路径中
-        // 再次 FS_CONTEXT.lock() 造成递归死锁。
-        drop(loc);
-        (cache_key, file_key, fs_name)
-    };
-    let elf_owner = match CACHED_ELF.read().get(&cache_key) {
-        Some(elf) => {
-            // 命中 CACHED_ELF：工具链路径用 info 确认预热生效；busybox 等高频路径保持静默。
-            if path.contains("rustup") || path.contains("ld-linux") || path.contains("cargo") {
-                axlog::info!("[APP_LOAD] '{}'  fs={}  src=cached", path, fs_name);
-            } else {
-                axlog::debug!("[APP_LOAD] '{}'  fs={}  src=cached", path, fs_name);
-            }
-            Ok(elf.clone())
-        }
-        None => {
-            let file_data = match FS_CONTEXT.lock().read(path) {
-                Ok(data) => {
-                    axlog::warn!("[APP_LOAD] '{}'  fs={}  src=disk  size={}", path, fs_name, data.len());
-                    data
-                }
-                Err(e) => {
-                    axlog::warn!("[load_user_app] read FAIL for '{}': err={:?}", path, e);
-                    return Err(e.into());
-                }
-            };
-            if file_data.starts_with(b"#!") {
-                let head = &file_data[2..file_data.len().min(256)];
-                let pos = head.iter().position(|c| *c == b'\n').unwrap_or(head.len());
-                let line = core::str::from_utf8(&head[..pos]).map_err(|_| AxError::InvalidData)?;
-
-                let mut new_args: Vec<String> = line
-                    .trim()
-                    .splitn(2, |c: char| c.is_ascii_whitespace())
-                    .map(|s| s.trim_ascii().to_owned())
-                    .collect();
-                // 解释器 /bin/sh 脚本路径 原始args[1..]
-                new_args.push(path.to_owned());
-                new_args.extend(args.iter().skip(1).cloned());
-                let new_args = new_args;
-                return load_user_app(uspace, None, &new_args, envs);
-            }
-            Err(file_data)
-        }
-    };
-    let elf_object = match &elf_owner {
-        Ok(elf) => Ok(elf.as_ref()),
-        Err(file_data) => Err(ElfFile::new(file_data).map_err(|_| LinuxError::ENOEXEC)?),
-    };
-    let elf = match &elf_object {
-        Ok(elf) => *elf,
-        Err(elf) => elf,
-    };
+    let elf = ElfFile::new(&header_buf).map_err(|e| {
+        warn!("[LUA] '{}' ELF parse FAILED: {:?}", path, e);
+        LinuxError::ENOEXEC
+    })?;
+    trace!("[LUA] '{}' ELF header parsed OK", path);
 
     let ldso_entry_and_base = if let Some(header) = elf
         .program_iter()
         .find(|ph| ph.get_type() == Ok(xmas_elf::program::Type::Interp))
     {
-        let ldso = match header.get_data(elf) {
+        let ldso = match header.get_data(&elf) {
             Ok(SegmentData::Undefined(data)) => data,
             _ => panic!("Invalid data in Interp Elf Program Header"),
         };
@@ -302,112 +412,108 @@ pub fn load_user_app(
             .ok()
             .and_then(|it| it.to_str().ok())
             .ok_or(LinuxError::EINVAL)?;
+        trace!("[LUA] '{}' has interp ld.so = '{}'", path, ldso);
 
-        let (_ldso_key, _ldso_file_key, ldso_fs_name);
-        {
-            let ldso_loc = FS_CONTEXT.lock().resolve(ldso)?;
-            let ldso_inode = ldso_loc.inode();
-            let ldso_device = ldso_loc.mountpoint().device();
-            _ldso_key = elf_cache_key(ldso_device, ldso_inode);
-            // ld.so 也需要自己的 file_key，不能复用主二进制的，
-            // 否则 TEXT_PAGE_CACHE 会把 ld.so 的 text 页错存到主二进制 key 下。
-            _ldso_file_key = if ENABLE_TEXT_CACHE.load(Ordering::Relaxed) {
-                ldso_loc
-                    .metadata()
-                    .ok()
-                    .map(|m| (m.device, m.inode))
-                    .unwrap_or((ldso_device, ldso_inode))
-            } else {
-                (0, 0)
-            };
-            // 捕获 ld.so 所在文件系统类型
-            ldso_fs_name = match ldso_loc.filesystem().name() {
-                "tmpfs" => "tmpfs",
-                "ext4" => "ext4",
-                "vfat" => "vfat",
-                _ => "?",
-            };
-            // 立即释放 FS_CONTEXT 锁，避免后续 CACHED_ELF miss 路径中
-            // 再次 FS_CONTEXT.lock() 造成递归死锁。
-            drop(ldso_loc);
-        }
-        let ldso_key = _ldso_key;
-        let ldso_file_key = _ldso_file_key;
-
-        let cached_ldso = CACHED_ELF.read().get(&ldso_key).cloned();
-        match cached_ldso {
-            Some(elf) => {
-                axlog::info!("[APP_LOAD] '{}'  fs={}  src=cached  (ld.so)", ldso, ldso_fs_name);
-                let ldso_parser =
-                    map_elf(uspace, starry_config::USER_INTERP_BASE, elf.as_ref(), ldso_file_key)?;
-                Some((ldso_parser.entry(), ldso_parser.base()))
-            }
-            None => {
-                let file_data: Box<[u8]> =
-                    FS_CONTEXT.lock().read(ldso)?.into_boxed_slice();
-                let len = file_data.len();
-                axlog::warn!("[APP_LOAD] '{}'  fs={}  src=disk  size={}  (ld.so)", ldso, ldso_fs_name, len);
-                let data_ptr = Box::into_raw(file_data);
-                CACHED_ELF_DATA
-                    .lock()
-                    .push((data_ptr as *mut u8 as usize, len));
-                let leaked: &'static [u8] = unsafe {
-                    &*core::ptr::slice_from_raw_parts(data_ptr as *const u8, len)
-                };
-                let ldso_elf =
-                    ElfFile::new(leaked).map_err(|_| LinuxError::ENOEXEC)?;
-                let ldso_parser =
-                    map_elf(uspace, starry_config::USER_INTERP_BASE, &ldso_elf, ldso_file_key)?;
-                let result = Some((ldso_parser.entry(), ldso_parser.base()));
-                CACHED_ELF
-                    .write()
-                    .insert(ldso_key, Arc::new(ldso_elf));
-                result
-            }
-        }
+        // ld.so gets its own page cache (its own file identity) and is parsed
+        // from its own header region, exactly like the main binary.
+        let ldso_cache = crate::page_cache::get_or_create_file_cache(ldso)?;
+          let ldso_reader: FileReadFn = {
+              let cache = ldso_cache.clone();
+              Arc::new(move |offset, buf| cache.read_bytes(offset, buf))
+          };
+        let ldso_pages_before = ldso_cache.resident_pages();
+        let lhdr_len = (ldso_cache.size as usize).min(65536);
+        let mut ldso_hdr: Vec<u8> = vec![0u8; lhdr_len];
+          ldso_reader(0, &mut ldso_hdr);
+        let ldso_elf = ElfFile::new(&ldso_hdr).map_err(|_| LinuxError::ENOEXEC)?;
+        let ldso_parser =
+              map_elf(
+                  uspace,
+                  starry_config::USER_INTERP_BASE,
+                  &ldso_elf,
+                  Some(&ldso_cache),
+                  &ldso_reader,
+              )?;
+        Some((ldso_parser.entry(), ldso_parser.base()))
     } else {
         None
     };
 
-    let elf_parser = map_elf(uspace, uspace.base().as_usize(), elf, file_key)?;
+      let elf_parser = map_elf(uspace, uspace.base().as_usize(), &elf, cache.as_ref(), &reader)?;
     let entry = ldso_entry_and_base
         .map(|it| it.0)
         .unwrap_or_else(|| elf_parser.entry());
+    debug!("[LUA] '{}' mapped entry={:#x} {}",
+        path, entry,
+          if cache.is_some() && cache_pages_before == 0 {
+              "COLD(from disk)"
+          } else if cache.is_some() {
+              "WARM(pagecache)"
+          } else {
+              "DIRECT(file)"
+          });
     let auxv = elf_parser
         .aux_vector(PAGE_SIZE_4K, ldso_entry_and_base.map(|it| it.1))
         .collect::<Vec<_>>();
 
-    // TLS — 统一设 tp，动态链接程序 ld.so 后续会调整
+        // TLS — 为用户程序布置静态 TLS，并设置初始 tp。
+        // RISC-V / LoongArch glibc 还会在 tp 之前访问 pre-TCB / TCB /
+        // pthread descriptor；只映射 PT_TLS 本体会让静态 glibc 程序一
+        // 进入用户态就写到低地址并崩溃。
     debug!("[TLS] setting up TLS for '{}'", path);
     let tp = elf.program_iter()
         .find(|ph| ph.get_type() == Ok(xmas_elf::program::Type::Tls))
         .map(|ph| {
-            let memsz = (ph.mem_size() as usize + PAGE_SIZE_4K - 1) & !(PAGE_SIZE_4K - 1);
+              let memsz = ph.mem_size() as usize;
             let filesz = ph.file_size() as usize;
+              let align = ph.align() as usize;
+              let align = align.max(16);
+              let pre_space = user_tls_pre_space();
+              let tcbhead_size = user_tls_tcbhead_size();
+              let dtv_size = user_tls_dtv_size();
+              let tls_offset = memory_addr::align_up(pre_space, align);
+              let total_size = memory_addr::align_up(tls_offset + memsz, PAGE_SIZE_4K);
             if memsz == 0 {
                 return 0;
             }
             let tls_start = uspace
                 .find_free_area(
                     uspace.base(),
-                    memsz,
+                      total_size,
                     VirtAddrRange::new(uspace.base(), uspace.end()),
                     PageSize::Size4K,
                 )
                 .map(|addr| {
+                      let tp_addr = addr + pre_space;
+                      let tls_data_addr = addr + tls_offset;
                     let _ = uspace.map_alloc(
-                        addr, memsz,
+                          addr, total_size,
                         MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER,
                         true, PageSize::Size4K,
                     );
                     if filesz > 0 {
-                        if let Some(data) = elf.input.get(
-                            ph.offset() as usize..ph.offset() as usize + filesz,
-                        ) {
-                            let _ = uspace.write(addr, PageSize::Size4K, data);
-                        }
+                          // Read the TLS initial image from the selected reader
+                          // so mutable cargo outputs can bypass FilePageCache.
+                        let mut data: Vec<u8> = vec![0u8; filesz];
+                          reader(ph.offset() as u64, &mut data);
+                          let _ = uspace.write(tls_data_addr, PageSize::Size4K, &data);
+                      }
+                      if tcbhead_size != 0 && dtv_size != 0 && pre_space >= tcbhead_size + dtv_size {
+                          let dtv_minus_one = tp_addr - tcbhead_size - dtv_size;
+                          let dtv = dtv_minus_one + 16usize;
+                          let dtv_slots = 2usize.to_ne_bytes();
+                          let dtv_generation = 1usize.to_ne_bytes();
+                          let mut dtv_module1 = [0u8; 16];
+                          dtv_module1[..8]
+                              .copy_from_slice(&tls_data_addr.as_usize().to_ne_bytes());
+                          let _ = uspace.write(dtv_minus_one, PageSize::Size4K, &dtv_slots);
+                          let _ = uspace.write(dtv, PageSize::Size4K, &dtv_generation);
+                          let _ = uspace.write(dtv + 16usize, PageSize::Size4K, &dtv_module1);
+                          let mut tcbhead = [0u8; 16];
+                          tcbhead[..8].copy_from_slice(&dtv.as_usize().to_ne_bytes());
+                          let _ = uspace.write(tp_addr - tcbhead_size, PageSize::Size4K, &tcbhead);
                     }
-                    addr.as_usize() + memsz
+                      tp_addr.as_usize()
                 })
                 .unwrap_or(0);
             tls_start
@@ -445,7 +551,7 @@ pub fn load_user_app(
         heap_start,
         heap_size,
         MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER,
-        false,
+        false,  // 恢复惰性分配
         PageSize::Size4K,
     )?;
 

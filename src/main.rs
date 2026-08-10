@@ -44,15 +44,8 @@ extern crate axruntime;
 // ============================================================================
 
 use alloc::{format, string::{String, ToString}, vec::Vec};
-use axerrno::LinuxError;
 use axfs_ng::FS_CONTEXT;
-use axfs_ng_vfs::NodePermission;
-// 从 alloc 库导入字符串相关工具。
-// format! 用于格式化字符串，ToString trait 用于类型转字符串。
 
-use starry_core::mm::insert_elf_cache;
-// 导入 ELF 缓存插入函数。
-// 用于预加载常用 ELF 文件到内存缓存，加速后续加载。
 
 // ============================================================================
 // 内部模块声明
@@ -76,113 +69,6 @@ mod syscall;
 
 /// 预缓存 ELF 文件列表（riscv64 架构）
 ///
-    /// CACHED_ELFS：启动时由内核一次性 parse 并缓存解析好的 ELF 结构。
-    /// 后续 exec 时命中则 Arc::clone（零解析开销），miss 才从磁盘加载。
-    /// 只预缓存 <4MB 的小文件，大文件走 /tmp 预热。
-
-    #[cfg(target_arch = "riscv64")]
-    const ARCH_LD_SO: &str = "/glibc/lib/ld-linux-riscv64-lp64d.so.1";
-    #[cfg(target_arch = "loongarch64")]
-    const ARCH_LD_SO: &str = "/glibc/lib/ld-linux-loongarch-lp64d.so.1";
-
-    const CACHED_ELFS: &[&str] = &[
-        // -- 核心 --
-        "/musl/busybox",
-        "/glibc/busybox",
-        "/musl/lib/libc.so",
-        ARCH_LD_SO,
-        "/glibc/lib/libc.so.6",
-        "/glibc/lib/libm.so.6",
-        "/glibc/lib/libgcc_s.so.1",
-        // -- cagent 高频系统命令 (<4MB) --
-        "/usr/bin/date",
-        "/usr/bin/ls",
-        "/usr/bin/wc",
-        "/usr/bin/find",
-        "/usr/bin/grep",
-        "/usr/bin/nproc",
-        "/usr/bin/du",
-        "/usr/bin/uname",
-        "/usr/bin/stat",
-        "/usr/bin/cat",
-        "/usr/bin/rm",
-        "/usr/bin/mkdir",
-        "/usr/bin/expr",
-        "/usr/bin/cut",
-        "/usr/bin/head",
-        "/usr/bin/tail",
-        "/usr/bin/sort",
-        "/usr/bin/sed",
-        "/usr/bin/tr",
-        "/usr/bin/basename",
-        "/usr/bin/dirname",
-        "/usr/bin/cp",
-        "/usr/bin/mv",
-        "/usr/bin/xargs",
-        "/usr/bin/touch",
-        "/usr/bin/tee",
-        "/usr/bin/test",
-        "/usr/bin/mount",
-        "/usr/bin/umount",
-        "/usr/bin/ln",
-        "/usr/bin/od",
-        "/usr/bin/printf",
-        "/usr/bin/awk",
-        "/usr/bin/sync",
-        "/usr/bin/which",
-        "/usr/bin/strings",
-        // -- 其他（<4MB） --
-        "/usr/bin/strip",
-        "/usr/bin/ss",
-        "/usr/bin/bash",
-        "/bin/bash",
-        "/bin/sh",
-        "/glibc/agent_lite",
-    ];
-#[cfg(target_arch = "riscv64")]
-const EMBEDDED_LIBGCC_S_SO: &[u8] = include_bytes!("/usr/riscv64-linux-gnu/lib/libgcc_s.so.1");
-
-#[cfg(target_arch = "loongarch64")]
-const EMBEDDED_LIBGCC_S_SO: &[u8] = include_bytes!(
-    "/opt/gcc-13.2.0-loongarch64-linux-gnu/loongarch64-linux-gnu/lib64/libgcc_s.so.1"
-);
-
-#[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
-const EMBEDDED_LIBGCC_S_SO: &[u8] = &[];
-
-fn ensure_libgcc_runtime() {
-    // 2.sh / 3.sh（非 1.sh 路线）不需要内核嵌入的 libgcc_s.so.1
-    if init_sh_name() != "1.sh" {
-        return;
-    }
-    // 中文注释：评测盘是系统提供的，不能直接修改；
-    // 这里把当前架构的 `libgcc_s.so.1` 编进内核，并在 rootfs 挂好后立刻落盘。
-    let fs = FS_CONTEXT.lock();
-    if fs.metadata("/glibc/lib/libgcc_s.so.1").is_ok() {
-        info!("libgcc_s.so.1 already exists in rootfs");
-        return;
-    }
-    if EMBEDDED_LIBGCC_S_SO.is_empty() {
-        warn!("embedded libgcc_s.so.1 is unavailable for current target");
-        return;
-    }
-    // 中文注释：不同测试盘的目录布局不完全一致，这里把父目录补齐后再写文件，
-    // 避免 `FsContext::write()` 因父目录不存在直接返回 `ENOENT`。
-    if fs.metadata("/glibc").is_err() {
-        fs.create_dir("/glibc", NodePermission::from_bits_truncate(0o755))
-            .expect("failed to create /glibc");
-    }
-    if fs.metadata("/glibc/lib").is_err() {
-        fs.create_dir("/glibc/lib", NodePermission::from_bits_truncate(0o755))
-            .expect("failed to create /glibc/lib");
-    }
-    fs.write("/glibc/lib/libgcc_s.so.1", EMBEDDED_LIBGCC_S_SO)
-        .expect("failed to install embedded libgcc_s.so.1");
-    info!(
-        "installed embedded libgcc_s.so.1 ({} bytes)",
-        EMBEDDED_LIBGCC_S_SO.len()
-    );
-}
 
 /// RUN_TYPE → init 脚本名：1=1.sh(初赛) / 2=2.sh(决赛线上) / 3=3.sh(决赛现场)
 fn init_sh_name() -> &'static str {
@@ -221,6 +107,7 @@ fn build_init_script() -> (&'static str, String) {
 /// 注意：此函数不会返回，内核持续运行直到系统关闭。
 #[unsafe(no_mangle)]
 fn main() {
+    axhal::trap::set_unhandled_exception_handler(mm::log_unhandled_user_exception);
     // -------------------------------------------------------------------------
     // 步骤 1：创建 init 进程
     // -------------------------------------------------------------------------
@@ -237,55 +124,7 @@ fn main() {
     // - tmpfs（临时文件）
     // 如果挂载失败，内核无法继续运行，直接 panic。
     starry_core::vfs::mount_all().expect("Failed to mount vfs");
-    ensure_libgcc_runtime();
-
-    // -------------------------------------------------------------------------
-    // 步骤 2.5：2.sh 场景下，内核阶段确保 ld.so 就绪
-    // -------------------------------------------------------------------------
-    // 跨文件系统 symlink（ext4 /lib → tmpfs /tmp/lib）在 VFS 层可能
-    // 解析失败。直接把 ld.so 复制到 /lib/ 下作为普通文件更可靠。
-    // 此逻辑仅在 RUN_TYPE=2/3（2.sh / 3.sh）时编译，不影响初赛 LTP 路径。
-    if init_sh_name() != "1.sh" {
-        let fs = FS_CONTEXT.lock();
-
-        if fs.metadata("/lib").is_err() {
-            fs.create_dir("/lib", NodePermission::from_bits_truncate(0o755))
-                .expect("failed to create /lib");
-        }
-
-        #[cfg(target_arch = "riscv64")]
-        let (ld_src, ld_name) = (
-            "/usr/lib/riscv64-linux-gnu/ld-linux-riscv64-lp64d.so.1",
-            "ld-linux-riscv64-lp64d.so.1",
-        );
-        #[cfg(target_arch = "loongarch64")]
-        let (ld_src, ld_name) = (
-            "/usr/lib/loongarch64-linux-gnu/ld-linux-loongarch-lp64d.so.1",
-            "ld-linux-loongarch-lp64d.so.1",
-        );
-        #[cfg(not(any(target_arch = "riscv64", target_arch = "loongarch64")))]
-        let (ld_src, ld_name) = ("", "");
-
-        // 直接把 ld.so 复制到 /lib/ 下（普通文件，不依赖 symlink）。
-        // 先 unlink 旧的残废 symlink（如果有），再 write 普通文件。
-        let ld_dst = alloc::format!("/lib/{ld_name}");
-        if !ld_src.is_empty() {
-            // 删除旧的残废 symlink（如果有），忽略错误
-            let _ = fs.remove_file(&ld_dst);
-            match fs.read(ld_src) {
-                Ok(data) => {
-                    if let Err(e) = fs.write(&ld_dst, &data) {
-                        warn!("[kernel] failed to write ld.so to {ld_dst}: {e:?}");
-                    } else {
-                        warn!("[kernel] installed ld.so: {ld_dst} ({} bytes)", data.len());
-                    }
-                }
-                Err(e) => {
-                    warn!("[kernel] ld.so not found at {ld_src}: {e:?} — skipping, init script will handle");
-                }
-            }
-        }
-    }
+    // ld.so、libgcc_s 等运行库由各 init 脚本自行设置，内核不再干预。
 
     // -------------------------------------------------------------------------
     // 步骤 3：设置环境变量
@@ -322,27 +161,7 @@ fn main() {
     let (init_runner, init) = build_init_script();
 
     // -------------------------------------------------------------------------
-    // 步骤 5：预缓存 ELF 文件
-    // -------------------------------------------------------------------------
-    // 将常用 ELF 文件解析结果缓存到内存。
-    // 避免每次执行 busybox/sh 时重新解析 ELF 头，加速启动。
-    ax_println!("[prewarm] pre-warming {} ELF files...", CACHED_ELFS.len());
-    let pw_t0 = axhal::time::wall_time_nanos();
-    for elf in CACHED_ELFS {
-        if let Err(err) = insert_elf_cache(elf) {
-            // 文件不存在就静默跳过，其他错误打印
-            if err != LinuxError::ENOENT {
-                ax_println!("[prewarm]   skip: {elf}: {:?}", err);
-            }
-        } else {
-            ax_println!("[prewarm]   cached: {elf}");
-        }
-    }
-    let pw_t1 = axhal::time::wall_time_nanos();
-    ax_println!("[prewarm] pre-warm done in {:.2}s", (pw_t1 - pw_t0) as f64 / 1_000_000_000.0);
-
-    // -------------------------------------------------------------------------
-    // 步骤 6：执行 init 脚本
+    // 步骤 5：执行 init 脚本
     // -------------------------------------------------------------------------
     // Runtime detection: try busybox paths in order, avoid panic if
     // compile-time RUN_TYPE doesn't match the actual disk image.

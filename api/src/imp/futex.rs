@@ -1,4 +1,4 @@
-use core::sync::atomic::Ordering;
+ use core::sync::atomic::{AtomicU64, Ordering};
 
 use axerrno::{LinuxError, LinuxResult};
 use axhal::time::{TimeValue, monotonic_time, wall_time};
@@ -18,6 +18,8 @@ use crate::{
 };
 
 pub const ROBUST_LIST_LIMIT: usize = 2048;
+
+static FUTEX_TIMEOUT_LOG_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn assert_unsigned(value: u32) -> LinuxResult<u32> {
     if (value as i32) < 0 {
@@ -112,6 +114,17 @@ pub fn sys_futex(
             if let Some(timeout) = timeout {
                 let timed_out = futex.wq.wait_timeout_until(timeout, condition);
                 if timed_out {
+                    let seq = FUTEX_TIMEOUT_LOG_SEQ.fetch_add(1, Ordering::Relaxed);
+                    if seq < 4 || seq.is_power_of_two() {
+                        axlog::warn!(
+                            "[FUTEX_TIMEOUT] tid={} op={:#x} uaddr={:#x} expected={} observed={}",
+                            curr.id().as_u64(),
+                            futex_op,
+                            uaddr.address().as_usize(),
+                            value,
+                            *uaddr_ref,
+                        );
+                    }
                     return Err(LinuxError::ETIMEDOUT);
                 }
             } else {

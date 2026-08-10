@@ -91,10 +91,34 @@ pub fn shootdown_tlb(vaddr: VirtAddr) {
             "ecall",
             in("a7") 0x52464E43u64, // EID = "RFNC"
             in("a6") 1u64,            // FID = remote_sfence_vma
-            in("a0") 0u64,            // hart_mask
+            in("a0") u64::MAX,        // hart_mask = all harts
             in("a1") 0u64,            // hart_mask_base
             in("a2") vaddr.as_usize(),
             in("a3") 0x1000u64,       // size = 4K
+        );
+    }
+}
+
+/// TLB shootdown for a virtual address range on ALL harts.
+///
+/// This is cheaper than calling [`shootdown_tlb`] page-by-page when a clone or
+/// mprotect-style operation downgrades a long run of mappings. Locally we flush
+/// the whole TLB once, then use SBI RFENCE to invalidate just `[start, start +
+/// size)` on remote harts.
+pub fn shootdown_tlb_range(start: VirtAddr, size: usize) {
+    if size == 0 {
+        return;
+    }
+    asm::sfence_vma_all();
+    unsafe {
+        core::arch::asm!(
+            "ecall",
+            in("a7") 0x52464E43u64, // EID = "RFNC"
+            in("a6") 1u64,          // FID = remote_sfence_vma
+            in("a0") u64::MAX,      // hart_mask = all harts
+            in("a1") 0u64,          // hart_mask_base
+            in("a2") start.as_usize(),
+            in("a3") size as u64,
         );
     }
 }

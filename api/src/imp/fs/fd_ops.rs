@@ -11,6 +11,7 @@ use linux_raw_sys::general::{
     O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOATIME, O_NOFOLLOW, O_NONBLOCK,
     O_PATH, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
 };
+use starry_core::page_cache::{begin_file_write, end_file_write, invalidate_file_page_cache};
 use starry_core::task::{StarryTaskExt, current, current_umask};
 
 use crate::{
@@ -28,6 +29,16 @@ const LOCK_SH: c_int = 1;
 const LOCK_EX: c_int = 2;
 const LOCK_NB: c_int = 4;
 const LOCK_UN: c_int = 8;
+
+fn is_debug_build_io_path(path: &str) -> bool {
+    let in_debug_build = path.contains("/work/tgoskits/target/debug/build/")
+        || path.contains("/work/macrocheck-target/debug/build/");
+    in_debug_build
+        && (path.ends_with(".o")
+            || path.ends_with(".a")
+            || path.contains("/build_script_build")
+            || path.ends_with("/build-script-build"))
+}
 
 fn check_open_mode_bits(mode: NodePermission, file_uid: u32, file_gid: u32, uid: u32, gid: u32, flags: u32) -> LinuxResult<()> {
     if uid == 0 || flags & O_PATH != 0 {
@@ -150,6 +161,7 @@ pub fn sys_openat(
     let options = flags_to_options(flags, mode, (euid, egid));
     with_fs(dirfd, |fs| {
         let mut created_owner = None;
+        let mut trunc_target = None;
 
         let resolved = if flags_u32 & O_NOFOLLOW != 0 {
             fs.resolve_no_follow(path)
@@ -171,6 +183,9 @@ pub fn sys_openat(
                 }
 
                 let meta = loc.metadata()?;
+                  if flags_u32 & O_TRUNC != 0 && meta.node_type == NodeType::RegularFile {
+                      trunc_target = Some((loc.mountpoint().device(), loc.inode()));
+                  }
                 if flags_u32 & O_NOATIME != 0 && euid != 0 && meta.uid != euid {
                     return Err(LinuxError::EPERM);
                 }
@@ -199,7 +214,25 @@ pub fn sys_openat(
             Err(err) => return Err(err),
         }
 
-        let result = options.open(fs, path)?;
+        if let Some((device, inode)) = trunc_target {
+            begin_file_write(device, inode);
+            // #region debug-point A:open-trunc
+            if is_debug_build_io_path(path) {
+                warn!(
+                    "[BUILD_IO_TRUNC] path={} dev={} ino={} flags={:#x}",
+                    path, device, inode, flags_u32
+                );
+            }
+            // #endregion debug-point A:open-trunc
+        }
+        let result = options.open(fs, path);
+        if let Some((device, inode)) = trunc_target {
+            if result.is_ok() {
+                invalidate_file_page_cache(device, inode);
+            }
+            end_file_write(device, inode);
+        }
+        let result = result?;
         if let (Some(owner), OpenResult::File(file)) = (created_owner, &result) {
             // 中文注释：普通文件新建后也要像 Linux 一样继承父目录的 SGID 组，
             // 否则 `open10` 这类用例会看到新文件仍错误地落在进程自身 gid 上。

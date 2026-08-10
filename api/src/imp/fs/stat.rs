@@ -306,7 +306,7 @@ pub fn sys_faccessat2(
     use linux_raw_sys::general::{AT_EACCESS, AT_SYMLINK_NOFOLLOW};
 
     let path = nullable!(path.get_as_str())?;
-    info!("sys_faccessat2 <= dirfd: {}, path: {:?}, mode: {}, flags: {}", dirfd, path, mode, flags);
+    debug!("sys_faccessat2 <= dirfd: {}, path: {:?}, mode: {}, flags: {}", dirfd, path, mode, flags);
 
     const VALID_FLAGS: u32 = AT_EACCESS | AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH;
     if flags & !VALID_FLAGS != 0 {
@@ -322,6 +322,13 @@ pub fn sys_faccessat2(
     } else {
         (sys_getuid()? as u32, sys_getgid()? as u32)
     };
+
+    if mode == 0 {
+        // `F_OK` is the hottest `cargo/rustc` probe. Avoid the extra parent-directory
+        // walk here and let the normal path resolution do the existence check once.
+        let _ = resolve_at(dirfd, path, flags)?;
+        return Ok(0);
+    }
 
     if let Some(path) = path {
         check_parent_search_perm(dirfd, path, uid, gid)?;

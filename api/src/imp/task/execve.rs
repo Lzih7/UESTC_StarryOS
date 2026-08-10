@@ -56,7 +56,6 @@ pub fn sys_execve(
     envp: UserConstPtr<UserConstPtr<c_char>>,
 ) -> LinuxResult<isize> {
     let path = path.get_as_str()?.to_string();
-    trace!("[execve] path='{}'", path);
 
     let args = nullable!(argv.get_as_null_terminated())?
         .unwrap_or(&[])
@@ -80,6 +79,12 @@ pub fn sys_execve(
 
     let curr = current();
     let ext = StarryTaskExt::of(&curr);
+    warn!(
+        "[EXEC] tid={} pid={} path='{}'",
+        curr.id().as_u64(),
+        ext.thread.process().pid(),
+        path
+    );
 
     if ext.thread.process().threads().len() > 1 {
         let process = ext.thread.process().clone();
@@ -208,9 +213,22 @@ pub fn sys_execve(
         0,
         _tp,
     );
-    debug!(
-        "[execve ok] path='{}' entry={:#x} sp={:#x} tp={:#x}",
+    warn!(
+        "[EXEC_OK] tid={} pid={} path='{}' entry={:#x} sp={:#x} tp={:#x}",
+        curr.id().as_u64(),
+        ext.thread.process().pid(),
         path, entry_point.as_usize(), user_stack_base.as_usize(), _tp
     );
+
+    // `vfork()` / `clone(CLONE_VFORK)` 子进程 `execve()` 成功后必须唤醒父进程。
+    // 此时子进程已经切换到新地址空间，父进程可以安全恢复执行。
+    if ext.process_data().is_vfork_child
+        && let Some(parent) = ext.thread.process().parent()
+        && let Some(parent_data) = parent.data::<starry_core::task::ProcessData>()
+    {
+        parent_data.vfork_done.store(true, Ordering::Release);
+        parent_data.vfork_wq.notify_all(false);
+    }
+
     Ok(0)
 }

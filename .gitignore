@@ -48,3 +48,6 @@ test-case/
 # TFTP server root (kernel/images for VF2 download)
 /tftpboot/
 img_decode/
+scripts/ref-linux/
+.tmp_image_extract/
+backup/

@@ -74,7 +74,7 @@ fn take_waitable_stopped_child<'a>(
 
 pub fn sys_waitpid(pid: i32, exit_code_ptr: UserPtr<i32>, options: u32) -> LinuxResult<isize> {
     let options = WaitOptions::from_bits(options).ok_or(LinuxError::EINVAL)?;
-    info!("sys_waitpid <= pid: {:?}, options: {:?}", pid, options);
+    debug!("sys_waitpid <= pid: {:?}, options: {:?}", pid, options);
 
     let curr = current();
     let ext = StarryTaskExt::of(&curr);
@@ -133,7 +133,11 @@ pub fn sys_waitpid(pid: i32, exit_code_ptr: UserPtr<i32>, options: u32) -> Linux
             axtask::yield_now();
             return Ok(0);
         } else {
-            process_data.child_exit_wq.wait();
+            process_data.child_exit_wq.wait_until(|| {
+                children.iter().any(|child| child.is_zombie())
+                    || (options.contains(WaitOptions::WUNTRACED)
+                        && take_waitable_stopped_child(&children, false).is_some())
+            });
         }
     }
 }
