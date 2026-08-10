@@ -77,8 +77,33 @@ fn handle_page_fault(vaddr: VirtAddr, access_flags: MappingFlags, is_user: bool)
 /// LA64 Address Error handler: 用户态 ADE（如 proc-macro / lld 数据损坏）
 /// → 杀进程，不 panic。等效 Linux SIGBUS。
 #[register_trap_handler(ADDRESS_ERROR)]
-fn handle_address_error(badv: VirtAddr, _from_user: bool) -> bool {
-    warn!("[ADE] badv={:#x} — force exit", badv);
+fn handle_address_error(badv: VirtAddr, era: VirtAddr, _from_user: bool) -> bool {
+    let curr = current();
+    let ext = StarryTaskExt::of(&curr);
+    let tid = curr.id().as_u64();
+    let pid = ext.thread.process().pid();
+    let exe = ext.process_data().exe_path.read().clone();
+    let (era_area, badv_area) = {
+        let aspace = ext.process_data().aspace.lock();
+        (
+            aspace
+                .describe_vaddr(era)
+                .unwrap_or_else(|| String::from("<none/unmapped>")),
+            aspace
+                .describe_vaddr(badv)
+                .unwrap_or_else(|| String::from("<none/unmapped>")),
+        )
+    };
+    warn!(
+        "[ADE→SIGSEGV] pid={} tid={} exe={} era={:#x} ({}) badv={:#x} ({})",
+        pid,
+        tid,
+        exe,
+        era.as_usize(),
+        era_area,
+        badv.as_usize(),
+        badv_area
+    );
     force_exit_current(139);
 }
 

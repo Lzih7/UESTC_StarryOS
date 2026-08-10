@@ -20,14 +20,14 @@ case "$ARCH" in
         BIN_SUFFIX="_riscv64-qemu-virt.bin"
         BUILD_TARGET="rv_build"
         QEMU_ARGS="BUS=mmio"
-        LOCAL_QEMU="/Users/liubin/work/qemu-10.0.2/build/qemu-system-riscv64-unsigned"
+        LOCAL_QEMU="/Users/liubin/tools/qemu/qemu-10.0.2/build/qemu-system-riscv64-unsigned"
         QEMU_FALLBACK="qemu-system-riscv64"
         ;;
     loongarch64)
         BIN_SUFFIX="_loongarch64-qemu-virt.bin"
         BUILD_TARGET="la_build"
         QEMU_ARGS=""
-        LOCAL_QEMU="/Users/liubin/work/qemu-10.0.2/build/qemu-system-loongarch64-unsigned"
+        LOCAL_QEMU="/Users/liubin/tools/qemu/qemu-10.0.2/build/qemu-system-loongarch64-unsigned"
         QEMU_FALLBACK="qemu-system-loongarch64"
         ;;
     *)
@@ -48,6 +48,23 @@ case "$RUN_TYPE" in
     *) echo "错误: 不支持的 RUN_TYPE=$RUN_TYPE (期望 1/2/3)"; exit 1 ;;
 esac
 
+# 把 Docker 构建产物 code_*.bin / code_*.elf symlink 到宿主期望名。
+# riscv64 的 justrun 加载 .bin，loongarch64 加载 .elf，两个都补齐。
+ensure_kernel_symlinks() {
+    local bin_base="${BIN_SUFFIX%.bin}"
+    local host_base
+    host_base="$(basename "$PWD")"
+    local src dst ext
+    for ext in bin elf; do
+        src="code${bin_base}.${ext}"
+        dst="${host_base}${bin_base}.${ext}"
+        if [ -f "$src" ]; then
+            ln -sf "$src" "$dst"
+            echo "  symlink: $src -> $dst"
+        fi
+    done
+}
+
 # ─── build：Docker 内构建内核 ─────────────────────────────
 cmd_build() {
     LOG="${LOG:-warn}"
@@ -60,13 +77,7 @@ cmd_build() {
         --privileged --shm-size=8g \
         "$DOCKER_IMG" \
         make "$BUILD_TARGET" RUN_TYPE="$RUN_TYPE" LOG="$LOG"
-    # Docker 内目录名是 /code，二进制叫 code<BIN_SUFFIX>；symlink 到宿主期望名
-    DOCKER_BIN="code$BIN_SUFFIX"
-    EXPECTED="$(basename "$PWD")$BIN_SUFFIX"
-    if [ -f "$DOCKER_BIN" ] && [ ! -f "$EXPECTED" ]; then
-        ln -sf "$DOCKER_BIN" "$EXPECTED"
-        echo "=== symlink: $DOCKER_BIN -> $EXPECTED ==="
-    fi
+    ensure_kernel_symlinks
     echo "=== 构建完成，运行 ./local.sh (或 ./local.sh run) 启动 QEMU ==="
 }
 
@@ -82,6 +93,8 @@ cmd_run() {
         loongarch64:3)  SMP="${SMP:-12}"; MEM="${MEM:-36G}"; DISK_IMG_DEFAULT="arceos/alpine-linux-loongarch64-ext4fs.img" ;;
         *) echo "错误: 不支持的 ARCH/RUN_TYPE 组合: $ARCH / $RUN_TYPE"; exit 1 ;;
     esac
+
+    ensure_kernel_symlinks
 
     # 检测内核
     REAL_BIN=$(ls -t *$BIN_SUFFIX 2>/dev/null | head -1)

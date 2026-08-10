@@ -172,11 +172,21 @@ pub fn sys_execve(
     unsafe {
         axhal::arch::write_page_table_root0(new_root);
     }
-    #[cfg(not(target_arch = "loongarch64"))]
+    #[cfg(target_arch = "riscv64")]
     unsafe {
         axhal::arch::write_page_table_root(new_root);
     }
     *aspace = new_aspace;
+    #[cfg(target_arch = "loongarch64")]
+    {
+        // LA: 必须做远程 shootdown 刷新所有 CPU 的用户空间 TLB，
+        // 否则其他 CPU 的 stale TLB 会读到旧 FileCache 页的损坏数据。
+        axhal::arch::shootdown_tlb_range(
+            memory_addr::VirtAddr::from(starry_config::USER_SPACE_BASE),
+            starry_config::USER_SPACE_SIZE,
+        );
+    }
+    #[cfg(not(target_arch = "loongarch64"))]
     axhal::arch::flush_tlb(None);
     drop(aspace);
 
@@ -207,18 +217,46 @@ pub fn sys_execve(
     //   - 从 init 继承的脏寄存器残留到 fork 后的子进程
     //   - 子进程执行间接跳转 `jr a4`(a4=残留值) → page fault
     // 用干净的 TrapFrame 完全替换，确保新程序从干净状态启动。
-    *tf = *axhal::arch::UspaceContext::new(
-        entry_point.as_usize(),
-        user_stack_base,
-        0,
-        _tp,
-    );
-    warn!(
-        "[EXEC_OK] tid={} pid={} path='{}' entry={:#x} sp={:#x} tp={:#x}",
-        curr.id().as_u64(),
-        ext.thread.process().pid(),
-        path, entry_point.as_usize(), user_stack_base.as_usize(), _tp
-    );
+    #[cfg(target_arch = "loongarch64")]
+    {
+        let argc = args.len();
+        let argv = user_stack_base.as_usize() + core::mem::size_of::<usize>();
+        let envp = argv + (argc + 1) * core::mem::size_of::<usize>();
+        let mut uctx = axhal::arch::UspaceContext::new(
+            entry_point.as_usize(),
+            user_stack_base,
+            argc,
+            _tp,
+        );
+        uctx.set_arg1(argv);
+        uctx.set_arg2(envp);
+        *tf = *uctx;
+        warn!(
+            "[EXEC_OK] tid={} pid={} path='{}' entry={:#x} sp={:#x} tp={:#x} argc={} argv={:#x} envp={:#x}",
+            curr.id().as_u64(),
+            ext.thread.process().pid(),
+            path, entry_point.as_usize(), user_stack_base.as_usize(), _tp, argc, argv, envp
+        );
+    }
+    #[cfg(not(target_arch = "loongarch64"))]
+    {
+        *tf = *axhal::arch::UspaceContext::new(
+            entry_point.as_usize(),
+            user_stack_base,
+            0,
+            _tp,
+        );
+        warn!(
+            "[EXEC_OK] tid={} pid={} path='{}' entry={:#x} sp={:#x} tp={:#x}",
+            curr.id().as_u64(),
+            ext.thread.process().pid(),
+            path, entry_point.as_usize(), user_stack_base.as_usize(), _tp
+        );
+    }
+
+    // 中文注释：诊断性节流，在成功切到新镜像后先主动让出一次 CPU，
+    // 把密集 posix_spawn/exec 尖峰摊平，便于判断 cagent 是否主要受时序影响。
+    super::maybe_pace_process_launch();
 
     // `vfork()` / `clone(CLONE_VFORK)` 子进程 `execve()` 成功后必须唤醒父进程。
     // 此时子进程已经切换到新地址空间，父进程可以安全恢复执行。

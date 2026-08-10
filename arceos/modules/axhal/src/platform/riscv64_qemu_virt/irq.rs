@@ -60,18 +60,15 @@ pub fn register_handler(scause: usize, handler: IrqHandler) -> bool {
 }
 
 /// Dispatches the IRQ.
-///
-/// This function is called by the common interrupt handler. It looks
-/// up in the IRQ handler table and calls the corresponding handler. If
-/// necessary, it also acknowledges the interrupt controller after handling.
 pub fn dispatch_irq(scause: usize) {
     with_cause!(
         scause,
         @TIMER => {
+            crate::arch::maybe_report_stalled_shootdown();
             trace!("IRQ: timer");
             TIMER_HANDLER();
         },
-        @EXT => crate::irq::dispatch_irq_common(0), // TODO: get IRQ number from PLIC
+        @EXT => crate::irq::dispatch_irq_common(0),
     );
 }
 

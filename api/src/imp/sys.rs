@@ -206,18 +206,30 @@ const fn pad_str(info: &str) -> [c_char; 65] {
     data
 }
 
+#[cfg(target_arch = "loongarch64")]
+const UTS_MACHINE: &str = "loongarch64";
+#[cfg(target_arch = "riscv64")]
+const UTS_MACHINE: &str = "riscv64";
+
 const UTSNAME: new_utsname = new_utsname {
     // 中文注释：LTP 的 uname01 只要求 `sysname` 与 Linux 保持一致。
     sysname: pad_str("Linux"),
     nodename: pad_str("Starry - machine[0]"),
     release: pad_str("10.0.0"),
     version: pad_str("10.0.0"),
-    machine: pad_str("10.0.0"),
+    machine: pad_str(UTS_MACHINE),
     domainname: pad_str("https://github.com/oscomp/starry-next"),
 };
 
 pub fn sys_uname(name: UserPtr<new_utsname>) -> LinuxResult<isize> {
-    *name.get_as_mut()? = UTSNAME;
+    // 逐字段写入，避免 LA 上 const 整体赋值只写前 4 字段的问题
+    let buf = name.get_as_mut()?;
+    buf.sysname = pad_str("Linux");
+    buf.nodename = pad_str("Starry");
+    buf.release = pad_str("10.0.0");
+    buf.version = pad_str("10.0.0");
+    buf.machine = pad_str(UTS_MACHINE);
+    buf.domainname = pad_str("");
     Ok(0)
 }
 

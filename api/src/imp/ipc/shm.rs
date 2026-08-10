@@ -943,6 +943,9 @@ pub fn sys_shmdt(shmaddr: usize) -> LinuxResult<isize> {
 
     let mut aspace = ext.process_data().aspace.lock();
     aspace.unmap(va_range.start, va_range.size())?;
+    #[cfg(target_arch = "loongarch64")]
+    axhal::arch::shootdown_tlb_range(va_range.start, va_range.size());
+    #[cfg(target_arch = "riscv64")]
     axhal::arch::flush_tlb(None);
 
     let mut shm_manager = SHM_MANAGER.lock();

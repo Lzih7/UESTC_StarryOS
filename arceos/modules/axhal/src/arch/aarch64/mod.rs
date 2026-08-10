@@ -7,6 +7,8 @@ use core::arch::asm;
 
 use aarch64_cpu::registers::{DAIF, TPIDR_EL0, TTBR0_EL1, TTBR1_EL1, VBAR_EL1};
 use memory_addr::{PhysAddr, VirtAddr};
+
+use crate::paging::MappingFlags;
 use tock_registers::interfaces::{Readable, Writeable};
 
 #[cfg(feature = "uspace")]
@@ -106,6 +108,19 @@ pub fn flush_tlb(vaddr: Option<VirtAddr>) {
 #[inline]
 pub fn flush_icache_all() {
     unsafe { asm!("ic iallu; dsb sy; isb") };
+}
+
+#[inline]
+pub fn lazy_user_mapping_requires_tlb_flush(_flags: MappingFlags) -> bool {
+    false
+}
+
+#[inline]
+pub fn sync_lazy_user_mapping(_flags: MappingFlags) {}
+
+#[inline]
+pub fn user_elf_segment_uses_filecache(_flags: MappingFlags) -> bool {
+    true
 }
 
 /// Sets the base address of the exception vector (writes `VBAR_EL1`).

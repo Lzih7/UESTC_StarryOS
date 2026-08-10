@@ -256,7 +256,12 @@ fn map_elf<'a>(
         // Read-only segment (text/rodata) backed by the page cache, with no
         // bss (filesz == memsz): map it shared + demand-paged from the cache.
         // No eager read, no per-process copy; multiple execs share the frames.
-        if is_ro && cache.is_some() && segement.filesz > 0 && segement.filesz == segement.memsz {
+        if is_ro
+            && cache.is_some()
+            && segement.filesz > 0
+            && segement.filesz == segement.memsz
+            && axhal::arch::user_elf_segment_uses_filecache(segement.flags)
+        {
             let provider: Arc<dyn axmm::FilePageProvider> = cache.unwrap().clone();
             uspace
                 .map_filecache(

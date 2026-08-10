@@ -98,6 +98,9 @@ impl From<MappingFlags> for PTEFlags {
         }
         if f.contains(MappingFlags::WRITE) {
             ret |= Self::W;
+            // On LoongArch, stores are gated by the D bit. Keep it in sync with
+            // WRITE so read-only/COW mappings actually fault on write.
+            ret |= Self::D;
         }
         if !f.contains(MappingFlags::EXECUTE) {
             ret |= Self::NX;
@@ -134,7 +137,7 @@ impl LA64PTE {
 
 impl GenericPTE for LA64PTE {
     fn new_page(paddr: PhysAddr, flags: MappingFlags, is_huge: bool) -> Self {
-        let mut flags = PTEFlags::from(flags) | PTEFlags::D;
+        let mut flags = PTEFlags::from(flags);
         if is_huge {
             flags |= PTEFlags::GH;
         }
@@ -153,7 +156,7 @@ impl GenericPTE for LA64PTE {
         self.0 = (self.0 & !Self::PHYS_ADDR_MASK) | (paddr.as_usize() as u64 & Self::PHYS_ADDR_MASK)
     }
     fn set_flags(&mut self, flags: MappingFlags, is_huge: bool) {
-        let mut flags = PTEFlags::from(flags) | PTEFlags::D;
+        let mut flags = PTEFlags::from(flags);
         if is_huge {
             flags |= PTEFlags::GH;
         }

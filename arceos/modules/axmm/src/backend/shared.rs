@@ -72,6 +72,8 @@ impl Backend {
                 // Deallocation is needn't if the page is not mapped.
             }
         }
+        #[cfg(target_arch = "loongarch64")]
+        axhal::arch::shootdown_tlb_range(start, pages.len() * pages.align as usize);
         true
     }
 }

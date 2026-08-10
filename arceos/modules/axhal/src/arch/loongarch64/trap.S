@@ -54,6 +54,7 @@ exception_entry_base:
     addi.d  $a1, $zero, 0
     bl      loongarch64_trap_handler
     RESTORE_REGS 0
+    ibar    0
     ertn
 
 .Lfrom_userspace:
@@ -62,6 +63,7 @@ exception_entry_base:
     addi.d  $a1, $zero, 1
     bl      loongarch64_trap_handler
     RESTORE_REGS 1
+    ibar    0
     ertn
 
 .section .text

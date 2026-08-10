@@ -8,6 +8,8 @@ use memory_addr::{PhysAddr, VirtAddr};
 use riscv::asm;
 use riscv::register::{satp, sstatus, stvec};
 
+use crate::paging::MappingFlags;
+
 #[cfg(feature = "uspace")]
 pub use self::context::UspaceContext;
 pub use self::context::{GeneralRegisters, TaskContext, TrapFrame};
@@ -121,6 +123,27 @@ pub fn shootdown_tlb_range(start: VirtAddr, size: usize) {
             in("a3") size as u64,
         );
     }
+}
+
+/// RV uses SBI RFENCE for remote shootdown — no software IPI, no stall tracking.
+#[inline]
+pub fn handle_tlb_ipi() {}
+
+/// RV uses SBI RFENCE for remote shootdown — no software IPI, no stall tracking.
+#[inline]
+pub fn maybe_report_stalled_shootdown() {}
+
+#[inline]
+pub fn lazy_user_mapping_requires_tlb_flush(_flags: MappingFlags) -> bool {
+    false
+}
+
+#[inline]
+pub fn sync_lazy_user_mapping(_flags: MappingFlags) {}
+
+#[inline]
+pub fn user_elf_segment_uses_filecache(_flags: MappingFlags) -> bool {
+    true
 }
 
 /// Writes Supervisor Trap Vector Base Address Register (`stvec`).

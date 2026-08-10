@@ -13,6 +13,8 @@
 
 use alloc::{
     collections::{btree_map::Entry, BTreeMap},
+    format,
+    string::String,
     sync::Arc,
     vec,
     vec::Vec,
@@ -21,17 +23,20 @@ use axerrno::LinuxResult;
 use axfs_ng::{File, FileFlags, FS_CONTEXT};
 use axhal::mem::phys_to_virt;
 use axhal::paging::PageSize;
+use axhal::time::monotonic_time_nanos;
 use axsync::Mutex;
 use axtask::yield_now;
 use memory_addr::{PhysAddr, VirtAddr, PAGE_SIZE_4K};
 use spin::lock_api::RwLock;
 
 use axmm::FilePageProvider;
+use crate::task::{StarryTaskExt, current};
 
 /// Read-ahead cluster size (pages). On a cache miss we also populate the next
 /// `READAHEAD_PAGES` sequential pages, amortizing per-page fault trap cost for
 /// the (sequential) text/rodata access pattern.
 const READAHEAD_PAGES: u64 = 32;
+const PAGE_CACHE_WAIT_LOG_NS: u64 = 2_000_000_000;
 
 /// A per-file page cache: maps page index → owned physical frame.
 pub struct FilePageCache {
@@ -197,7 +202,19 @@ impl FilePageProvider for FilePageCache {
 /// Global registry: file identity → its page cache.
 static FILE_PAGE_CACHE: RwLock<BTreeMap<(u64, u64, u64), Arc<FilePageCache>>> =
     RwLock::new(BTreeMap::new());
-static ACTIVE_FILE_WRITES: RwLock<BTreeMap<(u64, u64), usize>> =
+struct ActiveFileWriteOwner {
+    op: &'static str,
+    path: Option<Arc<str>>,
+    count: usize,
+}
+
+struct ActiveFileWriteState {
+    total: usize,
+    last_path: Option<Arc<str>>,
+    owners: BTreeMap<(u32, u64), ActiveFileWriteOwner>,
+}
+
+static ACTIVE_FILE_WRITES: RwLock<BTreeMap<(u64, u64), ActiveFileWriteState>> =
     RwLock::new(BTreeMap::new());
 
 fn get_or_create_file_cache_inner(
@@ -225,7 +242,12 @@ fn try_get_or_create_file_cache_while_quiescent(
     read_page: Arc<dyn Fn(u64, &mut [u8]) + Send + Sync>,
 ) -> Option<Arc<FilePageCache>> {
     let writes = ACTIVE_FILE_WRITES.read();
-    if writes.get(&(file_id.0, file_id.1)).copied().unwrap_or(0) > 0 {
+    if writes
+        .get(&(file_id.0, file_id.1))
+        .map(|state| state.total)
+        .unwrap_or(0)
+        > 0
+    {
         return None;
     }
     Some(get_or_create_file_cache_inner(
@@ -233,21 +255,52 @@ fn try_get_or_create_file_cache_while_quiescent(
     ))
 }
 
-pub fn begin_file_write(device: u64, inode: u64) {
+pub fn begin_file_write(device: u64, inode: u64, path: Option<&str>, op: &'static str) {
+    let curr = current();
+    let tid = curr.id().as_u64();
+    let pid = StarryTaskExt::of(&curr).thread.process().pid();
     {
         let mut writes = ACTIVE_FILE_WRITES.write();
-        let writers = writes.entry((device, inode)).or_insert(0);
-        *writers += 1;
+        let state = writes.entry((device, inode)).or_insert_with(|| ActiveFileWriteState {
+            total: 0,
+            last_path: None,
+            owners: BTreeMap::new(),
+        });
+        state.total += 1;
+        if let Some(path) = path {
+            state.last_path = Some(Arc::from(path));
+        }
+        let owner = state
+            .owners
+            .entry((pid, tid))
+            .or_insert_with(|| ActiveFileWriteOwner {
+                op,
+                path: path.map(Arc::from),
+                count: 0,
+            });
+        owner.op = op;
+        if owner.path.is_none() {
+            owner.path = path.map(Arc::from);
+        }
+        owner.count += 1;
     }
 }
 
 pub fn end_file_write(device: u64, inode: u64) {
+    let curr = current();
+    let tid = curr.id().as_u64();
+    let pid = StarryTaskExt::of(&curr).thread.process().pid();
     {
         let mut writes = ACTIVE_FILE_WRITES.write();
-        if let Some(writers) = writes.get_mut(&(device, inode)) {
-            *writers = writers.saturating_sub(1);
-            let rem = *writers;
-            if rem == 0 {
+        if let Some(state) = writes.get_mut(&(device, inode)) {
+            state.total = state.total.saturating_sub(1);
+            if let Some(owner) = state.owners.get_mut(&(pid, tid)) {
+                owner.count = owner.count.saturating_sub(1);
+                if owner.count == 0 {
+                    state.owners.remove(&(pid, tid));
+                }
+            }
+            if state.total == 0 {
                 writes.remove(&(device, inode));
             }
         }
@@ -258,12 +311,48 @@ fn active_file_writers(device: u64, inode: u64) -> usize {
     ACTIVE_FILE_WRITES
         .read()
         .get(&(device, inode))
-        .copied()
+        .map(|state| state.total)
         .unwrap_or(0)
 }
 
-fn wait_for_quiescent_file(device: u64, inode: u64) {
+fn active_file_writers_debug(device: u64, inode: u64, fallback_path: &str) -> Option<(usize, Arc<str>, String)> {
+    let writes = ACTIVE_FILE_WRITES.read();
+    let state = writes.get(&(device, inode))?;
+    let path = state
+        .last_path
+        .clone()
+        .unwrap_or_else(|| Arc::from(fallback_path));
+    let mut holders = String::new();
+    for ((pid, tid), owner) in state.owners.iter().take(6) {
+        if !holders.is_empty() {
+            holders.push_str(" | ");
+        }
+        let owner_path = owner.path.as_deref().unwrap_or(path.as_ref());
+        holders.push_str(&format!(
+            "pid={} tid={} op={} count={} path={}",
+            pid, tid, owner.op, owner.count, owner_path
+        ));
+    }
+    Some((state.total, path, holders))
+}
+
+fn wait_for_quiescent_file(path: &str, device: u64, inode: u64) {
+    let mut last_log_ns = 0;
     while active_file_writers(device, inode) > 0 {
+        let now_ns = monotonic_time_nanos();
+        if last_log_ns == 0 || now_ns.saturating_sub(last_log_ns) >= PAGE_CACHE_WAIT_LOG_NS {
+            if let Some((total, tracked_path, holders)) = active_file_writers_debug(device, inode, path) {
+                axlog::ax_println!(
+                    "[PAGE_CACHE_WAIT] path={} dev={} ino={} active_writers={} holders={}",
+                    tracked_path,
+                    device,
+                    inode,
+                    total,
+                    holders
+                );
+            }
+            last_log_ns = now_ns;
+        }
         yield_now();
     }
 }
@@ -344,7 +433,7 @@ pub fn get_or_create_file_cache(path: &str) -> LinuxResult<Arc<FilePageCache>> {
                 return Ok(cache);
             }
         }
-        wait_for_quiescent_file(file_id.0, file_id.1);
+        wait_for_quiescent_file(path, file_id.0, file_id.1);
     }
 }
 

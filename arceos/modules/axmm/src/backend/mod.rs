@@ -205,10 +205,17 @@ impl MappingBackend for Backend {
             Self::FileCache { align, .. } | Self::FileCacheShared { align, .. } => {
                 Self::protect_filecache(start, size, new_flags, page_table, align)
             }
-            _ => page_table
-                .protect_region(start, size, new_flags, true)
-                .map(|tlb| tlb.ignore())
-                .is_ok(),
+            _ => {
+                let res = page_table
+                    .protect_region(start, size, new_flags, true)
+                    .map(|tlb| tlb.ignore())
+                    .is_ok();
+                #[cfg(target_arch = "loongarch64")]
+                if res {
+                    axhal::arch::shootdown_tlb_range(start, size);
+                }
+                res
+            }
         }
     }
 }

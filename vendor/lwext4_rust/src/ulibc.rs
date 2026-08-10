@@ -20,12 +20,38 @@ mod uprint {
     #[cfg(not(feature = "print"))]
     #[linkage = "weak"]
     #[unsafe(no_mangle)]
-    unsafe extern "C" fn printf(str: *const c_char, _args: ...) -> c_int {
-        use core::ffi::CStr;
-        let c_str = unsafe { CStr::from_ptr(str) };
-        //let arg1 = args.arg::<usize>();
+    unsafe extern "C" fn printf(str: *const c_char, mut args: ...) -> c_int {
+        use core::ffi::{CStr, c_int};
 
-        info!("[lwext4] {:?}", c_str);
+        let c_str = unsafe { CStr::from_ptr(str) };
+        let fmt = c_str.to_string_lossy();
+
+        // lwext4 assertions print "file: %s line: %d" before entering an infinite
+        // loop. Decode those arguments here so LOG=warn can still surface the
+        // exact failure site instead of silently hanging.
+        if fmt.contains("%s") && fmt.contains("%d") {
+            let file_ptr: *const c_char = args.arg::<*const c_char>();
+            let line: c_int = args.arg::<c_int>();
+            let file_name: alloc::borrow::Cow<str> = if file_ptr.is_null() {
+                "(null)".into()
+            } else {
+                unsafe { CStr::from_ptr(file_ptr) }.to_string_lossy()
+            };
+            warn!("[lwext4] assertion failed: {}:{}", file_name, line);
+        } else if fmt.contains("%d") {
+            let val: c_int = args.arg::<c_int>();
+            warn!("[lwext4] {} (val={})", fmt, val);
+        } else if fmt.contains("%s") {
+            let ptr: *const c_char = args.arg::<*const c_char>();
+            let s: alloc::borrow::Cow<str> = if ptr.is_null() {
+                "(null)".into()
+            } else {
+                unsafe { CStr::from_ptr(ptr) }.to_string_lossy()
+            };
+            warn!("[lwext4] {} (s={})", fmt, s);
+        } else {
+            // warn!("[lwext4] {}", fmt);
+        }
         0
     }
 }

@@ -3,6 +3,7 @@ use loongArch64::register::{
     badv,
     estat::{self, Exception, Trap},
 };
+use memory_addr::VirtAddr;
 use page_table_entry::MappingFlags;
 
 core::arch::global_asm!(
@@ -72,19 +73,20 @@ fn loongarch64_trap_handler(tf: &mut TrapFrame, from_user: bool) {
         }
         Trap::Exception(Exception::MemoryAccessAddressError)
         | Trap::Exception(Exception::FetchInstructionAddressError) => {
-            use core::sync::atomic::{AtomicU64, Ordering};
-            static ADE_COUNT: AtomicU64 = AtomicU64::new(0);
             let badv = va!(badv::read().raw());
-            let n = ADE_COUNT.fetch_add(1, Ordering::Relaxed);
-            if n < 5 {
+            if from_user {
                 axlog::warn!(
-                    "[ADE] era={:#x} badv={:#x} {}=> skip",
-                    tf.era, badv, if from_user { "(user)" } else { "(kernel)" }
+                    "[ADE] era={:#x} badv={:#x} ra={:#x} sp={:#x} (user) -> SIGSEGV",
+                    tf.era, badv, tf.regs.ra, tf.regs.sp
                 );
-            } else if n == 5 {
-                axlog::warn!("[ADE] suppressing further ADE messages...");
+                handle_trap!(ADDRESS_ERROR, badv, VirtAddr::from(tf.era), from_user);
+            } else {
+                axlog::warn!(
+                    "[ADE] era={:#x} badv={:#x} (kernel) -> return to ra={:#x}",
+                    tf.era, badv, tf.regs.ra
+                );
+                tf.era = tf.regs.ra;
             }
-            tf.era += 4; // 跳过坏指令
         }
         Trap::Exception(Exception::Breakpoint) => handle_breakpoint(&mut tf.era),
         Trap::Interrupt(_) => {
@@ -92,12 +94,32 @@ fn loongarch64_trap_handler(tf: &mut TrapFrame, from_user: bool) {
             handle_trap!(IRQ, irq_num);
         }
         _ => {
-            panic!(
-                "Unhandled trap {:?} @ {:#x}:\n{:#x?}",
-                estat.cause(),
-                tf.era,
-                tf
-            );
+            if from_user {
+                axlog::warn!(
+                    "[UNHANDLED_USER_TRAP] {:?} @ era={:#x} ra={:#x} -> kill process",
+                    estat.cause(),
+                    tf.era,
+                    tf.regs.ra
+                );
+                handle_trap!(
+                    ADDRESS_ERROR,
+                    VirtAddr::from(tf.era),
+                    VirtAddr::from(tf.era),
+                    from_user
+                );
+                panic!(
+                    "unreachable: ADDRESS_ERROR handler returned for {:?} @ {:#x}",
+                    estat.cause(),
+                    tf.era
+                );
+            } else {
+                panic!(
+                    "Unhandled trap {:?} @ {:#x}:\n{:#x?}",
+                    estat.cause(),
+                    tf.era,
+                    tf
+                );
+            }
         }
     }
     crate::trap::post_trap_callback(tf, from_user);

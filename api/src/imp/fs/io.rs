@@ -382,7 +382,7 @@ pub fn sys_truncate(path: UserConstPtr<c_char>, length: __kernel_off_t) -> Linux
     let meta = file.metadata()?;
     let guarded = meta.node_type == NodeType::RegularFile;
     if guarded {
-        begin_file_write(meta.device, meta.inode);
+        begin_file_write(meta.device, meta.inode, Some(path), "truncate");
     }
     let result = resize_file(file.access(FileFlags::WRITE)?, length as _);
     if guarded {

@@ -19,7 +19,7 @@ pub static PAGE_FAULT: [fn(VirtAddr, MappingFlags, bool) -> bool];
 
 /// A slice of address error handler functions (LA64 ADE, equivalent to SIGBUS).
 #[def_trap_handler]
-pub static ADDRESS_ERROR: [fn(VirtAddr, bool) -> bool];
+pub static ADDRESS_ERROR: [fn(VirtAddr, VirtAddr, bool) -> bool];
 
 /// Callback invoked right before panicking on an unhandled trap.
 ///

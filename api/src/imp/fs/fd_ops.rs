@@ -215,7 +215,7 @@ pub fn sys_openat(
         }
 
         if let Some((device, inode)) = trunc_target {
-            begin_file_write(device, inode);
+            begin_file_write(device, inode, Some(path), "open_trunc");
             // #region debug-point A:open-trunc
             if is_debug_build_io_path(path) {
                 warn!(

@@ -65,7 +65,7 @@ pub(crate) fn alloc_frame(zeroed: bool, align: PageSize) -> Option<PhysAddr> {
 /// - This function assumes that the provided `frame` was allocated using `alloc_frame`,
 ///   otherwise undefined behavior may occur.
 /// - If the deallocation fails, the function will call `panic!`. Details about
-///   the failure can be obtained from the global memory allocator’s error messages.
+///   the failure can be obtained from the global memory allocator's error messages.
 pub(crate) fn dealloc_frame(frame: PhysAddr, align: PageSize) {
     #[cfg(feature = "cow")]
     if frame_table().dec_ref(frame) > 1 {
@@ -74,6 +74,10 @@ pub(crate) fn dealloc_frame(frame: PhysAddr, align: PageSize) {
 
     let vaddr = phys_to_virt(frame);
     let page_size: usize = align.into();
+    #[cfg(target_arch = "loongarch64")]
+    unsafe {
+        core::ptr::write_bytes(vaddr.as_mut_ptr(), 0, page_size);
+    }
     let num_pages = page_size / PAGE_SIZE_4K;
     global_allocator().dealloc_pages(vaddr.as_usize(), num_pages, UsageKind::UserMem);
 }
@@ -139,16 +143,33 @@ impl Backend {
         align: PageSize,
     ) -> bool {
         debug!("unmap_alloc: [{:#x}, {:#x})", start, start + size);
+        #[cfg(target_arch = "loongarch64")]
+        let mut freed_frames: alloc::vec::Vec<(PhysAddr, PageSize)> = alloc::vec::Vec::new();
         if let Some(iter) = PageIterWrapper::new(start, start + size, align) {
             for addr in iter {
                 if let Ok((frame, _page_size, tlb)) = pt.unmap(addr) {
                     // Deallocate the physical frame if there is a mapping in the
                     // page table.
-                    tlb.flush();
-                    dealloc_frame(frame, align);
+                    #[cfg(target_arch = "riscv64")]
+                    {
+                        tlb.flush();
+                        dealloc_frame(frame, align);
+                    }
+                    #[cfg(target_arch = "loongarch64")]
+                    {
+                        tlb.ignore();
+                        freed_frames.push((frame, align));
+                    }
                 } else {
                     // Deallocation is needn't if the page is not mapped.
                 }
+            }
+        }
+        #[cfg(target_arch = "loongarch64")]
+        {
+            axhal::arch::shootdown_tlb_range(start, size);
+            for (frame, page_align) in freed_frames {
+                dealloc_frame(frame, page_align);
             }
         }
         true

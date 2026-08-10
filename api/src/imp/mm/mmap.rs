@@ -208,8 +208,13 @@ fn read_file_range(file: &mut axfs_ng::File<RawMutex>, offset: u64, buf: &mut [u
 fn write_file_range(file: &mut axfs_ng::File<RawMutex>, offset: u64, buf: &[u8]) -> LinuxResult<()> {
     let meta = file.metadata()?;
     let guarded = meta.node_type == axfs_ng_vfs::NodeType::RegularFile;
+    let debug_path = if guarded {
+        file.inner().absolute_path().ok().map(|p| format!("{}", p))
+    } else {
+        None
+    };
     if guarded {
-        begin_file_write(meta.device, meta.inode);
+        begin_file_write(meta.device, meta.inode, debug_path.as_deref(), "mmap_writeback");
     }
     let mut done = 0;
     let result = (|| {
@@ -869,6 +874,9 @@ pub fn sys_munmap(addr: usize, length: usize) -> LinuxResult<isize> {
         start_addr.as_usize(),
         start_addr.as_usize() + length,
     );
+    #[cfg(target_arch = "loongarch64")]
+    axhal::arch::shootdown_tlb_range(start_addr, length);
+    #[cfg(target_arch = "riscv64")]
     axhal::arch::flush_tlb(None);
     Ok(0)
 }
@@ -981,6 +989,9 @@ pub fn sys_madvise(addr: usize, length: usize, advice: i32) -> LinuxResult<isize
                         .map_alloc(start, length, flags, false, align)
                         .map_err(|_| LinuxError::ENOMEM)?;
                 }
+                #[cfg(target_arch = "loongarch64")]
+                axhal::arch::shootdown_tlb_range(start, length);
+                #[cfg(target_arch = "riscv64")]
                 axhal::arch::flush_tlb(None);
                 Ok(0)
             } else {

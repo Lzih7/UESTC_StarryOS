@@ -79,6 +79,8 @@ impl Backend {
                 }
             }
         }
+        #[cfg(target_arch = "loongarch64")]
+        axhal::arch::shootdown_tlb_range(start, size);
         true
     }
 
@@ -100,10 +102,13 @@ impl Backend {
             if pt.query(va).is_ok() {
                 if let Ok((_, tlb)) = pt.protect(va, new_flags) {
                     tlb.flush();
+                    axhal::arch::sync_lazy_user_mapping(new_flags);
                 }
             }
             cur += page_size;
         }
+        #[cfg(target_arch = "loongarch64")]
+        axhal::arch::shootdown_tlb_range(start, size);
         true
     }
 
@@ -133,6 +138,7 @@ impl Backend {
         if pt.query(vaddr).is_ok() {
             if let Ok((_, tlb)) = pt.protect(vaddr, flags) {
                 tlb.flush();
+                axhal::arch::sync_lazy_user_mapping(flags);
             }
             return true;
         }
@@ -170,7 +176,12 @@ impl Backend {
                 // backend). Calling flush() here would issue a global TLB
                 // shootdown per fault, which is catastrophic for large binaries
                 // (e.g. cargo's 26 MiB text) under SMP.
-                tlb.ignore();
+                if axhal::arch::lazy_user_mapping_requires_tlb_flush(flags) {
+                    tlb.flush();
+                } else {
+                    tlb.ignore();
+                }
+                axhal::arch::sync_lazy_user_mapping(flags);
                 true
             }
             Err(_) => {
@@ -178,6 +189,7 @@ impl Backend {
                 // the existing mapping instead.
                 if let Ok((_, tlb)) = pt.protect(vaddr, flags) {
                     tlb.flush();
+                    axhal::arch::sync_lazy_user_mapping(flags);
                     true
                 } else {
                     false

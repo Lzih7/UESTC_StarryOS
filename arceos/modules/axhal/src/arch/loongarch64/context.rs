@@ -248,6 +248,7 @@ impl UspaceContext {
                 LDD      $tp,   $sp, 2
                 LDD      $r21,  $sp, 21
                 LDD      $sp,   $sp, 3       // user sp
+                ibar     0
                 ertn",
                 tf = in (reg) &self.0,
                 kstack_top = in(reg) kstack_top.as_usize(),

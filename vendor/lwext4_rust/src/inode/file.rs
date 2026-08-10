@@ -28,7 +28,10 @@ impl<Hal: SystemHal> InodeRef<Hal> {
     fn get_inode_fblock_read(&mut self, block: u32) -> Ext4Result<u64> {
         unsafe {
             let mut fblock = 0u64;
-            ext4_fs_get_inode_dblk_idx(self.inner.as_mut(), block, &mut fblock, false)
+            // Read path already treats fblock==0 as a sparse hole and fills zeros.
+            // Allow unwritten extents here so sparse/dynamic files don't trip the
+            // ext4-side assert before read_at() can handle the hole.
+            ext4_fs_get_inode_dblk_idx(self.inner.as_mut(), block, &mut fblock, true)
                 .context("ext4_fs_get_inode_dblk_idx")?;
             Ok(fblock)
         }

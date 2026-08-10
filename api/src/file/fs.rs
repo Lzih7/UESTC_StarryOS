@@ -5,6 +5,7 @@ use axerrno::{LinuxError, LinuxResult};
 use axfs_ng::fs::ext4::Inode as Ext4Inode;
 use axfs_ng::{FS_CONTEXT, FsContext};
 use axfs_ng_vfs::{DeviceId, Location, Metadata, NodeType};
+use axhal::time::monotonic_time_nanos;
 use axio::{PollState, Read, Seek, SeekFrom};
 use axsync::{Mutex, MutexGuard, RawMutex};
 use linux_raw_sys::general::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW};
@@ -15,6 +16,8 @@ use super::{FileLike, Kstat, get_file_like};
 
 static SPECIAL_RDEV_TABLE: RwLock<BTreeMap<(u64, u64), DeviceId>> = RwLock::new(BTreeMap::new());
 const EXT4_BULK_ARCHIVE_CHUNK: usize = 8 * 1024 * 1024;
+const BUILD_IO_PROGRESS_STEP: u64 = 128 * 1024 * 1024;
+const BUILD_IO_SLOW_WRITE_NS: u64 = 3_000_000_000;
 
 fn is_debug_build_io_path(path: &str) -> bool {
     let in_debug_build = path.contains("/work/tgoskits/target/debug/build/")
@@ -31,6 +34,23 @@ fn preferred_bulk_write_chunk(path: &str, offset: u64, len: usize) -> Option<usi
     ((path.ends_with(".rlib") || path.ends_with(".a"))
         && expected_end >= EXT4_BULK_ARCHIVE_CHUNK as u64)
         .then_some(EXT4_BULK_ARCHIVE_CHUNK)
+}
+
+fn maybe_print_build_io_progress(path: &str, offset: u64, len: usize) {
+    if !is_debug_build_io_path(path) {
+        return;
+    }
+    let end = offset.saturating_add(len as u64);
+    let prev_bucket = offset / BUILD_IO_PROGRESS_STEP;
+    let end_bucket = end / BUILD_IO_PROGRESS_STEP;
+    if offset == 0 || prev_bucket != end_bucket {
+        axlog::ax_println!(
+            "[build-io] progress path={} end={}MiB len={}KiB",
+            path,
+            end / (1024 * 1024),
+            len / 1024
+        );
+    }
 }
 
 pub fn register_special_file_rdev(metadata: &Metadata, rdev: DeviceId) {
@@ -159,65 +179,13 @@ pub fn metadata_to_kstat(metadata: &Metadata) -> Kstat {
 pub struct File {
     inner: Arc<Mutex<axfs_ng::File<RawMutex>>>,
     path_only: bool,
-    write_guard: Option<FileWriteGuard>,
-}
-
-struct FileWriteGuard {
-    device: u64,
-    inode: u64,
-    debug_path: Option<Arc<str>>,
-}
-
-impl FileWriteGuard {
-    fn new(device: u64, inode: u64, debug_path: Option<Arc<str>>) -> Self {
-        begin_file_write(device, inode);
-        Self {
-            device,
-            inode,
-            debug_path,
-        }
-    }
-}
-
-impl Drop for FileWriteGuard {
-    fn drop(&mut self) {
-        // #region debug-point A:build-output-close
-        if let Some(path) = self.debug_path.as_deref() {
-            if is_debug_build_io_path(path) {
-                warn!(
-                    "[BUILD_IO_CLOSE] path={} dev={} ino={}",
-                    path, self.device, self.inode
-                );
-            }
-        }
-        // #endregion debug-point A:build-output-close
-        end_file_write(self.device, self.inode);
-    }
 }
 
 impl File {
     pub fn new(inner: axfs_ng::File<RawMutex>, path_only: bool) -> Self {
-        let write_guard = if !path_only && inner.writable() {
-            inner
-                .inner()
-                .metadata()
-                .ok()
-                .filter(|meta| meta.node_type == NodeType::RegularFile)
-                .map(|meta| {
-                    let debug_path = inner
-                        .inner()
-                        .absolute_path()
-                        .ok()
-                        .map(|path| Arc::<str>::from(format!("{}", path)));
-                    FileWriteGuard::new(meta.device, meta.inode, debug_path)
-                })
-        } else {
-            None
-        };
         Self {
             inner: Arc::new(Mutex::new(inner)),
             path_only,
-            write_guard,
         }
     }
 
@@ -252,6 +220,7 @@ impl File {
         chunk_size: usize,
         update_pos: bool,
     ) -> Option<LinuxResult<usize>> {
+        maybe_print_build_io_progress(path, offset, buf.len());
         warn!(
             "[BUILD_IO_BULK] path={} off={} len={} chunk_size={}",
             path,
@@ -259,6 +228,7 @@ impl File {
             buf.len(),
             chunk_size,
         );
+        let start_ns = monotonic_time_nanos();
         let inode = inner
             .inner()
             .entry()
@@ -268,6 +238,16 @@ impl File {
             Ok(written) => written,
             Err(err) => return Some(Err(err.into())),
         };
+        let elapsed_ns = monotonic_time_nanos().saturating_sub(start_ns);
+        if is_debug_build_io_path(path) && elapsed_ns >= BUILD_IO_SLOW_WRITE_NS {
+            axlog::ax_println!(
+                "[build-io] slow-write path={} off={}MiB len={}KiB elapsed={}ms",
+                path,
+                offset / (1024 * 1024),
+                buf.len() / 1024,
+                elapsed_ns / 1_000_000
+            );
+        }
         if update_pos {
             if let Err(err) = inner.seek(SeekFrom::Start(offset + written as u64)) {
                 return Some(Err(err.into()));
@@ -278,7 +258,7 @@ impl File {
 
     fn with_regular_file_write<T>(
         &self,
-        op: &str,
+        op: &'static str,
         offset: u64,
         len: usize,
         f: impl FnOnce(&mut axfs_ng::File<RawMutex>) -> LinuxResult<T>,
@@ -290,7 +270,6 @@ impl File {
 
         let meta = inner.inner().metadata()?;
         let guarded = meta.node_type == NodeType::RegularFile;
-        let needs_scope_guard = guarded && self.write_guard.is_none();
         let debug_path = if guarded {
             inner.inner()
                 .absolute_path()
@@ -300,8 +279,8 @@ impl File {
             None
         };
         let size_before = if guarded { Some(meta.size) } else { None };
-        if needs_scope_guard {
-            begin_file_write(meta.device, meta.inode);
+        if guarded {
+            begin_file_write(meta.device, meta.inode, debug_path.as_deref(), op);
         }
 
         let result = f(&mut inner);
@@ -340,9 +319,7 @@ impl File {
                 }
             }
             // #endregion debug-point A:build-output-write
-            if needs_scope_guard {
-                end_file_write(meta.device, meta.inode);
-            }
+            end_file_write(meta.device, meta.inode);
         }
 
         result

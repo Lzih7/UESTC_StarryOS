@@ -27,3 +27,5 @@ pub fn shootdown_tlb_range(start: crate::mem::VirtAddr, size: usize) {
         crate::arch::flush_tlb(None);
     }
 }
+
+pub fn maybe_report_stalled_shootdown() {}

@@ -802,7 +802,7 @@ impl AddrSpace {
             let writable_area = area.flags().contains(MappingFlags::WRITE);
             #[cfg(feature = "cow")]
             let cow_flags = area.flags() - MappingFlags::WRITE;
-            #[cfg(feature = "cow")]
+            #[cfg(all(feature = "cow", target_arch = "riscv64"))]
             let mut needs_parent_tlb_sync = false;
 
             for vaddr in PageIterWrapper::new(area.start(), area.end(), align)
@@ -848,14 +848,18 @@ impl AddrSpace {
                         {
                             frame_table().inc_ref(paddr);
                             if writable_area {
-                                // Only writable mappings need parent-side COW
-                                // permission downgrades. Batch the TLB shootdown
-                                // once per area instead of once per page.
                                 self.pt
                                     .protect(vaddr, cow_flags)
                                     .map(|(_, tlb)| tlb.ignore())
                                     .expect("protect failed");
-                                needs_parent_tlb_sync = true;
+                                // LA: per-page shootdown（invtlb 延迟高，需要立即刷）
+                                // RV: 跳过，area 结束后批量 shootdown（IPI 近乎即时）
+                                #[cfg(target_arch = "loongarch64")]
+                                axhal::arch::shootdown_tlb(vaddr);
+                                #[cfg(target_arch = "riscv64")]
+                                {
+                                    needs_parent_tlb_sync = true;
+                                }
                             }
                             new_aspace
                                 .pt
@@ -876,10 +880,7 @@ impl AddrSpace {
                     Err(_) => return Err(AxError::BadAddress),
                 };
             }
-            #[cfg(any(
-                all(feature = "cow", target_arch = "riscv64"),
-                all(feature = "cow", target_arch = "loongarch64")
-            ))]
+            #[cfg(all(feature = "cow", target_arch = "riscv64"))]
             if needs_parent_tlb_sync {
                 axhal::arch::shootdown_tlb_range(area.start(), area.size());
             }

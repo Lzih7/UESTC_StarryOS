@@ -4,9 +4,13 @@ use alloc::sync::Arc;
 use axerrno::{LinuxError, LinuxResult};
 use axfs_ng::FS_CONTEXT;
 use axhal::arch::{TrapFrame, UspaceContext};
+#[cfg(target_arch = "loongarch64")]
+use axhal::time::monotonic_time_nanos;
 use axprocess::Pid;
 use axsignal::Signo;
 use axsync::Mutex;
+#[cfg(target_arch = "loongarch64")]
+use axsync::MutexGuard;
 use axtask::{AxCpuMask, TaskExtProxy, current};
 use bitflags::bitflags;
 use linux_raw_sys::general::*;
@@ -90,6 +94,30 @@ bitflags! {
 /// 开启 COW 后 fork 不再复制数据页，内存压力大幅降低，调大间隔减少干扰。
 static FORK_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 const FORK_RECLAIM_INTERVAL: usize = 500;
+
+#[cfg(target_arch = "loongarch64")]
+static HEAVY_FORK_GATE: Mutex<()> = Mutex::new(());
+#[cfg(target_arch = "loongarch64")]
+const HEAVY_FORK_WAIT_WARN_NS: u64 = 500_000_000;
+#[cfg(target_arch = "loongarch64")]
+const HEAVY_FORK_HOLD_WARN_NS: u64 = 2_000_000_000;
+
+#[cfg(target_arch = "loongarch64")]
+fn acquire_heavy_fork_gate(parent_pid: Pid, parent_tid: u64, flags: CloneFlags) -> MutexGuard<'static, ()> {
+    let wait_start_ns = monotonic_time_nanos();
+    let guard = HEAVY_FORK_GATE.lock();
+    let wait_ns = monotonic_time_nanos().saturating_sub(wait_start_ns);
+    if wait_ns >= HEAVY_FORK_WAIT_WARN_NS {
+        axlog::ax_println!(
+            "[HEAVY_FORK_GATE] acquired pid={} tid={} flags={:#x} wait={}ms",
+            parent_pid,
+            parent_tid,
+            flags.bits(),
+            wait_ns / 1_000_000
+        );
+    }
+    guard
+}
 
 pub fn sys_clone(
     tf: &TrapFrame,
@@ -189,6 +217,13 @@ pub fn sys_clone(
             ext.thread.process().clone()
         };
         let builder = parent.fork(tid);
+        #[cfg(target_arch = "loongarch64")]
+        let needs_heavy_fork_gate = !(flags.contains(CloneFlags::VM) && !flags.contains(CloneFlags::VFORK));
+        #[cfg(target_arch = "loongarch64")]
+        let heavy_fork_gate = needs_heavy_fork_gate.then(|| {
+            let guard = acquire_heavy_fork_gate(ext.thread.process().pid(), curr.id().as_u64(), flags);
+            (guard, monotonic_time_nanos())
+        });
 
         let aspace = if flags.contains(CloneFlags::VM) && !flags.contains(CloneFlags::VFORK) {
             // 线程 / 其他真正的 CLONE_VM 语义：共享同一个地址空间容器。
@@ -216,6 +251,21 @@ pub fn sys_clone(
             copy_from_kernel(&mut aspace)?;
             Arc::new(Mutex::new(aspace))
         };
+        #[cfg(target_arch = "loongarch64")]
+        if let Some((guard, gate_acquired_ns)) = heavy_fork_gate {
+            let held_ns = monotonic_time_nanos().saturating_sub(gate_acquired_ns);
+            if held_ns >= HEAVY_FORK_HOLD_WARN_NS {
+                axlog::ax_println!(
+                    "[HEAVY_FORK_GATE] release pid={} tid={} child_tid={} flags={:#x} held={}ms",
+                    ext.thread.process().pid(),
+                    curr.id().as_u64(),
+                    tid,
+                    flags.bits(),
+                    held_ns / 1_000_000
+                );
+            }
+            drop(guard);
+        }
         new_task
             .ctx_mut()
             .set_page_table_root(aspace.lock().page_table_root());
@@ -235,7 +285,7 @@ pub fn sys_clone(
             flags.contains(CloneFlags::VFORK),
         );
         process_data.umask = AtomicU32::new(ext.process_data().umask.load(Ordering::SeqCst));
-        
+
         // Inherit uid/gid from parent process
         process_data.uid.store(ext.process_data().uid.load(Ordering::SeqCst), Ordering::SeqCst);
         process_data.euid.store(ext.process_data().euid.load(Ordering::SeqCst), Ordering::SeqCst);
@@ -341,6 +391,11 @@ pub fn sys_clone(
     StarryTaskExt::of(&task)
         .thread_data()
         .init_task(|| Arc::downgrade(&task));
+    // 中文注释：诊断性节流，仅在新进程启动尖峰处主动让出一次 CPU，
+    // 用来摊平 cagent 的 fork/exec 并发波峰，不改变 TLB shootdown 语义。
+    if !flags.contains(CloneFlags::THREAD) {
+        super::maybe_pace_process_launch();
+    }
 
     // `CLONE_VFORK`：父进程必须阻塞，直到子进程 `execve()` 或 `_exit()`。
     // 子进程通过 `vfork_done` 标志 + `vfork_wq.notify_all()` 唤醒父进程。

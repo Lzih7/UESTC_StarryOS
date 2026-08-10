@@ -66,6 +66,7 @@ pub fn dispatch_irq(scause: usize) {
     with_cause!(
         scause,
         @TIMER => {
+            crate::arch::maybe_report_stalled_shootdown();
             trace!("IRQ: timer");
             TIMER_HANDLER();
         },

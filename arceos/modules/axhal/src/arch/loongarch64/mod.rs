@@ -5,9 +5,13 @@ mod context;
 mod trap;
 
 use core::arch::asm;
-use loongArch64::register::{crmd, ecfg, eentry, pgdh, pgdl, stlbps, tlbidx, tlbrehi, tlbrentry};
+use loongArch64::register::{
+    asid, crmd, ecfg, eentry, pgdh, pgdl, stlbps, tlbidx, tlbrehi, tlbrentry,
+};
 use memory_addr::{PhysAddr, VirtAddr};
 use page_table_multiarch::loongarch64::LA64MetaData;
+
+use crate::paging::MappingFlags;
 
 pub use self::context::{TaskContext, TrapFrame};
 
@@ -75,6 +79,10 @@ pub unsafe fn write_page_table_root0(root_paddr: PhysAddr) {
         old_root, root_paddr
     );
 
+    // Starry currently does not allocate per-address-space ASIDs on LoongArch.
+    // Keep the machine in the single-ASID (0) mode explicitly so page-level
+    // invtlb operations cannot observe a stale firmware/previous-task ASID.
+    asid::set_asid(0);
     pgdl::set_base(root_paddr.as_usize() as _);
     flush_tlb(None);
 }
@@ -91,6 +99,8 @@ pub unsafe fn write_page_table_root(root_paddr: PhysAddr) {
     let old_root = read_page_table_root();
     trace!("set page table root: {:#x} => {:#x}", old_root, root_paddr);
 
+    // Keep kernel and user halves aligned to the same single-ASID mode.
+    asid::set_asid(0);
     pgdh::set_base(root_paddr.as_usize());
     flush_tlb(None);
 }
@@ -103,23 +113,12 @@ pub unsafe fn write_page_table_root(root_paddr: PhysAddr) {
 pub fn flush_tlb(vaddr: Option<VirtAddr>) {
     unsafe {
         if let Some(vaddr) = vaddr {
-            // <https://loongson.github.io/LoongArch-Documentation/LoongArch-Vol1-EN.html#_dbar>
-            //
-            // Only after all previous load/store access operations are completely
-            // executed, the DBAR 0 instruction can be executed; and only after the
-            // execution of DBAR 0 is completed, all subsequent load/store access
-            // operations can be executed.
-            //
-            // <https://loongson.github.io/LoongArch-Documentation/LoongArch-Vol1-EN.html#_invtlb>
-            //
-            // formats: invtlb op, asid, addr
-            //
-            // op 0x5: Clear all page table entries with G=0 and ASID equal to the
-            // register specified ASID, and VA equal to the register specified VA.
-            //
-            // When the operation indicated by op does not require an ASID, the
-            // general register rj should be set to r0.
-            asm!("dbar 0; invtlb 0x05, $r0, {reg}", reg = in(reg) vaddr.as_usize());
+            let current_asid = asid::read().asid();
+            asm!(
+                "dbar 0; invtlb 0x05, {asid}, {addr}",
+                asid = in(reg) current_asid,
+                addr = in(reg) vaddr.as_usize()
+            );
         } else {
             // op 0x0: Clear all page table entries
             asm!("dbar 0; invtlb 0x00, $r0, $r0");
@@ -229,8 +228,32 @@ pub fn flush_icache_all() {
     unsafe { core::arch::asm!("ibar 0") };
 }
 
+#[inline]
+pub fn lazy_user_mapping_requires_tlb_flush(flags: MappingFlags) -> bool {
+    flags.contains(MappingFlags::EXECUTE)
+}
+
+#[inline]
+pub fn sync_lazy_user_mapping(flags: MappingFlags) {
+    if flags.contains(MappingFlags::EXECUTE) {
+        flush_icache_all();
+    }
+}
+
+#[inline]
+pub fn user_elf_segment_uses_filecache(flags: MappingFlags) -> bool {
+    // LA bring-up: executable FileCache mappings are still the main suspect for
+    // rustc/ld.so crashes under SMP. Keep RO data shared, but fall back to the
+    // private copy path for RX segments until the executable lazy-map path is
+    // proven stable.
+    !flags.contains(MappingFlags::EXECUTE)
+}
+
 /// Initializes CPU states on the current CPU.
 pub fn cpu_init() {
+    // Until LoongArch ASID allocation is implemented, pin each CPU to ASID 0 so
+    // page-granular invalidation semantics stay deterministic across context switches.
+    asid::set_asid(0);
     #[cfg(feature = "fp_simd")]
     loongArch64::register::euen::set_fpe(true);
     #[cfg(feature = "fp_simd")]
