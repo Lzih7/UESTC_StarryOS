@@ -19,6 +19,7 @@ case "$ARCH" in
         SYSLIB_DIR="/usr/lib/riscv64-linux-gnu"
         RUSTLIB_TRIPLE="riscv64gc-unknown-linux-gnu"
         LD_SO_NAME="ld-linux-riscv64-lp64d.so.1"
+        CARGO_BUILD_JOBS=8
         ;;
     loongarch64)
         TOOLCHAIN_TRIPLE="loongarch64-unknown-linux-gnu"
@@ -26,6 +27,7 @@ case "$ARCH" in
         SYSLIB_DIR="/usr/lib/loongarch64-linux-gnu"
         RUSTLIB_TRIPLE="loongarch64-unknown-linux-gnu"
         LD_SO_NAME="ld-linux-loongarch-lp64d.so.1"
+        CARGO_BUILD_JOBS=1
         ;;
     *)
         echo "FATAL: unsupported ARCH '$ARCH' (only riscv64/loongarch64)"
@@ -87,7 +89,7 @@ export RUSTUP_TOOLCHAIN=nightly-2026-05-28
 export CARGO_NET_OFFLINE=true
 export LD_LIBRARY_PATH="${RUSTC_LIB}:${SYSLIB_DIR}:${GCC_LIB_DIR}"
 export CC="$NATIVE_CC"
-export CARGO_BUILD_JOBS=8
+export CARGO_BUILD_JOBS
 export CARGO_PROFILE_DEV_DEBUG=0
 export CARGO_PROFILE_DEV_SPLIT_DEBUGINFO=off
 export CARGO_PROFILE_DEV_CODEGEN_UNITS=32
@@ -107,6 +109,18 @@ if [ -f "$BUILDSTORM_SCRIPT" ]; then
         -e '/^export CARGO_NET_OFFLINE=true$/d' \
         "$BUILDSTORM_SCRIPT"
     echo "==== stripped buildstorm env overrides ===="
+fi
+
+CAGENT_SCRIPT="/glibc/cagent_testcode.sh"
+if [ -f "$CAGENT_SCRIPT" ]; then
+    /musl/bin/sed -i \
+        -e '/^LAUNCH_STAGGER=/d' \
+        -e '/^TEST_PIDS=\[\]$/a\
+LAUNCH_STAGGER=${LAUNCH_STAGGER:-0.02}' \
+        -e 's/^    TEST_PIDS+=(\$!)$/    TEST_PIDS+=(\$!)\
+    sleep "$LAUNCH_STAGGER"/' \
+        "$CAGENT_SCRIPT"
+    echo "==== patched cagent launch stagger ===="
 fi
 
 echo 'nameserver 10.0.2.3' > /etc/resolv.conf
@@ -142,7 +156,13 @@ rustc --version
 # echo "==== AUTO_TEST: exit=${AUTO_TEST_RC} ===="
 # echo "==== AUTO_TEST done ===="
 
+
 cd /glibc
+STARRY_PIN_CPU=0 bash cagent_testcode.sh
+./buildstorm_testcode.sh
+
+echo "==== done ===="
+/musl/busybox poweroff -f 2>/dev/null
 
 while true; do
     /musl/busybox sh -i
