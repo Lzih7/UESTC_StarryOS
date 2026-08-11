@@ -77,6 +77,42 @@ pub(crate) fn mark_nic_poll_needed() {
     NEED_NIC_POLL.store(true, Ordering::Release);
 }
 
+/// Serializes all network-stack polling across CPUs.
+///
+/// Polling touches an interface, its device and the global socket set in one
+/// operation.  Allowing several CPUs to enter those blocking lock chains at
+/// once can deadlock against a syscall which already owns one of the locks.
+/// A contending caller does not need to wait: the current poller advances all
+/// sockets, and syscall-side loops or the background poller will retry later.
+struct NetPollGuard;
+
+impl NetPollGuard {
+    #[inline]
+    fn try_acquire() -> Option<Self> {
+        NET_POLL_BUSY
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| Self)
+    }
+
+    #[inline]
+    fn acquire() -> Self {
+        loop {
+            if let Some(guard) = Self::try_acquire() {
+                return guard;
+            }
+            axtask::yield_now();
+        }
+    }
+}
+
+impl Drop for NetPollGuard {
+    #[inline]
+    fn drop(&mut self) {
+        NET_POLL_BUSY.store(false, Ordering::Release);
+    }
+}
+
 struct SocketSetWrapper<'a>(Mutex<SocketSet<'a>>);
 
 struct DeviceWrapper {
@@ -176,20 +212,12 @@ impl<'a> SocketSetWrapper<'a> {
         Ok(())
     }
 
-    pub fn poll_interfaces(&self) {
-        NET_POLL_BUSY.store(true, Ordering::Release);
-        if ETH0.is_inited() && NEED_NIC_POLL.load(Ordering::Acquire) {
-            ETH0.poll(&self.0);
-        }
-        LOOPBACK.lock().poll(
-            Instant::from_micros_const((wall_time_nanos() / NANOS_PER_MICROS) as i64),
-            LOOPBACK_DEV.lock().deref_mut(),
-            &mut self.0.lock(),
-        );
-        NET_POLL_BUSY.store(false, Ordering::Release);
-    }
-
-    pub fn try_poll_interfaces(&self) {
+    /// Polls every interface without ever waiting while holding a subset of
+    /// the interface/device/socket-set locks.
+    fn poll_interfaces_nonblocking(&self) {
+        let Some(_poll_guard) = NetPollGuard::try_acquire() else {
+            return;
+        };
         let ts = Instant::from_micros_const((wall_time_nanos() / NANOS_PER_MICROS) as i64);
 
         if ETH0.is_inited() && NEED_NIC_POLL.load(Ordering::Acquire) {
@@ -209,6 +237,34 @@ impl<'a> SocketSetWrapper<'a> {
                 }
             }
         }
+    }
+
+    /// Complete one foreground poll.  All foreground pollers use the same
+    /// lock order, so it is safe to wait here and it guarantees progress even
+    /// when many CPUs are concurrently inspecting the shared socket set.
+    fn poll_interfaces_blocking(&self) {
+        let _poll_guard = NetPollGuard::acquire();
+        let ts = Instant::from_micros_const((wall_time_nanos() / NANOS_PER_MICROS) as i64);
+
+        if ETH0.is_inited() && NEED_NIC_POLL.load(Ordering::Acquire) {
+            let mut dev = ETH0.dev.lock();
+            let mut iface = ETH0.iface.lock();
+            let mut sockets = self.0.lock();
+            iface.poll(ts, dev.deref_mut(), &mut sockets);
+        }
+
+        let mut loopback = LOOPBACK.lock();
+        let mut dev = LOOPBACK_DEV.lock();
+        let mut sockets = self.0.lock();
+        loopback.poll(ts, dev.deref_mut(), &mut sockets);
+    }
+
+    pub fn poll_interfaces(&self) {
+        self.poll_interfaces_blocking();
+    }
+
+    pub fn try_poll_interfaces(&self) {
+        self.poll_interfaces_nonblocking();
     }
 
     pub fn remove(&self, handle: SocketHandle) {
@@ -260,13 +316,6 @@ impl InterfaceWrapper {
         };
     }
 
-    pub fn poll(&self, sockets: &Mutex<SocketSet>) {
-        let mut dev = self.dev.lock();
-        let mut iface = self.iface.lock();
-        let mut sockets = sockets.lock();
-        let timestamp = Self::current_time();
-        iface.poll(timestamp, dev.deref_mut(), &mut sockets);
-    }
 }
 
 impl DeviceWrapper {

@@ -88,6 +88,15 @@ pub fn sys_socket(domain: u32, raw_ty: u32, proto: u32) -> LinuxResult<isize> {
                 socket.set_nonblocking(true)?;
             }
             let fd = socket.add_to_fd_table()?;
+            warn!(
+                "[NET_STAGE] socket pid={} fd={} type={}",
+                starry_core::task::StarryTaskExt::of(&axtask::current())
+                    .thread
+                    .process()
+                    .pid(),
+                fd,
+                if ty == SOCK_STREAM { "TCP" } else { "UDP" }
+            );
             debug!("[SYS_SOCKET] created fd={} type={}", fd, if ty == SOCK_STREAM { "TCP" } else { "UDP" });
             if raw_ty & O_CLOEXEC != 0 {
                 // 中文注释：`SOCK_CLOEXEC` 需要把新创建的 socket fd 标记为 close-on-exec。
@@ -214,6 +223,15 @@ pub fn sys_connect(fd: i32, addr: UserConstPtr<sockaddr>, addrlen: u32) -> Linux
         }
         AF_INET | AF_INET6 => {
             let addr = normalize_peer_addr(SocketAddr::read_from_user(addr, addrlen)?);
+            warn!(
+                "[NET_STAGE] connect-enter pid={} fd={} addr={}",
+                starry_core::task::StarryTaskExt::of(&axtask::current())
+                    .thread
+                    .process()
+                    .pid(),
+                fd,
+                addr
+            );
             debug!("[SYS_CONNECT] fd={} addr={}", fd, addr);
 
             let result = Socket::from_fd(fd)?.connect(addr).map_err(|e| {
@@ -231,6 +249,16 @@ pub fn sys_connect(fd: i32, addr: UserConstPtr<sockaddr>, addrlen: u32) -> Linux
                 Ok(()) => debug!("[SYS_CONNECT] fd={} connected to {}", fd, addr),
                 Err(e) => debug!("[SYS_CONNECT] fd={} connect to {} failed: {:?}", fd, addr, e),
             }
+            warn!(
+                "[NET_STAGE] connect-exit pid={} fd={} addr={} result={:?}",
+                starry_core::task::StarryTaskExt::of(&axtask::current())
+                    .thread
+                    .process()
+                    .pid(),
+                fd,
+                addr,
+                result
+            );
             result?;
 
             Ok(0)

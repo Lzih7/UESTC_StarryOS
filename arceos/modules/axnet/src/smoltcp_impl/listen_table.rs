@@ -1,5 +1,5 @@
 use alloc::{boxed::Box, collections::VecDeque};
-use core::ops::{Deref, DerefMut};
+use core::ops::DerefMut;
 
 use axerrno::{AxError, AxResult, ax_err};
 use axsync::Mutex;
@@ -75,54 +75,78 @@ impl ListenTable {
 
     pub fn unlisten(&self, port: u16) {
         debug!("TCP socket unlisten on {}", port);
-        *self.tcp[port as usize].lock() = None;
+        // Dropping an entry removes its queued sockets.  Do that after
+        // releasing the per-port lock, otherwise the order would be
+        // LISTEN_TABLE -> SOCKET_SET, opposite to packet polling.
+        let entry = self.tcp[port as usize].lock().take();
+        drop(entry);
     }
 
     pub fn can_accept(&self, port: u16) -> AxResult<bool> {
-        if let Some(entry) = self.tcp[port as usize].lock().deref() {
-            let has_connected = entry
-                .syn_queue
-                .iter()
-                .any(|&handle| !matches!(get_state(handle), State::Listen | State::SynReceived));
-            if !has_connected && !entry.syn_queue.is_empty() {
-                debug!("[LISTEN_TABLE] port {}: {} entries in syn_queue but none connected yet", port, entry.syn_queue.len());
-            }
-            Ok(has_connected)
-        } else {
-            ax_err!(InvalidInput, "socket accept() failed: not listen")
+        let handles = {
+            let table = self.tcp[port as usize].lock();
+            let entry = table
+                .as_ref()
+                .ok_or_else(|| AxError::InvalidInput)?;
+            entry.syn_queue.iter().copied().collect::<VecDeque<_>>()
+        };
+        let has_connected = handles
+            .iter()
+            .any(|&handle| !matches!(get_state(handle), State::Listen | State::SynReceived));
+        if !has_connected && !handles.is_empty() {
+            debug!("[LISTEN_TABLE] port {}: {} entries in syn_queue but none connected yet", port, handles.len());
         }
+        Ok(has_connected)
     }
 
     pub fn accept(&self, port: u16) -> AxResult<(SocketHandle, (IpEndpoint, IpEndpoint))> {
-        if let Some(entry) = self.tcp[port as usize].lock().deref_mut() {
-            let syn_queue: &mut VecDeque<SocketHandle> = &mut entry.syn_queue;
-            let queue_len = syn_queue.len();
-            let idx = syn_queue
-                .iter()
-                .enumerate()
-                .find_map(|(idx, &handle)| is_connected(handle).then(|| idx))
-                .ok_or_else(|| {
-                    if queue_len > 0 {
-                        debug!("[LISTEN_TABLE] port {}: {} entries in queue but none connected (all still SynReceived/Listen)", port, queue_len);
-                    } else {
-                        debug!("[LISTEN_TABLE] port {}: syn_queue is empty, WouldBlock", port);
-                    }
-                    AxError::WouldBlock
-                })?; // wait for connection
-            let handle = syn_queue.swap_remove_front(idx).unwrap();
+        loop {
+            let (handles, queue_len) = {
+                let table = self.tcp[port as usize].lock();
+                let entry = table
+                    .as_ref()
+                    .ok_or_else(|| AxError::InvalidInput)?;
+                (
+                    entry.syn_queue.iter().copied().collect::<VecDeque<_>>(),
+                    entry.syn_queue.len(),
+                )
+            };
+            let Some(handle) = handles.into_iter().find(|&handle| is_connected(handle)) else {
+                if queue_len > 0 {
+                    debug!("[LISTEN_TABLE] port {}: {} entries in queue but none connected (all still SynReceived/Listen)", port, queue_len);
+                } else {
+                    debug!("[LISTEN_TABLE] port {}: syn_queue is empty, WouldBlock", port);
+                }
+                return Err(AxError::WouldBlock);
+            };
+
+            // Another accepting CPU may have selected the same handle while
+            // the table lock was released for the socket-state query.
+            let removed = {
+                let mut table = self.tcp[port as usize].lock();
+                let entry = table
+                    .as_mut()
+                    .ok_or_else(|| AxError::InvalidInput)?;
+                entry
+                    .syn_queue
+                    .iter()
+                    .position(|&queued| queued == handle)
+                    .and_then(|idx| entry.syn_queue.swap_remove_front(idx))
+            };
+            if removed.is_none() {
+                continue;
+            }
             // If the connection is reset, return ConnectionReset error
             // Otherwise, return the handle and the address tuple
             if is_closed(handle) {
                 debug!("[LISTEN_TABLE] port {}: connection {} was reset", port, handle);
-                ax_err!(ConnectionReset, "socket accept() failed: connection reset")
+                return ax_err!(ConnectionReset, "socket accept() failed: connection reset");
             } else {
                 let addr_tuple = get_addr_tuple(handle);
                 debug!("[LISTEN_TABLE] port {}: accepted handle={} local={} peer={} (queue_was={})",
                     port, handle, addr_tuple.0, addr_tuple.1, queue_len);
-                Ok((handle, addr_tuple))
+                return Ok((handle, addr_tuple));
             }
-        } else {
-            ax_err!(InvalidInput, "socket accept() failed: not listen")
         }
     }
 

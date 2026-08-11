@@ -158,7 +158,7 @@ rustc --version
 
 
 cd /glibc
-STARRY_PIN_CPU=0 bash cagent_testcode.sh
+bash cagent_testcode.sh
 ./buildstorm_testcode.sh
 
 echo "==== done ===="

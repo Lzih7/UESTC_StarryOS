@@ -27,6 +27,21 @@ const STATE_CONNECTING: u8 = 2;
 const STATE_CONNECTED: u8 = 3;
 const STATE_LISTENING: u8 = 4;
 
+// smoltcp's single loopback interface/socket set must advance each blocking
+// TCP handshake as one transaction.  Concurrent local connects can otherwise
+// leave most sockets in SYN-SENT while only one handshake makes progress.
+// This gate is deliberately limited to blocking loopback connect(); established
+// connections, listeners and non-loopback traffic remain fully concurrent.
+static LOOPBACK_CONNECT_GATE: Mutex<()> = Mutex::new(());
+static TCP_IO_TRACE_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn trace_tcp_io(args: core::fmt::Arguments<'_>) {
+    if TCP_IO_TRACE_SEQ.fetch_add(1, Ordering::Relaxed) < 256 {
+        axlog::ax_println!("[TCP_IO] {}", args);
+    }
+}
+
 /// A TCP socket that provides POSIX-like APIs.
 ///
 /// - [`connect`] is for TCP clients.
@@ -213,6 +228,11 @@ impl TcpSocket {
     ///
     /// The local port is generated automatically.
     pub fn connect(&self, remote_addr: SocketAddr) -> AxResult {
+        let _loopback_connect_guard = (remote_addr.ip().is_loopback() && !self.is_nonblocking())
+            .then(|| LOOPBACK_CONNECT_GATE.lock());
+        if _loopback_connect_guard.is_some() {
+            trace_tcp_io(format_args!("connect-gate-acquired addr={}", remote_addr));
+        }
         debug!("[TCP_CONNECT] connecting to {}", remote_addr);
         if !remote_addr.ip().is_loopback() {
             super::mark_nic_poll_needed();
@@ -302,6 +322,9 @@ impl TcpSocket {
             match &result {
                 Ok(()) => debug!("[TCP_CONNECT] connected to {}", remote_addr),
                 Err(e) => debug!("[TCP_CONNECT] connect to {} failed: {:?}", remote_addr, e),
+            }
+            if remote_addr.ip().is_loopback() {
+                trace_tcp_io(format_args!("connect-handshake-exit addr={} result={:?}", remote_addr, result));
             }
             result
         }
@@ -487,6 +510,7 @@ impl TcpSocket {
 
         // SAFETY: `self.handle` should be initialized in a connected socket.
         let handle = unsafe { self.handle.get().read().unwrap() };
+        trace_tcp_io(format_args!("recv-enter handle={} want={}", handle, buf.len()));
         debug!("[TCP_RECV] handle={} buf_len={} entering recv", handle, buf.len());
         let result = self.block_on(|| {
             SOCKET_SET.with_socket_mut::<tcp::Socket, _, _>(handle, |socket| {
@@ -516,6 +540,7 @@ impl TcpSocket {
             Err(AxError::WouldBlock) => {} // block_on already logs
             Err(e) => debug!("[TCP_RECV] handle={} error: {:?}", handle, e),
         }
+        trace_tcp_io(format_args!("recv-exit handle={} result={:?}", handle, result));
         result
     }
     /// Receives data from the socket, stores it in the given buffer.
@@ -587,6 +612,7 @@ impl TcpSocket {
 
         // SAFETY: `self.handle` should be initialized in a connected socket.
         let handle = unsafe { self.handle.get().read().unwrap() };
+        trace_tcp_io(format_args!("send-enter handle={} len={}", handle, buf.len()));
         debug!("[TCP_SEND] handle={} buf_len={} entering send", handle, buf.len());
         let result = self.block_on(|| {
             SOCKET_SET.with_socket_mut::<tcp::Socket, _, _>(handle, |socket| {
@@ -614,6 +640,7 @@ impl TcpSocket {
             let len = *result.as_ref().unwrap();
             debug!("[TCP_SEND] handle={} sent {} bytes (polled loopback)", handle, len);
         }
+        trace_tcp_io(format_args!("send-exit handle={} result={:?}", handle, result));
         result
     }
 
