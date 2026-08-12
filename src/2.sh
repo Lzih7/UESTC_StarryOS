@@ -19,7 +19,7 @@ case "$ARCH" in
         SYSLIB_DIR="/usr/lib/riscv64-linux-gnu"
         RUSTLIB_TRIPLE="riscv64gc-unknown-linux-gnu"
         LD_SO_NAME="ld-linux-riscv64-lp64d.so.1"
-        CARGO_BUILD_JOBS=8
+        CARGO_BUILD_JOBS=4
         ;;
     loongarch64)
         TOOLCHAIN_TRIPLE="loongarch64-unknown-linux-gnu"
@@ -27,7 +27,10 @@ case "$ARCH" in
         SYSLIB_DIR="/usr/lib/loongarch64-linux-gnu"
         RUSTLIB_TRIPLE="loongarch64-unknown-linux-gnu"
         LD_SO_NAME="ld-linux-loongarch-lp64d.so.1"
-        CARGO_BUILD_JOBS=1
+        # LA 12 核下 Cargo 同时运行多个 rustc 会概率触发内存损坏，表现为
+        # rustc ADE/PF 或内部索引异常。现场连续验证 jobs=1 稳定通过；
+        # 仅限制 Cargo 的并行编译单元，不关闭单个 rustc 自身的工作线程。
+        export CARGO_BUILD_JOBS=1
         ;;
     *)
         echo "FATAL: unsupported ARCH '$ARCH' (only riscv64/loongarch64)"
@@ -65,6 +68,14 @@ RUST_LLD="${RUSTC_LIB}/rustlib/${RUSTLIB_TRIPLE}/bin/rust-lld"
 # 只暴露 rust-lld 二进制路径，不再手工拼 linker 参数。
 ln -sf "$RUST_LLD" /musl/bin/ld.lld 2>/dev/null
 
+# rustup proxy 会先创建辅助线程再 exec 真实工具；当前内核尚未完整支持
+# 多线程 execve 的 de-thread 语义。把官方 PATH 优先访问的三个入口统一
+# 指向当前架构真实工具，既保留官方命令路径，也避免随机卡死/提前 wait。
+/musl/busybox mkdir -p /root/.cargo/bin 2>/dev/null
+ln -sf "${RUSTC_BIN}/cargo" /root/.cargo/bin/cargo 2>/dev/null
+ln -sf "${RUSTC_BIN}/rustc" /root/.cargo/bin/rustc 2>/dev/null
+ln -sf "${RUSTC_BIN}/rustfmt" /root/.cargo/bin/rustfmt 2>/dev/null
+
 NATIVE_CC=""
 for _cc in "/usr/bin/cc" "/usr/bin/${GCC_TRIPLE}-gcc" "/usr/bin/gcc"; do
     if [ -x "$_cc" ]; then
@@ -78,6 +89,10 @@ done
 }
 # Cargo / cc 都走镜像自带的原生 driver，避免自定义 wrapper 改坏 link line。
 ln -sf "$NATIVE_CC" /musl/bin/cc 2>/dev/null
+# 官方 BuildStorm 会把 PATH 重置为 /root/.cargo/bin:/usr/local/bin:...，
+# 不包含 /musl/bin；同时镜像内 /usr/bin/cc 的 alternatives 链可能不可用。
+# 暴露同一个架构专用 driver，保持 CC 未设置也能让 rustc 完成链接。
+ln -sf "$NATIVE_CC" /root/.cargo/bin/cc 2>/dev/null
 
 # 运行环境尽量保持简单：
 # - PATH 里显式放入 rustup toolchain 和原生工具
@@ -88,58 +103,48 @@ export HOME=/root RUSTUP_HOME=/root/.rustup CARGO_HOME=/root/.cargo
 export RUSTUP_TOOLCHAIN=nightly-2026-05-28
 export CARGO_NET_OFFLINE=true
 export LD_LIBRARY_PATH="${RUSTC_LIB}:${SYSLIB_DIR}:${GCC_LIB_DIR}"
-export CC="$NATIVE_CC"
-export CARGO_BUILD_JOBS
-export CARGO_PROFILE_DEV_DEBUG=0
-export CARGO_PROFILE_DEV_SPLIT_DEBUGINFO=off
-export CARGO_PROFILE_DEV_CODEGEN_UNITS=32
-export CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=false
-export CARGO_INCREMENTAL=0
+# export CC="$NATIVE_CC"
+
+# export CARGO_BUILD_JOBS
+# export CARGO_PROFILE_DEV_DEBUG=0
+# export CARGO_PROFILE_DEV_SPLIT_DEBUGINFO=off
+# export CARGO_PROFILE_DEV_CODEGEN_UNITS=32
+# export CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=false
+# export CARGO_INCREMENTAL=0
 export TERM=dumb
 export CARGO_TERM_COLOR=never
 
 # BuildStorm 脚本里有几条固定 export，会覆盖 init shell 已经准备好的全局环境。
 # 这里直接把冲突行删掉，让脚本自然继承外面的 PATH / cargo / rustup / profile 设置。
-BUILDSTORM_SCRIPT="/glibc/buildstorm_testcode.sh"
-if [ -f "$BUILDSTORM_SCRIPT" ]; then
-    /musl/bin/sed -i \
-        -e '/^export PATH=\/root\/\.cargo\/bin:\/usr\/local\/bin:\/usr\/bin:\/bin:\/sbin:\/usr\/sbin$/d' \
-        -e '/^export HOME=\/root RUSTUP_HOME=\/root\/\.rustup CARGO_HOME=\/root\/\.cargo$/d' \
-        -e '/^export RUSTUP_TOOLCHAIN=nightly-2026-05-28$/d' \
-        -e '/^export CARGO_NET_OFFLINE=true$/d' \
-        "$BUILDSTORM_SCRIPT"
-    echo "==== stripped buildstorm env overrides ===="
-fi
 
-# CAGENT_SCRIPT="/glibc/cagent_testcode.sh"
-# if [ -f "$CAGENT_SCRIPT" ]; then
+# BUILDSTORM_SCRIPT="/glibc/buildstorm_testcode.sh"
+# if [ -f "$BUILDSTORM_SCRIPT" ]; then
 #     /musl/bin/sed -i \
-#         -e '/^LAUNCH_STAGGER=/d' \
-#         -e '/^TEST_PIDS=\[\]$/a\
-# LAUNCH_STAGGER=${LAUNCH_STAGGER:-0.02}' \
-#         -e 's/^    TEST_PIDS+=(\$!)$/    TEST_PIDS+=(\$!)\
-#     sleep "$LAUNCH_STAGGER"/' \
-#         "$CAGENT_SCRIPT"
-#     echo "==== patched cagent launch stagger ===="
+#         -e '/^export PATH=\/root\/\.cargo\/bin:\/usr\/local\/bin:\/usr\/bin:\/bin:\/sbin:\/usr\/sbin$/d' \
+#         -e '/^export HOME=\/root RUSTUP_HOME=\/root\/\.rustup CARGO_HOME=\/root\/\.cargo$/d' \
+#         -e '/^export RUSTUP_TOOLCHAIN=nightly-2026-05-28$/d' \
+#         -e '/^export CARGO_NET_OFFLINE=true$/d' \
+#         "$BUILDSTORM_SCRIPT"
+#     echo "==== stripped buildstorm env overrides ===="
 # fi
 
 echo 'nameserver 10.0.2.3' > /etc/resolv.conf
 echo '127.0.0.1 localhost' > /etc/hosts
 
-# 把 cargo 构建产物目录挂到 tmpfs（内存）：
-# - target/ 落内存，绕开 ext4 全局锁 + 磁盘 I/O（aws-lc-sys 等海量小写最受益）；
-# - /work/tgoskits 源码仍在 ext4，只有 target/ 在内存；
-# - 测试脚本的 `find target` / `wc -c` 在 tmpfs 上照常工作；
-# - 失败则回退 ext4，不阻断后续流程。
-# 注意：tmpfs 无 size 上限，OOM 时 reclaim_all_tmpfs 会清零文件；target ~3GB / 16GB RAM 余量充足。
-if [ -d /work/tgoskits ]; then
-    /musl/busybox mkdir -p /work/tgoskits/target 2>/dev/null
-    if /musl/busybox mount -t tmpfs tmpfs /work/tgoskits/target 2>/dev/null; then
-        echo "==== /work/tgoskits/target -> tmpfs (RAM) ===="
-    else
-        echo "==== WARN: tmpfs mount failed, target stays on ext4 ===="
-    fi
-fi
+# # 把 cargo 构建产物目录挂到 tmpfs（内存）：
+# # - target/ 落内存，绕开 ext4 全局锁 + 磁盘 I/O（aws-lc-sys 等海量小写最受益）；
+# # - /work/tgoskits 源码仍在 ext4，只有 target/ 在内存；
+# # - 测试脚本的 `find target` / `wc -c` 在 tmpfs 上照常工作；
+# # - 失败则回退 ext4，不阻断后续流程。
+# # 注意：tmpfs 无 size 上限，OOM 时 reclaim_all_tmpfs 会清零文件；target ~3GB / 16GB RAM 余量充足。
+# if [ -d /work/tgoskits ]; then
+#     /musl/busybox mkdir -p /work/tgoskits/target 2>/dev/null
+#     if /musl/busybox mount -t tmpfs tmpfs /work/tgoskits/target 2>/dev/null; then
+#         echo "==== /work/tgoskits/target -> tmpfs (RAM) ===="
+#     else
+#         echo "==== WARN: tmpfs mount failed, target stays on ext4 ===="
+#     fi
+# fi
 
 echo "==== shell ready (arch=$ARCH cc=$NATIVE_CC) ===="
 

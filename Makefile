@@ -4,8 +4,8 @@ ARCH ?= riscv64
 SMP ?= 8
 MEM ?= 16G
 MODE ?= release
-LOG ?= off
-FEATURES ?= net,fs,page-alloc-64g,smp
+LOG ?= warn
+FEATURES ?= net,fs,page-alloc-64g,smp,rtc
 # RUN_TYPE 预设：1=2026 初赛(SMP=1,MEM=1G)  2=2026 决赛线上(现有配置)  3=2026 决赛现场(同决赛线上，如需调整改这里)
 RUN_TYPE ?= 2
 ifeq ($(RUN_TYPE),1)

@@ -20,14 +20,14 @@ case "$ARCH" in
         BIN_SUFFIX="_riscv64-qemu-virt.bin"
         BUILD_TARGET="rv_build"
         QEMU_ARGS="BUS=mmio"
-        LOCAL_QEMU="/Users/liubin/tools/qemu/qemu-10.0.2/build/qemu-system-riscv64-unsigned"
+        LOCAL_QEMU="/Users/liubin/tool/qemu-10.0.2/build/qemu-system-riscv64-unsigned"
         QEMU_FALLBACK="qemu-system-riscv64"
         ;;
     loongarch64)
         BIN_SUFFIX="_loongarch64-qemu-virt.bin"
         BUILD_TARGET="la_build"
         QEMU_ARGS=""
-        LOCAL_QEMU="/Users/liubin/tools/qemu/qemu-10.0.2/build/qemu-system-loongarch64-unsigned"
+        LOCAL_QEMU="/Users/liubin/tool/qemu-10.0.2/build/qemu-system-loongarch64-unsigned"
         QEMU_FALLBACK="qemu-system-loongarch64"
         ;;
     *)
@@ -93,6 +93,7 @@ cmd_run() {
         loongarch64:3)  SMP="${SMP:-12}"; MEM="${MEM:-36G}"; DISK_IMG_DEFAULT="arceos/alpine-linux-loongarch64-ext4fs.img" ;;
         *) echo "错误: 不支持的 ARCH/RUN_TYPE 组合: $ARCH / $RUN_TYPE"; exit 1 ;;
     esac
+    HOSTFWD="${HOSTFWD:-5555}"
 
     ensure_kernel_symlinks
 
@@ -122,6 +123,7 @@ cmd_run() {
     echo "  磁盘: $DISK_IMG"
     echo "  内存: $MEM   SMP: $SMP"
     echo "  QEMU: $QEMU_BIN"
+    echo "  转发: host ${HOSTFWD} -> guest 5555"
     echo "  快照: ${SNAPSHOT:-y}"
     echo "============================================"
 
@@ -139,6 +141,7 @@ cmd_run() {
         NO_AXSTD=y \
         AX_LIB=axfeat \
         DISK_IMG="$DISK_IMG" \
+        HOSTFWD="${HOSTFWD}" \
         ACCEL="${ACCEL:-}" \
         SNAPSHOT="${SNAPSHOT:-y}" \
         QEMU_LOG="${QEMU_LOG:-n}" \
@@ -159,11 +162,13 @@ show_usage() {
   ARCH      riscv64/loongarch64（也接受 rv/la，默认 riscv64）
   RUN_TYPE  1=初赛 / 2=决赛线上 / 3=决赛现场  (默认 2)
   LOG       off/warn/info/debug/trace       (默认 warn)
+  HOSTFWD   宿主机转发端口，映射到 guest 5555（默认 5555）
   SMP / MEM / DISK_IMG   覆盖 RUN_TYPE 预设（仅影响 run）
 示例:
   ./local.sh                                  # build + run（决赛线上）
   ARCH=loongarch64 ./local.sh build           # 仅构建 loongarch64
   RUN_TYPE=1 ./local.sh                       # build + run（初赛）
+  HOSTFWD=5557 ARCH=loongarch64 ./local.sh run  # 并行跑第二个 QEMU
   ./local.sh run                              # 只运行已构建的内核
 EOF
 }
