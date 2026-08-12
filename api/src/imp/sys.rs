@@ -8,9 +8,9 @@ use linux_raw_sys::{
     prctl::{PR_GET_DUMPABLE, PR_SET_DUMPABLE},
     system::{new_utsname, sysinfo},
 };
-use starry_core::task::{StarryTaskExt, processes};
+use starry_core::task::{processes, StarryTaskExt};
 
-use crate::ptr::{UserPtr, nullable};
+use crate::ptr::UserPtr;
 
 const NGROUPS_MAX: usize = 65536;
 
@@ -62,17 +62,6 @@ pub fn sys_membarrier(cmd: i32, flags: u32, _cpu_id: i32) -> LinuxResult<isize> 
         }
         _ => Err(LinuxError::EINVAL),
     }
-}
-
-/// Return the CPU and NUMA node on which the calling thread is running.
-pub fn sys_getcpu(cpu: UserPtr<u32>, node: UserPtr<u32>, _cache: usize) -> LinuxResult<isize> {
-    if let Some(c) = nullable!(cpu.get_as_mut())? {
-        *c = axhal::cpu::this_cpu_id() as u32;
-    }
-    if let Some(n) = nullable!(node.get_as_mut())? {
-        *n = 0; // TODO: Implement NUMA node ID retrieval
-    }
-    Ok(0)
 }
 
 pub fn sys_getuid() -> LinuxResult<isize> {
@@ -147,28 +136,20 @@ pub fn sys_setuid(uid: u32) -> LinuxResult<isize> {
     let curr = current();
     let proc_data = StarryTaskExt::of(&curr).process_data();
     let euid = proc_data.euid.load(core::sync::atomic::Ordering::Relaxed);
-
+    
     // Only root (euid=0) can set uid to any value
     // Non-root users can only set uid to their current uid, euid, or suid
     if euid == 0 {
-        proc_data
-            .uid
-            .store(uid, core::sync::atomic::Ordering::Relaxed);
-        proc_data
-            .euid
-            .store(uid, core::sync::atomic::Ordering::Relaxed);
-        proc_data
-            .suid
-            .store(uid, core::sync::atomic::Ordering::Relaxed);
+        proc_data.uid.store(uid, core::sync::atomic::Ordering::Relaxed);
+        proc_data.euid.store(uid, core::sync::atomic::Ordering::Relaxed);
+        proc_data.suid.store(uid, core::sync::atomic::Ordering::Relaxed);
     } else {
         let current_uid = proc_data.uid.load(core::sync::atomic::Ordering::Relaxed);
         let current_suid = proc_data.suid.load(core::sync::atomic::Ordering::Relaxed);
         if uid != euid && uid != current_uid && uid != current_suid {
             return Err(LinuxError::EPERM);
         }
-        proc_data
-            .euid
-            .store(uid, core::sync::atomic::Ordering::Relaxed);
+        proc_data.euid.store(uid, core::sync::atomic::Ordering::Relaxed);
     }
     Ok(0)
 }
@@ -180,16 +161,12 @@ pub fn sys_seteuid(euid: u32) -> LinuxResult<isize> {
     let current_euid = proc_data.euid.load(core::sync::atomic::Ordering::Relaxed);
     let current_uid = proc_data.uid.load(core::sync::atomic::Ordering::Relaxed);
     let current_suid = proc_data.suid.load(core::sync::atomic::Ordering::Relaxed);
-
+    
     // Root can set euid to any value
     if current_euid == 0 {
-        proc_data
-            .euid
-            .store(euid, core::sync::atomic::Ordering::Relaxed);
+        proc_data.euid.store(euid, core::sync::atomic::Ordering::Relaxed);
     } else if euid == current_uid || euid == current_suid || euid == current_euid {
-        proc_data
-            .euid
-            .store(euid, core::sync::atomic::Ordering::Relaxed);
+        proc_data.euid.store(euid, core::sync::atomic::Ordering::Relaxed);
     } else {
         return Err(LinuxError::EPERM);
     }
@@ -201,28 +178,20 @@ pub fn sys_setgid(gid: u32) -> LinuxResult<isize> {
     let curr = current();
     let proc_data = StarryTaskExt::of(&curr).process_data();
     let egid = proc_data.egid.load(core::sync::atomic::Ordering::Relaxed);
-
+    
     // Only root (egid=0) can set gid to any value
     // Non-root users can only set gid to their current gid, egid, or sgid
     if egid == 0 {
-        proc_data
-            .gid
-            .store(gid, core::sync::atomic::Ordering::Relaxed);
-        proc_data
-            .egid
-            .store(gid, core::sync::atomic::Ordering::Relaxed);
-        proc_data
-            .sgid
-            .store(gid, core::sync::atomic::Ordering::Relaxed);
+        proc_data.gid.store(gid, core::sync::atomic::Ordering::Relaxed);
+        proc_data.egid.store(gid, core::sync::atomic::Ordering::Relaxed);
+        proc_data.sgid.store(gid, core::sync::atomic::Ordering::Relaxed);
     } else {
         let current_gid = proc_data.gid.load(core::sync::atomic::Ordering::Relaxed);
         let current_sgid = proc_data.sgid.load(core::sync::atomic::Ordering::Relaxed);
         if gid != egid && gid != current_gid && gid != current_sgid {
             return Err(LinuxError::EPERM);
         }
-        proc_data
-            .egid
-            .store(gid, core::sync::atomic::Ordering::Relaxed);
+        proc_data.egid.store(gid, core::sync::atomic::Ordering::Relaxed);
     }
     Ok(0)
 }
@@ -237,18 +206,30 @@ const fn pad_str(info: &str) -> [c_char; 65] {
     data
 }
 
+#[cfg(target_arch = "loongarch64")]
+const UTS_MACHINE: &str = "loongarch64";
+#[cfg(target_arch = "riscv64")]
+const UTS_MACHINE: &str = "riscv64";
+
 const UTSNAME: new_utsname = new_utsname {
     // 中文注释：LTP 的 uname01 只要求 `sysname` 与 Linux 保持一致。
     sysname: pad_str("Linux"),
     nodename: pad_str("Starry - machine[0]"),
     release: pad_str("10.0.0"),
     version: pad_str("10.0.0"),
-    machine: pad_str("10.0.0"),
+    machine: pad_str(UTS_MACHINE),
     domainname: pad_str("https://github.com/oscomp/starry-next"),
 };
 
 pub fn sys_uname(name: UserPtr<new_utsname>) -> LinuxResult<isize> {
-    *name.get_as_mut()? = UTSNAME;
+    // 逐字段写入，避免 LA 上 const 整体赋值只写前 4 字段的问题
+    let buf = name.get_as_mut()?;
+    buf.sysname = pad_str("Linux");
+    buf.nodename = pad_str("Starry");
+    buf.release = pad_str("10.0.0");
+    buf.version = pad_str("10.0.0");
+    buf.machine = pad_str(UTS_MACHINE);
+    buf.domainname = pad_str("");
     Ok(0)
 }
 

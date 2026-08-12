@@ -1,4 +1,6 @@
+use alloc::string::String;
 use axhal::{
+    arch::TrapFrame,
     mem::VirtAddr,
     paging::MappingFlags,
     trap::{ADDRESS_ERROR, PAGE_FAULT, register_trap_handler},
@@ -49,8 +51,9 @@ fn handle_page_fault(vaddr: VirtAddr, access_flags: MappingFlags, is_user: bool)
     if !is_user
         && !is_accessing_user_memory()
         && (vaddr < VirtAddr::from(starry_config::USER_SPACE_BASE)
-            || vaddr
-                >= VirtAddr::from(starry_config::USER_SPACE_BASE + starry_config::USER_SPACE_SIZE))
+            || vaddr >= VirtAddr::from(
+                starry_config::USER_SPACE_BASE + starry_config::USER_SPACE_SIZE,
+            ))
     {
         return false;
     }
@@ -74,7 +77,76 @@ fn handle_page_fault(vaddr: VirtAddr, access_flags: MappingFlags, is_user: bool)
 /// LA64 Address Error handler: 用户态 ADE（如 proc-macro / lld 数据损坏）
 /// → 杀进程，不 panic。等效 Linux SIGBUS。
 #[register_trap_handler(ADDRESS_ERROR)]
-fn handle_address_error(badv: VirtAddr, _from_user: bool) -> bool {
-    warn!("[ADE] badv={:#x} — force exit", badv);
+fn handle_address_error(badv: VirtAddr, era: VirtAddr, _from_user: bool) -> bool {
+    let curr = current();
+    let ext = StarryTaskExt::of(&curr);
+    let tid = curr.id().as_u64();
+    let pid = ext.thread.process().pid();
+    let exe = ext.process_data().exe_path.read().clone();
+    let (era_area, badv_area) = {
+        let aspace = ext.process_data().aspace.lock();
+        (
+            aspace
+                .describe_vaddr(era)
+                .unwrap_or_else(|| String::from("<none/unmapped>")),
+            aspace
+                .describe_vaddr(badv)
+                .unwrap_or_else(|| String::from("<none/unmapped>")),
+        )
+    };
+    warn!(
+        "[ADE→SIGSEGV] pid={} tid={} exe={} era={:#x} ({}) badv={:#x} ({})",
+        pid,
+        tid,
+        exe,
+        era.as_usize(),
+        era_area,
+        badv.as_usize(),
+        badv_area
+    );
     force_exit_current(139);
+}
+
+pub fn log_unhandled_user_exception(
+    tf: &TrapFrame,
+    raw_scause: usize,
+    stval: VirtAddr,
+    from_user: bool,
+) {
+    if !from_user {
+        return;
+    }
+    let curr = current();
+    let ext = StarryTaskExt::of(&curr);
+    let tid = curr.id().as_u64();
+    let pid = ext.thread.process().pid();
+    let trap_pc = tf.ip();
+    let pc = VirtAddr::from(trap_pc);
+    let exe = ext.process_data().exe_path.read().clone();
+    let aspace = ext.process_data().aspace.lock();
+    let pc_area = aspace
+        .describe_vaddr(pc)
+        .unwrap_or_else(|| String::from("<none>"));
+    let stval_area = if stval != pc
+        && (starry_config::USER_SPACE_BASE
+            ..starry_config::USER_SPACE_BASE + starry_config::USER_SPACE_SIZE)
+            .contains(&stval.as_usize())
+    {
+        aspace.describe_vaddr(stval)
+    } else {
+        None
+    };
+    warn!(
+        "[UNHANDLED_USER_TRAP] pid={} tid={} scause={:#x} pc={:#x} stval={:#x} exe={} pc_area={}",
+        pid,
+        tid,
+        raw_scause,
+        trap_pc,
+        stval.as_usize(),
+        exe,
+        pc_area
+    );
+    if let Some(stval_area) = stval_area {
+        warn!("[UNHANDLED_USER_TRAP] stval_area={}", stval_area);
+    }
 }

@@ -95,6 +95,8 @@ SECTIONS {
     linkm2_IRQ : { *(linkm2_IRQ) }
     linkme_PAGE_FAULT : { *(linkme_PAGE_FAULT) }
     linkm2_PAGE_FAULT : { *(linkm2_PAGE_FAULT) }
+    linkme_ADDRESS_ERROR : { *(linkme_ADDRESS_ERROR) }
+    linkm2_ADDRESS_ERROR : { *(linkm2_ADDRESS_ERROR) }
     linkme_SYSCALL : { *(linkme_SYSCALL) }
     linkm2_SYSCALL : { *(linkm2_SYSCALL) }
     linkme_POST_TRAP : { *(linkme_POST_TRAP) }

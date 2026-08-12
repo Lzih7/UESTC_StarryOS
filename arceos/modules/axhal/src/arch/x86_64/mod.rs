@@ -17,6 +17,8 @@ use memory_addr::{MemoryAddr, PhysAddr, VirtAddr};
 use x86::{controlregs, msr, tlb};
 use x86_64::instructions::interrupts;
 
+use crate::paging::MappingFlags;
+
 pub use self::context::{ExtendedState, FxsaveArea, TaskContext, TrapFrame};
 pub use self::gdt::{GdtStruct, init_gdt, tss_get_rsp0, tss_set_rsp0};
 pub use self::idt::{IdtStruct, init_idt};
@@ -103,6 +105,19 @@ pub fn flush_tlb(vaddr: Option<VirtAddr>) {
     } else {
         unsafe { tlb::flush_all() }
     }
+}
+
+#[inline]
+pub fn lazy_user_mapping_requires_tlb_flush(_flags: MappingFlags) -> bool {
+    false
+}
+
+#[inline]
+pub fn sync_lazy_user_mapping(_flags: MappingFlags) {}
+
+#[inline]
+pub fn user_elf_segment_uses_filecache(_flags: MappingFlags) -> bool {
+    true
 }
 
 /// Reads the thread pointer of the current CPU.

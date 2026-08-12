@@ -5,9 +5,9 @@ use axerrno::{LinuxError, LinuxResult};
 use axfs_ng_vfs::{Location, NodePermission};
 use axsync::RawMutex;
 use linux_raw_sys::general::{
-    __kernel_fsid_t, AT_EMPTY_PATH, AT_NO_AUTOMOUNT, AT_STATX_SYNC_TYPE, AT_SYMLINK_NOFOLLOW, R_OK,
-    STATX__RESERVED, STATX_BASIC_STATS, STATX_BTIME, STATX_DIOALIGN, STATX_MNT_ID,
-    STATX_MNT_ID_UNIQUE, STATX_SUBVOL, STATX_WRITE_ATOMIC, W_OK, X_OK, stat, statfs, statx,
+    __kernel_fsid_t, AT_EMPTY_PATH, AT_NO_AUTOMOUNT, AT_STATX_SYNC_TYPE, AT_SYMLINK_NOFOLLOW,
+    R_OK, STATX_BASIC_STATS, STATX_BTIME, STATX_DIOALIGN, STATX_MNT_ID, STATX_MNT_ID_UNIQUE,
+    STATX_SUBVOL, STATX_WRITE_ATOMIC, STATX__RESERVED, W_OK, X_OK, stat, statfs, statx,
 };
 
 use crate::{
@@ -16,13 +16,7 @@ use crate::{
     sys_getegid, sys_geteuid, sys_getgid, sys_getuid,
 };
 
-fn check_search_perm_bits(
-    mode_bits: u16,
-    uid: u32,
-    gid: u32,
-    euid: u32,
-    egid: u32,
-) -> LinuxResult<()> {
+fn check_search_perm_bits(mode_bits: u16, uid: u32, gid: u32, euid: u32, egid: u32) -> LinuxResult<()> {
     if euid == 0 {
         return Ok(());
     }
@@ -73,11 +67,8 @@ fn check_parent_search_perm_stat(dirfd: c_int, path: &str) -> LinuxResult<()> {
         }
         current.push_str(part);
 
-        let stat = with_fs(dirfd, |fs| {
-            Ok(crate::file::metadata_to_kstat(
-                &fs.resolve(current.as_str())?.metadata()?,
-            ))
-        })?;
+        let stat =
+            with_fs(dirfd, |fs| Ok(crate::file::metadata_to_kstat(&fs.resolve(current.as_str())?.metadata()?)))?;
         check_search_perm_bits(stat.mode as u16, stat.uid, stat.gid, euid, egid)?;
     }
     Ok(())
@@ -168,8 +159,7 @@ pub fn sys_statx(
     if path.is_null() && flags & AT_EMPTY_PATH == 0 {
         return Err(LinuxError::EFAULT);
     }
-    let supported_flags =
-        AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_STATX_SYNC_TYPE;
+    let supported_flags = AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_STATX_SYNC_TYPE;
     if flags & !supported_flags != 0 {
         return Err(LinuxError::EINVAL);
     }
@@ -300,11 +290,8 @@ fn check_parent_search_perm(dirfd: c_int, path: &str, uid: u32, gid: u32) -> Lin
         }
         current.push_str(part);
 
-        let stat = with_fs(dirfd, |fs| {
-            Ok(crate::file::metadata_to_kstat(
-                &fs.resolve(current.as_str())?.metadata()?,
-            ))
-        })?;
+        let stat =
+            with_fs(dirfd, |fs| Ok(crate::file::metadata_to_kstat(&fs.resolve(current.as_str())?.metadata()?)))?;
         check_mode_bits(&stat, uid, gid, X_OK)?;
     }
     Ok(())
@@ -319,10 +306,7 @@ pub fn sys_faccessat2(
     use linux_raw_sys::general::{AT_EACCESS, AT_SYMLINK_NOFOLLOW};
 
     let path = nullable!(path.get_as_str())?;
-    info!(
-        "sys_faccessat2 <= dirfd: {}, path: {:?}, mode: {}, flags: {}",
-        dirfd, path, mode, flags
-    );
+    debug!("sys_faccessat2 <= dirfd: {}, path: {:?}, mode: {}, flags: {}", dirfd, path, mode, flags);
 
     const VALID_FLAGS: u32 = AT_EACCESS | AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH;
     if flags & !VALID_FLAGS != 0 {
@@ -338,6 +322,13 @@ pub fn sys_faccessat2(
     } else {
         (sys_getuid()? as u32, sys_getgid()? as u32)
     };
+
+    if mode == 0 {
+        // `F_OK` is the hottest `cargo/rustc` probe. Avoid the extra parent-directory
+        // walk here and let the normal path resolution do the existence check once.
+        let _ = resolve_at(dirfd, path, flags)?;
+        return Ok(0);
+    }
 
     if let Some(path) = path {
         check_parent_search_perm(dirfd, path, uid, gid)?;
@@ -376,9 +367,7 @@ pub fn sys_statfs(path: UserConstPtr<c_char>, buf: UserPtr<statfs>) -> LinuxResu
     let loc = match resolve_at(linux_raw_sys::general::AT_FDCWD as _, Some(path), 0)? {
         // 中文注释：`path` 非空且没有 `AT_EMPTY_PATH` 时，这里只会解析成真正的文件/目录节点。
         crate::file::ResolveAtResult::File(loc) => loc,
-        crate::file::ResolveAtResult::Other(_) => {
-            unreachable!("resolve_at(path) should not yield non-fs handle")
-        }
+        crate::file::ResolveAtResult::Other(_) => unreachable!("resolve_at(path) should not yield non-fs handle"),
     };
     statfs(&loc.mountpoint().root_location(), buf)?;
     Ok(0)
@@ -387,7 +376,7 @@ pub fn sys_statfs(path: UserConstPtr<c_char>, buf: UserPtr<statfs>) -> LinuxResu
 pub fn sys_fstatfs(fd: i32, buf: UserPtr<statfs>) -> LinuxResult<isize> {
     let f = get_file_like(fd)?;
     let any = f.clone().into_any();
-
+    
     if any.is::<Pipe>() || any.is::<Socket>() || any.is::<UnixSocket>() {
         let dest = buf.get_as_mut()?;
         dest.f_type = 0x50495045;
@@ -403,15 +392,13 @@ pub fn sys_fstatfs(fd: i32, buf: UserPtr<statfs>) -> LinuxResult<isize> {
         dest.f_flags = 0;
         return Ok(0);
     }
-
+    
     if any.is::<Directory>() {
-        let dir = any
-            .downcast::<Directory>()
-            .map_err(|_| LinuxError::EINVAL)?;
+        let dir = any.downcast::<Directory>().map_err(|_| LinuxError::EINVAL)?;
         statfs(dir.inner(), buf)?;
         return Ok(0);
     }
-
+    
     let file = any.downcast::<File>().map_err(|_| LinuxError::EINVAL)?;
     statfs(file.inner().inner(), buf)?;
     Ok(0)

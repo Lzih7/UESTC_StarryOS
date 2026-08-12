@@ -17,7 +17,7 @@ UESTC Starry OS 是一个基于 `ArceOS` 与 `starry-next` 演进而来的 Rust 
 
 ## 目录说明
 
-- `src/`：内核入口与启动脚本，包含 `main.rs`、`init.sh` 等核心运行逻辑。
+- `src/`：内核入口与启动脚本，包含 `main.rs` 及 `1.sh`/`2.sh`/`3.sh` 等核心运行逻辑。
 - `api/`：系统调用与 POSIX 兼容接口实现。
 - `core/`：内核核心资源管理逻辑，如任务、内存、VFS 相关抽象。
 - `config/`：平台与架构相关配置。
@@ -30,11 +30,23 @@ UESTC Starry OS 是一个基于 `ArceOS` 与 `starry-next` 演进而来的 Rust 
 ### 依赖准备
 
 - 安装 Docker。
-- 首次运行前准备测试镜像：
+- 将对应阶段的压缩包放到项目根目录（或 `arceos/`），执行解压脚本生成磁盘镜像：
+
+| 脚本 | RUN_TYPE | 源压缩包（放到对应位置） | 产物（`arceos/` 下） |
+|------|----------|-------------------------|---------------------|
+| `./gen1_img.sh` | 1 初赛 | 项目根目录 `sdcard-{rv,la}.img.xz` | `sdcard-{rv,la}.img` |
+| `./gen2_img.sh` | 2 决赛线上 | 项目根目录 `sdcard-{rv,la}-pub.img.gz` | `sdcard-{rv,la}-pub.img` |
+| `./gen3_img.sh` | 3 决赛现场 | 项目根目录 `alpine-linux-{riscv64,loongarch64}-ext4fs.img.xz` | `alpine-linux-{riscv64,loongarch64}-ext4fs.img` |
 
 ```bash
-make get_img
+# 示例：准备初赛镜像
+./gen1_img.sh
+
+# 强制重新解压
+FORCE=1 ./gen2_img.sh
 ```
+
+> 镜像压缩包需从 GitHub Release 或百度网盘自行获取，项目不提供自动下载。
 
 ### 常用命令
 
@@ -59,35 +71,67 @@ make la CASES="other"
 make docker
 ```
 
-### 直接进入交互 Shell
+### 启动流程与比赛阶段（RUN_TYPE）
 
-默认情况下 `make rv` / `make la` 会启动后自动跑测试集。传入 `BOOT_MODE=shell` 可跳过测试，启动后直接进入交互 shell，便于手动调试与功能验证：
+`make rv` / `make la` 启动后执行初始化脚本（默认 `2.sh`）：先跑 cagent/buildstorm 测试，结束后自动进入交互 shell（`exit` 后会自动重新拉起），便于手动调试。
+
+比赛阶段由 `RUN_TYPE` 切换（1=初赛 / 2=决赛线上 / 3=决赛现场），默认 `2`：
 
 ```bash
-make rv BOOT_MODE=shell    # riscv64 直接进入 shell
-make la BOOT_MODE=shell    # loongarch64 直接进入 shell
+make rv                  # 默认：决赛线上 (RV SMP=8 MEM=16G)
+make rv RUN_TYPE=1       # 初赛 (SMP=1 MEM=1G)
+make la RUN_TYPE=3       # 决赛现场 (LA SMP=12 MEM=36G)
 
 # 如需观察内核日志，可追加 LOG=info / LOG=debug
-make rv BOOT_MODE=shell LOG=info
+make rv RUN_TYPE=1 LOG=info
 ```
 
-### 使用自定义扩展盘
+### 磁盘镜像
 
-默认启动盘是 `sdcard-rv.img` / `sdcard-la.img`（通过 `make get_img` 获取）。若想用自己定制的镜像作为**唯一启动盘**，传入 `EXTRA_DISK=<镜像路径>` 即可，此时不再额外挂载默认测试盘，避免多块盘下根盘选择被扰乱：
+启动盘根据 `RUN_TYPE` 自动选择，无需手动指定：
+
+| RUN_TYPE | riscv64 | loongarch64 |
+|----------|---------|-------------|
+| 1（初赛） | `arceos/sdcard-rv.img` | `arceos/sdcard-la.img` |
+| 2（决赛线上） | `arceos/sdcard-rv-pub.img` | `arceos/sdcard-la-pub.img` |
+| 3（决赛现场） | `arceos/alpine-linux-riscv64-ext4fs.img` | `arceos/alpine-linux-loongarch64-ext4fs.img` |
+
+如需覆盖，可通过 `DISK_IMG` 指定（相对于 `arceos/` 目录或绝对路径）：
 
 ```bash
-# 1) 生成扩展盘（输出 extra_rv.img / extra_la.img 到仓库根目录）
-make extra_imgs
-
-# 2) 用自定义扩展盘启动（直接进入 shell）
-make rv BOOT_MODE=shell EXTRA_DISK=extra_rv.img
-make la BOOT_MODE=shell EXTRA_DISK=extra_la.img
-
-# 也可使用任意绝对/相对路径的镜像
-make rv BOOT_MODE=shell EXTRA_DISK=/path/to/your.img
+make rv DISK_IMG=sdcard-rv-pub.img
 ```
 
-> 说明：`EXTRA_DISK` 作为命令行变量会自动透传给子 make，无需额外配置。当 `EXTRA_DISK` 为空时回退到默认测试盘。
+### Docker 开发流程
+
+日常开发在 Docker 中完成构建与测试，推荐清理后重跑保证可复现：
+
+**初赛模式**（`RUN_TYPE=1`，SMP=1 MEM=1G，轻量快速）：
+
+```bash
+# 全量测试
+make -C arceos clean; make clean && make rv RUN_TYPE=1 LOG=warn SNAPSHOT=y | tee rv.log
+make -C arceos clean; make clean && make la RUN_TYPE=1 LOG=warn SNAPSHOT=y | tee la.log
+
+# 仅 other 测试集（跳过 LTP）
+make -C arceos clean; make clean && make rv RUN_TYPE=1 CASES="other" LOG=warn SNAPSHOT=y | tee rv.log
+make -C arceos clean; make clean && make la RUN_TYPE=1 CASES="other" LOG=warn SNAPSHOT=y | tee la.log
+```
+
+**决赛模式**（默认 `RUN_TYPE=2`，SMP=8/12 MEM=16G/36G）：
+
+```bash
+# 全量测试
+make -C arceos clean; make clean && make rv LOG=warn SNAPSHOT=y | tee rv.log
+make -C arceos clean; make clean && make la LOG=warn SNAPSHOT=y | tee la.log
+```
+
+> `SNAPSHOT=y` 确保 QEMU 写操作不穿透到镜像文件，保持测试盘干净。
+
+### QEMU 版本说明
+
+- **RISC-V**：支持 QEMU 9.x / 11.x。
+- **LoongArch**：QEMU 11.x 存在兼容性问题（串口无输出），建议使用 QEMU 9.2.x。本地调试推荐用 [`local.sh`](local.sh)（仅支持 RV）。
 
 ### 真实开发板构建
 
@@ -116,7 +160,7 @@ make la_2k            # 产物: kernel-la-2k
 
 ## 测试说明
 
-- 所有测试均通过 `src/init.sh` 分发。
+- 所有测试均通过 `src/1.sh` 分发。
 - `CASES="..."` 用于选择指定 LTP case；`CASES="other"` 用于运行非 LTP 测试集。
 - 当前仓库主要围绕以下测试集进行适配与优化：
   - LTP

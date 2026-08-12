@@ -1,23 +1,23 @@
 # VisionFive 2 真机调试指南
 
-本文档介绍两种在 VisionFive 2 板上调试内核的方式，以及 2025 现场盘的 rootfs 准备。
+本文档介绍两种在 VisionFive 2 板上调试内核的方式，以及 2026 现场盘的 rootfs 准备。
 
 - **方式一**：完整烧录 SD 卡（内核 + rootfs 一次性写入）
 - **方式二**：TFTP 下载内核（SD 卡常驻板子，每次只下载新内核）
 
-两种方式都用 2025 现场赛盘 `alpine-linux-riscv64-ext4fs.img` 作为 rootfs，目标是把内核启动到 shell。
+两种方式都用 2026 现场赛盘 `alpine-linux-riscv64-ext4fs.img` 作为 rootfs（由 `RUN_TYPE=3` 自动选择），目标是把内核启动到 shell。
 
 ---
 
 ## 前置条件
 
-### 1. 解压 2025 现场盘
+### 1. 解压 2026 现场盘
 
 ```bash
-./gen_2025_onsite_img.sh
+./gen3_img.sh
 ```
 
-产物：`arceos/alpine-linux-riscv64-ext4fs.img`（详见 [gen_2025_onsite_img.sh](../gen_2025_onsite_img.sh)）。
+产物：`arceos/alpine-linux-riscv64-ext4fs.img`（详见 [gen3_img.sh](../gen3_img.sh)）。
 
 ### 2. 编译 VF2 内核
 
@@ -33,12 +33,13 @@ make rv_vf2_build LOG=info
 
 ### 3. 内核启动脚本
 
-VF2 真机用 [src/vf2_2k1000.sh](../src/vf2_2k1000.sh)，编译时由 Makefile 通过 `INIT_SH=vf2_2k1000.sh` 内嵌到内核。脚本特点：
+VF2 真机使用 [src/3.sh](../src/3.sh)，Makefile 通过 `RUN_TYPE=3` 自动内嵌。脚本特点：
 - 不预热工具链（与 QEMU 测试不同）
+- 兼容 Debian/glibc 测试盘和 Alpine/musl 盘两种 rootfs
 - 探测 busybox 位置（兼容 `/musl/busybox`、`/glibc/busybox`、`/bin/busybox`）
 - 架构检测（rv / la）
 - 配置 PATH / LD_LIBRARY_PATH
-- 直接进入 `/bin/sh` 交互 shell
+- 直接进入 `/bin/sh` 交互 shell，`exit` 后自动重新拉起
 
 ---
 
@@ -120,19 +121,20 @@ df -h | grep disk2
 ### 烧录脚本行为
 
 [rv_vf2_2_sdcard.sh](../rv_vf2_2_sdcard.sh) 会自动：
-1. 探测 SD 卡设备（按卷标 VF2BOOT 匹配，或唯一外置盘）
-2. **安全检查**：如果检测到 `Internal: Yes`，会警告并让你 Ctrl-C 中止
-3. 提示确认（必须输入 `yes`）：
+1. 在 Docker 中执行 `make rv_vf2_build LOG=info`
+2. 探测 SD 卡设备（按卷标 VF2BOOT 匹配，或唯一外置盘）
+3. **安全检查**：如果检测到 `Internal: Yes`，会警告并让你 Ctrl-C 中止
+4. 提示确认（必须输入 `yes`）：
    ```
    即将重分区整张 SD 卡并覆盖其中数据: /dev/disk2
    以上所有数据将被永久清除
    确认写入? 输入 yes 继续:
    ```
-4. 把整张卡分成两个分区：
+5. 把整张卡分成两个分区：
    - `p1`：FAT32（512MB，卷标 VF2BOOT）— 放内核
-   - `p2`：ExFAT → 然后用 `dd` 覆盖为 ext4（写入 `alpine-linux-riscv64-ext4fs.img`）
-5. 把 `kernel-rv-vf2` 复制到 p1
-6. 卸载并弹出 SD 卡
+   - `p2`：rootfs 分区，直接写入 `arceos/alpine-rust.img`
+6. 把 `kernel-rv-vf2` 复制到 p1
+7. 卸载并弹出 SD 卡
 
 ### 烧录前自查清单
 
@@ -151,14 +153,11 @@ SD 卡插到 VF2，上电后进 U-Boot 命令行（在 autoboot 倒计时按回�
 ```
 StarFive # fatload mmc 1:1 0x40200000 kernel-rv-vf2
 reading kernel-rv-vf2 ...
-1354320 bytes read in 234 ms (5.5 MiB/s)
-
-StarFive # go 0x40200000
 ## Starting application at 0x40200000 ...
 ```
 
 - `fatload mmc 1:1` 表示从 mmc 控制器 1 的分区 1（FAT32）读取
-- 加载地址 `0x40200000` 是 VF2 内核入口（[Makefile:rv_vf2_build](../Makefile)）
+- 加载地址 `0x40200000` 是 VF2 内核入口（[Makefile:rv_vf2_build](../Makefile) 中 `PLATFORM=riscv64-starfive-vf2`）
 
 启动成功后看到：
 ```
@@ -288,7 +287,7 @@ busybox | head -1
 ls /
 # 期望: bin/ etc/ glibc/ lib/ musl/ root/ tmp/ ...
 
-# 看 rootfs 是 2025 现场盘
+# 看 rootfs 是 2026 现场盘
 ls /etc/
 cat /etc/os-release 2>/dev/null || cat /etc/alpine-release 2>/dev/null
 ```
@@ -302,7 +301,7 @@ cat /etc/os-release 2>/dev/null || cat /etc/alpine-release 2>/dev/null
 | [rv_vf2_2_sdcard.sh](../rv_vf2_2_sdcard.sh) | 方式一：一键烧录 SD 卡 |
 | [scripts/tftp.sh](../scripts/tftp.sh) | 方式二：TFTP 服务器管理 |
 | [scripts/tftp_server.py](../scripts/tftp_server.py) | TFTP 服务器实现 |
-| [gen_2025_onsite_img.sh](../gen_2025_onsite_img.sh) | 解压 2025 现场盘 |
-| [src/vf2_2k1000.sh](../src/vf2_2k1000.sh) | VF2 内核启动脚本 |
-| [Makefile](../Makefile) | `rv_vf2_build` 目标 |
+| [gen3_img.sh](../gen3_img.sh) | 解压 2026 现场盘（Alpine Linux rootfs） |
+| [src/3.sh](../src/3.sh) | VF2 内核启动脚本（`RUN_TYPE=3`） |
+| [Makefile](../Makefile) | `rv_vf2_build` / `rv_vf2` 目标 |
 | [doc/vf2/11-network-tftp-guide.md](vf2/11-network-tftp-guide.md) | 网络配置详细指南 |

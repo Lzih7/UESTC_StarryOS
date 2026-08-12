@@ -41,7 +41,7 @@ pub fn sys_getsockname(
         // Socket is not bound
         return Err(LinuxError::EINVAL);
     }
-
+    
     // Fall back to Socket (Tcp/Udp)
     let socket = Socket::from_fd(fd)?;
     let local_addr = socket.local_addr()?;
@@ -68,7 +68,7 @@ pub fn sys_getpeername(
         // Socket is not connected
         return Err(LinuxError::ENOTCONN);
     }
-
+    
     // Fall back to Socket (Tcp/Udp)
     let socket = Socket::from_fd(fd)?;
     let peer_addr = socket.peer_addr()?;

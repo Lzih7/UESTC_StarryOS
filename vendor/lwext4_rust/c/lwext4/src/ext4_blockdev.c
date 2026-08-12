@@ -297,13 +297,18 @@ int ext4_blocks_set_direct(struct ext4_blockdev *bdev, const void *buf,
 {
 	uint64_t pba;
 	uint32_t pb_cnt;
+        int r;
 
 	ext4_assert(bdev && buf);
 
 	pba = (lba * bdev->lg_bsize + bdev->part_offset) / bdev->bdif->ph_bsize;
 	pb_cnt = bdev->lg_bsize / bdev->bdif->ph_bsize;
 
-	return ext4_bdif_bwrite(bdev, buf, pba, pb_cnt * cnt);
+        r = ext4_bdif_bwrite(bdev, buf, pba, pb_cnt * cnt);
+        if (r == EOK && bdev->bc)
+                ext4_bcache_invalidate_lba(bdev->bc, pba, pb_cnt * cnt);
+
+        return r;
 }
 
 int ext4_block_writebytes(struct ext4_blockdev *bdev, uint64_t off,
@@ -313,6 +318,7 @@ int ext4_block_writebytes(struct ext4_blockdev *bdev, uint64_t off,
 	uint32_t blen;
 	uint32_t unalg;
 	int r = EOK;
+        uint8_t tmp_buf[bdev->bdif->ph_bsize];
 
 	const uint8_t *p = (void *)buf;
 
@@ -329,19 +335,20 @@ int ext4_block_writebytes(struct ext4_blockdev *bdev, uint64_t off,
 	/*OK lets deal with the first possible unaligned block*/
 	unalg = (off & (bdev->bdif->ph_bsize - 1));
 	if (unalg) {
-
 		uint32_t wlen = (bdev->bdif->ph_bsize - unalg) > len
 				    ? len
 				    : (bdev->bdif->ph_bsize - unalg);
 
-		r = ext4_bdif_bread(bdev, bdev->bdif->ph_bbuf, block_idx, 1);
-		if (r != EOK)
-			return r;
+                r = ext4_bdif_bread(bdev, tmp_buf, block_idx, 1);
+                if (r != EOK)
+                        return r;
 
-		memcpy(bdev->bdif->ph_bbuf + unalg, p, wlen);
-		r = ext4_bdif_bwrite(bdev, bdev->bdif->ph_bbuf, block_idx, 1);
-		if (r != EOK)
-			return r;
+                memcpy(tmp_buf + unalg, p, wlen);
+                r = ext4_bdif_bwrite(bdev, tmp_buf, block_idx, 1);
+                if (r != EOK)
+                        return r;
+                if (bdev->bc)
+                        ext4_bcache_invalidate_lba(bdev->bc, block_idx, 1);
 
 		p += wlen;
 		len -= wlen;
@@ -354,6 +361,8 @@ int ext4_block_writebytes(struct ext4_blockdev *bdev, uint64_t off,
 		r = ext4_bdif_bwrite(bdev, p, block_idx, blen);
 		if (r != EOK)
 			return r;
+                if (bdev->bc)
+                        ext4_bcache_invalidate_lba(bdev->bc, block_idx, blen);
 
 		p += bdev->bdif->ph_bsize * blen;
 		len -= bdev->bdif->ph_bsize * blen;
@@ -363,14 +372,16 @@ int ext4_block_writebytes(struct ext4_blockdev *bdev, uint64_t off,
 
 	/*Rest of the data*/
 	if (len) {
-		r = ext4_bdif_bread(bdev, bdev->bdif->ph_bbuf, block_idx, 1);
-		if (r != EOK)
-			return r;
+                r = ext4_bdif_bread(bdev, tmp_buf, block_idx, 1);
+                if (r != EOK)
+                        return r;
 
-		memcpy(bdev->bdif->ph_bbuf, p, len);
-		r = ext4_bdif_bwrite(bdev, bdev->bdif->ph_bbuf, block_idx, 1);
-		if (r != EOK)
-			return r;
+                memcpy(tmp_buf, p, len);
+                r = ext4_bdif_bwrite(bdev, tmp_buf, block_idx, 1);
+                if (r != EOK)
+                        return r;
+                if (bdev->bc)
+                        ext4_bcache_invalidate_lba(bdev->bc, block_idx, 1);
 	}
 
 	return r;
@@ -383,6 +394,7 @@ int ext4_block_readbytes(struct ext4_blockdev *bdev, uint64_t off, void *buf,
 	uint32_t blen;
 	uint32_t unalg;
 	int r = EOK;
+        uint8_t tmp_buf[bdev->bdif->ph_bsize];
 
 	uint8_t *p = (void *)buf;
 
@@ -399,16 +411,15 @@ int ext4_block_readbytes(struct ext4_blockdev *bdev, uint64_t off, void *buf,
 	/*OK lets deal with the first possible unaligned block*/
 	unalg = (off & (bdev->bdif->ph_bsize - 1));
 	if (unalg) {
-
 		uint32_t rlen = (bdev->bdif->ph_bsize - unalg) > len
 				    ? len
 				    : (bdev->bdif->ph_bsize - unalg);
 
-		r = ext4_bdif_bread(bdev, bdev->bdif->ph_bbuf, block_idx, 1);
-		if (r != EOK)
-			return r;
+                r = ext4_bdif_bread(bdev, tmp_buf, block_idx, 1);
+                if (r != EOK)
+                        return r;
 
-		memcpy(p, bdev->bdif->ph_bbuf + unalg, rlen);
+                memcpy(p, tmp_buf + unalg, rlen);
 
 		p += rlen;
 		len -= rlen;
@@ -431,11 +442,11 @@ int ext4_block_readbytes(struct ext4_blockdev *bdev, uint64_t off, void *buf,
 
 	/*Rest of the data*/
 	if (len) {
-		r = ext4_bdif_bread(bdev, bdev->bdif->ph_bbuf, block_idx, 1);
-		if (r != EOK)
-			return r;
+                r = ext4_bdif_bread(bdev, tmp_buf, block_idx, 1);
+                if (r != EOK)
+                        return r;
 
-		memcpy(p, bdev->bdif->ph_bbuf, len);
+                memcpy(p, tmp_buf, len);
 	}
 
 	return r;

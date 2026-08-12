@@ -5,7 +5,10 @@ use core::{
     time::Duration,
 };
 
-use alloc::{ffi::CString, sync::Arc};
+use alloc::{
+    ffi::CString,
+    sync::Arc,
+};
 use axerrno::{LinuxError, LinuxResult};
 use axfs_ng::FS_CONTEXT;
 use axfs_ng_vfs::{DeviceId, Metadata, MetadataUpdate, NodePermission, NodeType, path::Path};
@@ -21,6 +24,7 @@ use linux_raw_sys::{
     ioctl::{BLKGETSIZE, BLKGETSIZE64, BLKRAGET, BLKRASET, BLKROGET, BLKROSET},
     loop_device::{LOOP_CLR_FD, LOOP_GET_STATUS, LOOP_SET_FD, LOOP_SET_STATUS},
 };
+use starry_core::page_cache::invalidate_file_page_cache;
 use starry_core::{
     task::{StarryTaskExt, current, current_umask},
     vfs::dev,
@@ -33,7 +37,7 @@ use crate::{
     },
     imp::fs::mount::is_mount_readonly,
     ptr::{UserConstPtr, UserPtr, nullable},
-    sys_getegid, sys_geteuid,
+    sys_geteuid, sys_getegid,
     time::TimeValueLike,
 };
 
@@ -160,14 +164,19 @@ pub fn sys_ioctl(fd: i32, op: usize, argp: UserPtr<c_void>) -> LinuxResult<isize
 
     if let Ok(pipe) = f.clone().into_any().downcast::<crate::file::Pipe>() {
         let op = op as u32;
+        // pipe 只支持少数通用 ioctl，其余（含终端类 TCGETS/TIOCGWINSZ 等）
+        // 一律返回 ENOTTY，让 isatty()/ls 等正确判断"不是终端"。
         match op {
             _ if op == FIONREAD || op == TIOCINQ => {
-                // 中文注释：pipe 的 `FIONREAD` 返回当前缓冲区里可被读取的字节数，
-                // LTP `pipe12` 会用它校验大写入后的实际落盘字节数。
                 *argp.cast::<i32>().get_as_mut()? = pipe.available_read_len() as i32;
                 return Ok(0);
             }
-            _ => return Ok(0),
+            // FIONBIO: cargo/rustc 在 spawn 子进程时会用这个设 pipe 为非阻塞，
+            // 虽类型字节是 'T'，但不能当终端 ioctl 挡掉。
+            0x5421 /* FIONBIO */ => {
+                return Ok(0);
+            }
+            _ => return Err(LinuxError::ENOTTY),
         }
     }
 
@@ -320,7 +329,12 @@ pub fn sys_fchdir(dirfd: i32) -> LinuxResult<isize> {
 
     let dir = Directory::from_fd(dirfd)?;
     let stat = dir.stat()?;
-    check_chdir_perm(NodeType::Directory, stat.uid, stat.gid, stat.mode as u16)?;
+    check_chdir_perm(
+        NodeType::Directory,
+        stat.uid,
+        stat.gid,
+        stat.mode as u16,
+    )?;
 
     let entry = with_fs(dirfd, |fs| Ok(fs.current_dir().clone()))?;
     FS_CONTEXT.lock().set_current_dir(entry)?;
@@ -404,12 +418,12 @@ pub fn sys_mknodat(
     mode: u32,
     dev: u32,
 ) -> LinuxResult<isize> {
-    use linux_raw_sys::general::{S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFREG};
-
+    use linux_raw_sys::general::{S_IFIFO, S_IFCHR, S_IFBLK, S_IFREG, S_IFDIR};
+    
     let path_str = path.get_as_str()?;
     let file_type = mode & 0o170000;
     let perm = (mode & !current_umask() & 0o7777) as u16;
-
+    
     let node_type = match file_type {
         S_IFIFO => NodeType::Fifo,
         S_IFREG | 0 => NodeType::RegularFile,
@@ -418,9 +432,9 @@ pub fn sys_mknodat(
         S_IFDIR => return Err(LinuxError::EINVAL),
         _ => return Err(LinuxError::EINVAL),
     };
-
+    
     let permission = NodePermission::from_bits(perm).ok_or(LinuxError::EINVAL)?;
-
+    
     with_fs(dirfd, |fs| {
         // 中文注释：mknodat 需要和 openat/mkdirat 一样遵循 dirfd + 路径解析语义，
         // 不能直接把 path 当作 current_dir 下的单层名字。
@@ -546,7 +560,7 @@ pub fn sys_linkat(
     flags: u32,
 ) -> LinuxResult<isize> {
     const ST_RDONLY: u32 = 1;
-
+    
     let old_path = nullable!(old_path.get_as_str())?;
     let new_path = new_path.get_as_str()?;
     debug!(
@@ -568,7 +582,7 @@ pub fn sys_linkat(
     if old.is_dir() {
         return Err(LinuxError::EPERM);
     }
-
+    
     let (new_dir, new_name) = with_fs(new_dirfd, |fs| fs.resolve_nonexistent(new_path.into()))?;
 
     match new_dir.lookup_no_follow(new_name) {
@@ -580,12 +594,12 @@ pub fn sys_linkat(
     if !Arc::ptr_eq(&old.mountpoint(), &new_dir.mountpoint()) {
         return Err(LinuxError::EXDEV);
     }
-
+    
     let new_fs_stat = new_dir.filesystem().stat()?;
     if new_fs_stat.mount_flags & ST_RDONLY != 0 {
         return Err(LinuxError::EROFS);
     }
-
+    
     if crate::imp::fs::mount::is_mount_readonly(&new_dir) {
         return Err(LinuxError::EROFS);
     }
@@ -698,7 +712,7 @@ pub fn sys_unlinkat(dirfd: i32, path: UserConstPtr<c_char>, flags: usize) -> Lin
         return Ok(0);
     }
 
-    with_fs(dirfd, |fs| {
+    let result = with_fs(dirfd, |fs| {
         let entry = fs.resolve_no_follow(Path::new(path))?;
 
         if remove_dir {
@@ -731,8 +745,12 @@ pub fn sys_unlinkat(dirfd: i32, path: UserConstPtr<c_char>, flags: usize) -> Lin
         check_sticky_delete_perm(&parent_meta, &entry_meta)?;
 
         parent.unlink(entry.name(), remove_dir)?;
+        if !remove_dir && entry_meta.node_type == NodeType::RegularFile {
+            invalidate_file_page_cache(entry_meta.device, entry_meta.inode);
+        }
         Ok(0)
-    })
+    });
+    result
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -752,7 +770,7 @@ pub fn sys_getcwd(buf: UserPtr<u8>, size: isize) -> LinuxResult<isize> {
     if buf.is_null() {
         return Err(LinuxError::ERANGE);
     }
-
+    
     let buf = buf.get_as_mut_slice(size)?;
 
     let cwd = FS_CONTEXT.lock().current_dir().absolute_path()?;
@@ -847,23 +865,21 @@ pub fn sys_fchownat(
     flags: u32,
 ) -> LinuxResult<isize> {
     const ST_RDONLY: u32 = 1;
-
+    
     let path = nullable!(path.get_as_str())?;
     let euid = sys_geteuid()? as u32;
     let egid = sys_getegid()? as u32;
     let no_change_uid = u32::MAX;
     let no_change_gid = u32::MAX;
-
+    
     let file = resolve_at(dirfd, path, flags)?;
     let file_stat = file.stat()?;
-
-    debug!(
-        "sys_fchownat <= euid={}, egid={}, uid={}, gid={}, file_uid={}, file_gid={}",
-        euid, egid, uid, gid, file_stat.uid, file_stat.gid
-    );
-
+    
+    debug!("sys_fchownat <= euid={}, egid={}, uid={}, gid={}, file_uid={}, file_gid={}",
+        euid, egid, uid, gid, file_stat.uid, file_stat.gid);
+    
     let loc = file.into_file().ok_or(LinuxError::EBADF)?;
-
+    
     if uid != no_change_uid || gid != no_change_gid {
         let fs_stat = loc.filesystem().stat()?;
         let mount_flags = fs_stat.mount_flags;
@@ -871,7 +887,7 @@ pub fn sys_fchownat(
             return Err(LinuxError::EROFS);
         }
     }
-
+    
     if euid != 0 {
         if euid != file_stat.uid {
             return Err(LinuxError::EPERM);
@@ -917,7 +933,7 @@ pub fn sys_fchownat(
     } else if ownership_changed {
         metadata.mode = None;
     }
-
+    
     loc.update_metadata(metadata)?;
     Ok(0)
 }
@@ -939,7 +955,7 @@ pub fn sys_fchmodat(
 ) -> LinuxResult<isize> {
     const ST_RDONLY: u32 = 1;
     use starry_core::task::StarryTaskExt;
-
+    
     let path = nullable!(path.get_as_str())?;
     let perm_bits = (mode as u16) & 0o7777;
     let file = resolve_at(dirfd, path, flags)?
@@ -951,17 +967,17 @@ pub fn sys_fchmodat(
     if (mount_flags & ST_RDONLY != 0) || is_mount_readonly(&file) {
         return Err(LinuxError::EROFS);
     }
-
+    
     let metadata = file.metadata()?;
     let curr = starry_core::task::current();
     let proc_data = StarryTaskExt::of(&curr).process_data();
     let euid = proc_data.euid.load(core::sync::atomic::Ordering::Relaxed);
     let egid = proc_data.egid.load(core::sync::atomic::Ordering::Relaxed);
-
+    
     if euid != 0 && euid != metadata.uid {
         return Err(LinuxError::EPERM);
     }
-
+    
     let mut final_perm = perm_bits;
     let gid_matched = egid == metadata.gid
         || proc_data
@@ -974,7 +990,7 @@ pub fn sys_fchmodat(
         // 这里的“匹配”既包括 egid，也包括补充组；不能把 0o4000 误伤掉。
         final_perm &= !0o2000;
     }
-
+    
     file.update_metadata(MetadataUpdate {
         mode: Some(NodePermission::from_bits(final_perm).ok_or(LinuxError::EINVAL)?),
         ..Default::default()
@@ -1141,20 +1157,35 @@ pub fn sys_renameat2(
     old_path: UserConstPtr<c_char>,
     new_dirfd: i32,
     new_path: UserConstPtr<c_char>,
-    flags: u32,
+    _flags: u32,
 ) -> LinuxResult<isize> {
     let old_path = old_path.get_as_str()?;
     let new_path = new_path.get_as_str()?;
-    warn!(
-        "[rename] {} -> {}",
-        old_path, new_path
-    );
 
-    let (old_dir, old_name) = with_fs(old_dirfd, |fs| fs.resolve_parent(Path::new(old_path)))?;
-    let (new_dir, new_name) = with_fs(new_dirfd, |fs| fs.resolve_nonexistent(new_path.into()))?;
+    let result = (|| -> LinuxResult<isize> {
+        let src_meta = with_fs(old_dirfd, |fs| {
+        let entry = fs.resolve_no_follow(Path::new(old_path))?;
+        entry.metadata().map_err(Into::into)
+    })?;
+        let dst_meta = with_fs(new_dirfd, |fs| match fs.resolve_no_follow(Path::new(new_path)) {
+        Ok(entry) => entry.metadata().map(Some).map_err(Into::into),
+        Err(LinuxError::ENOENT) => Ok(None),
+        Err(err) => Err(err),
+    })?;
 
-    old_dir.rename(&old_name, &new_dir, new_name)?;
-    Ok(0)
+        let (old_dir, old_name) = with_fs(old_dirfd, |fs| fs.resolve_parent(Path::new(old_path)))?;
+        let (new_dir, new_name) = with_fs(new_dirfd, |fs| fs.resolve_nonexistent(new_path.into()))?;
+
+        old_dir.rename(&old_name, &new_dir, new_name)?;
+        if src_meta.node_type == NodeType::RegularFile {
+            invalidate_file_page_cache(src_meta.device, src_meta.inode);
+        }
+        if let Some(meta) = dst_meta.as_ref().filter(|m| m.node_type == NodeType::RegularFile) {
+            invalidate_file_page_cache(meta.device, meta.inode);
+        }
+        Ok(0)
+    })();
+    result
 }
 
 pub fn sys_sync() -> LinuxResult<isize> {
@@ -1180,7 +1211,9 @@ pub fn sys_fadvise64(fd: i32, _offset: i64, _len: i64, advise: i32) -> LinuxResu
         | POSIX_FADV_SEQUENTIAL
         | POSIX_FADV_WILLNEED
         | POSIX_FADV_DONTNEED
-        | POSIX_FADV_NOREUSE => Ok(0),
+        | POSIX_FADV_NOREUSE => {
+            Ok(0)
+        }
         _ => Err(LinuxError::EINVAL),
     }
 }

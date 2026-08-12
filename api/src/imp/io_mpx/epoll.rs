@@ -1,4 +1,7 @@
-use alloc::collections::{BTreeMap, btree_map::Entry};
+use alloc::collections::{
+    BTreeMap,
+    btree_map::Entry,
+};
 use alloc::sync::Arc;
 use core::{ffi::c_int, time::Duration};
 
@@ -8,15 +11,12 @@ use axio::PollState;
 use axsignal::SignalSet;
 use axsync::Mutex;
 use linux_raw_sys::general::{
-    __kernel_timespec, EPOLL_CLOEXEC, EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD, EPOLLERR,
-    EPOLLIN, EPOLLOUT, epoll_event,
+    __kernel_timespec, EPOLLERR, EPOLLIN, EPOLLOUT, EPOLL_CLOEXEC, EPOLL_CTL_ADD, EPOLL_CTL_DEL,
+    EPOLL_CTL_MOD, epoll_event,
 };
 
 use crate::{
-    file::{
-        EventFd, FileLike, Pipe, Socket, Stdin, Stdout, UnixSocket, add_file_like, get_file_like,
-        set_fd_cloexec,
-    },
+    file::{FileLike, Pipe, Socket, Stdin, Stdout, UnixSocket, add_file_like, get_file_like, set_fd_cloexec},
     ptr::{UserConstPtr, UserPtr, nullable},
     time::TimeValueLike,
 };
@@ -159,7 +159,6 @@ impl FileLike for EpollInstance {
 fn is_epoll_target_supported(file: Arc<dyn FileLike>) -> bool {
     let any = file.into_any();
     any.is::<Pipe>()
-        || any.is::<EventFd>()
         || any.is::<Socket>()
         || any.is::<UnixSocket>()
         || any.is::<Stdin>()

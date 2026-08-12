@@ -2,17 +2,27 @@
 
 use core::ops::Deref;
 
-use ::alloc::{boxed::Box, sync::Arc, vec::Vec};
+use ::alloc::{sync::Arc, vec::Vec};
 use axhal::paging::{MappingFlags, PageSize, PageTable};
 use memory_addr::{PhysAddr, VirtAddr};
 use memory_set::MappingBackend;
 
 mod alloc;
+mod filecache;
 mod linear;
 mod shared;
 
 #[allow(unused_imports)]
 pub(crate) use alloc::{alloc_frame, dealloc_frame};
+
+/// Allocate a single physical frame.
+///
+/// Public wrapper around the crate-internal `alloc_frame`, exposed so that
+/// out-of-crate page-cache providers (e.g. starry's file page cache) can
+/// allocate the frames they own. If `zeroed` is true the frame is zero-filled.
+pub fn alloc_phys_frame(zeroed: bool, align: PageSize) -> Option<PhysAddr> {
+    alloc_frame(zeroed, align)
+}
 
 pub struct SharedPages {
     pub phys_pages: Vec<PhysAddr>,
@@ -41,6 +51,24 @@ impl Drop for SharedPages {
 /// a file backing. The callback receives the faulting virtual address and a
 /// mutable slice representing the page content to fill.
 pub type PageFiller = Arc<dyn Fn(VirtAddr, &mut [u8]) + Send + Sync>;
+
+/// Provider of file-backed pages for the [`Backend::FileCache`] backend.
+///
+/// `get_page` returns the physical frame that holds the file page containing
+/// the given *byte offset* within the backing file, populating it (reading from
+/// the file) on first access. The byte offset need not be page-aligned; the
+/// provider rounds it down.
+///
+/// Frames are owned and cached by the provider. The `FileCache` backend maps
+/// them **read-only** into user address spaces and never frees them — so a
+/// provider may keep frames resident for the lifetime of the cache (matching
+/// Linux's clean-page page-cache residency). Because mappings are read-only,
+/// these pages are never copy-on-write'd; providers must only be used for
+/// read-only segments.
+pub trait FilePageProvider: Send + Sync {
+    /// Returns the physical frame for the file page containing `file_offset`.
+    fn get_page(&self, file_offset: u64, align: PageSize) -> Option<PhysAddr>;
+}
 
 /// A unified enum type for different memory mapping backends.
 ///
@@ -81,6 +109,37 @@ pub enum Backend {
     Shared {
         pages: Arc<SharedPages>,
     },
+    /// File-backed read-only page-cache mapping.
+    ///
+    /// Physical frames are supplied on demand by `provider` (a file page cache)
+    /// and mapped read-only. Multiple address spaces (e.g. many `rustc` execs
+    /// of the same binary) that share the same provider map the *same* physical
+    /// frames — no per-process copy, no eager whole-file read. Pages are
+    /// populated lazily on first fault and kept cached by the provider.
+    ///
+    /// `start` is the area's starting virtual address and `file_offset` is the
+    /// byte offset within the file that corresponds to `start`; together they
+    /// let the page-fault handler turn a faulting vaddr into a file offset.
+    FileCache {
+        provider: Arc<dyn FilePageProvider>,
+        start: VirtAddr,
+        file_offset: usize,
+        align: PageSize,
+        debug_name: Option<Arc<str>>,
+    },
+    /// File-backed writable shared page-cache mapping.
+    ///
+    /// Pages come from the same provider as `FileCache`, but are mapped with the
+    /// area's original writable permissions so all mappers observe the same
+    /// underlying cache frame. This is the proper backend for
+    /// `MAP_SHARED|PROT_WRITE` file mappings.
+    FileCacheShared {
+        provider: Arc<dyn FilePageProvider>,
+        start: VirtAddr,
+        file_offset: usize,
+        align: PageSize,
+        debug_name: Option<Arc<str>>,
+    },
 }
 
 impl MappingBackend for Backend {
@@ -97,6 +156,22 @@ impl MappingBackend for Backend {
                 Self::map_alloc(start, size, flags, pt, populate, align)
             }
             Self::Shared { ref pages } => Self::map_shared(start, pages, flags, pt),
+            // FileCache: LAZY — map nothing at area-creation. Pages are
+            // demand-mapped by `handle_page_fault_filecache` as the program
+            // touches them. Eagerly mapping the whole region up front cost
+            // ~0.3 ms/page (get_page + inc_ref + pt.map) regardless of cache
+            // warmth, which dominated `rustc --version` (~20 s for the 286 MiB
+            // librustc_driver) and `cargo --version` (~3 s for 43 MiB text).
+            // Lazy means a `--version`-style run only builds PTEs for the pages
+            // it actually executes.
+            //
+            // LAZY IS REQUIRED for fork correctness: an eager map would populate
+            // the child from the page cache (unrelocated file data), and then
+            // `try_clone`'s per-page loop (which copies the parent's *current*,
+            // relocation-COW'd pages) would hit AlreadyMapped. Lazy leaves the
+            // child's PTEs empty so try_clone can install the parent's current
+            // pages (relocations preserved).
+            Self::FileCache { .. } | Self::FileCacheShared { .. } => true,
         }
     }
 
@@ -108,6 +183,12 @@ impl MappingBackend for Backend {
             } => Self::unmap_linear(start, size, pt, pa_va_offset),
             Self::Alloc { populate, align, .. } => Self::unmap_alloc(start, size, pt, populate, align),
             Self::Shared { ref pages } => Self::unmap_shared(start, pages, pt),
+            // FileCache: unmap PTEs only — frames are owned by the page cache,
+            // never freed here.
+            Self::FileCache { align, .. } => Self::unmap_filecache(start, size, pt, align, true),
+            Self::FileCacheShared { align, .. } => {
+                Self::unmap_filecache(start, size, pt, align, false)
+            }
         }
     }
 
@@ -118,10 +199,24 @@ impl MappingBackend for Backend {
         new_flags: Self::Flags,
         page_table: &mut Self::PageTable,
     ) -> bool {
-        page_table
-            .protect_region(start, size, new_flags, true)
-            .map(|tlb| tlb.ignore())
-            .is_ok()
+        match *self {
+            // FileCache is lazily populated: protect only currently-mapped
+            // pages and skip holes (avoid NotMapped errors on lazy pages).
+            Self::FileCache { align, .. } | Self::FileCacheShared { align, .. } => {
+                Self::protect_filecache(start, size, new_flags, page_table, align)
+            }
+            _ => {
+                let res = page_table
+                    .protect_region(start, size, new_flags, true)
+                    .map(|tlb| tlb.ignore())
+                    .is_ok();
+                #[cfg(target_arch = "loongarch64")]
+                if res {
+                    axhal::arch::shootdown_tlb_range(start, size);
+                }
+                res
+            }
+        }
     }
 }
 
@@ -143,6 +238,47 @@ impl Backend {
             Self::Alloc { populate, align, ref page_filler } => {
                 Self::handle_page_fault_alloc(vaddr, orig_flags, page_table, populate, align, page_filler.as_ref())
             }
+            Self::FileCache { ref provider, start, file_offset, align, debug_name: _ } => {
+                Self::handle_page_fault_filecache(
+                    vaddr,
+                    orig_flags,
+                    page_table,
+                    provider,
+                    start,
+                    file_offset,
+                    align,
+                )
+            }
+            Self::FileCacheShared { ref provider, start, file_offset, align, debug_name: _ } => {
+                Self::handle_page_fault_filecache_shared(
+                    vaddr,
+                    orig_flags,
+                    page_table,
+                    provider,
+                    start,
+                    file_offset,
+                    align,
+                )
+            }
+        }
+    }
+
+    pub fn debug_kind(&self) -> &'static str {
+        match self {
+            Self::Linear { .. } => "Linear",
+            Self::Alloc { .. } => "Alloc",
+            Self::Shared { .. } => "Shared",
+            Self::FileCache { .. } => "FileCache",
+            Self::FileCacheShared { .. } => "FileCacheShared",
+        }
+    }
+
+    pub fn debug_name(&self) -> Option<&str> {
+        match self {
+            Self::FileCache { debug_name, .. } | Self::FileCacheShared { debug_name, .. } => {
+                debug_name.as_deref()
+            }
+            _ => None,
         }
     }
 }

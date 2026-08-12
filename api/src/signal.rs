@@ -18,10 +18,6 @@ use starry_core::{
 
 use crate::do_exit;
 
-/// Private signal code used by `execve()` to retire sibling threads without
-/// applying the normal process-wide SIGKILL semantics.
-pub const EXEC_DETHREAD_SIGNAL_CODE: i32 = i32::MIN;
-
 fn format_core_dump_path(pattern: &str, pid: u32) -> String {
     pattern.replace("%p", &format!("{pid}"))
 }
@@ -52,11 +48,7 @@ fn write_core_dump() -> LinuxResult<()> {
         }
         let mut buf = vec![0u8; end - start];
         aspace
-            .read(
-                memory_addr::VirtAddr::from(start),
-                PageSize::Size4K,
-                &mut buf,
-            )
+            .read(memory_addr::VirtAddr::from(start), PageSize::Size4K, &mut buf)
             .map_err(|_| LinuxError::ENOMEM)?;
         offset += file.write_at(&buf, offset)? as u64;
     }
@@ -67,18 +59,19 @@ fn write_core_dump() -> LinuxResult<()> {
 pub fn check_signals(tf: &mut TrapFrame, restore_blocked: Option<SignalSet>) -> bool {
     let curr = current();
     let ext = StarryTaskExt::of(&curr);
-    let Some((sig, os_action)) =
-        access_user_memory(|| ext.thread_data().signal.check_signals(tf, restore_blocked))
-    else {
+    let Some((sig, os_action)) = access_user_memory(|| {
+        ext
+            .thread_data()
+            .signal
+            .check_signals(tf, restore_blocked)
+    }) else {
         return false;
     };
 
     let signo = sig.signo();
     match os_action {
         SignalOSAction::Terminate => {
-            let group_exit =
-                !(signo == axsignal::Signo::SIGKILL && sig.code() == EXEC_DETHREAD_SIGNAL_CODE);
-            do_exit(128 + signo as i32, group_exit);
+            do_exit(128 + signo as i32, true);
         }
         SignalOSAction::CoreDump => {
             if let Err(err) = write_core_dump() {

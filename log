@@ -1,128 +1,384 @@
-make[1]: Entering directory '/code'
-make[2]: Entering directory '/code/arceos'
-[37maxconfig-gen[0m [90mconfigs/defconfig.toml configs/platforms/riscv64-qemu-virt.toml  -w smp=1 -w arch=riscv64 -w platform=riscv64-qemu-virt -o "/code/.axconfig.toml"[0m
-make[2]: Leaving directory '/code/arceos'
-make[2]: Entering directory '/code/arceos'
-[37maxconfig-gen[0m [90mconfigs/defconfig.toml configs/platforms/riscv64-qemu-virt.toml  -w smp=1 -w arch=riscv64 -w platform=riscv64-qemu-virt -o "/code/.axconfig.toml" -c "/code/.axconfig.toml"[0m
-    [92;1mBuilding[0m App: code, Arch: riscv64, Platform: riscv64-qemu-virt, App type: rust
-[37mcargo -C /code build[0m [90m-Z unstable-options --target riscv64gc-unknown-none-elf --target-dir /code/target --release  --features "axfeat/log-level-warn axfeat/bus-mmio"[0m
-[37mrust-objcopy --binary-architecture=riscv64[0m [90m/code/code_riscv64-qemu-virt.elf --strip-all -O binary /code/code_riscv64-qemu-virt.bin[0m
-    [96;1mRunning[0m on qemu...
-[37mqemu-system-riscv64[0m [90m-m 1G -smp 1 -machine virt -bios default -kernel /code/code_riscv64-qemu-virt.bin -device virtio-blk-device,drive=disk0 -drive id=disk0,if=none,format=raw,file=alpine-linux-riscv64-ext4fs.img -device virtio-net-device,netdev=net0 -netdev user,id=net0,hostfwd=tcp::5555-:5555,hostfwd=udp::5555-:5555 -nographic[0m
+已经成功提交，正在评判......, 请稍等。
 
-OpenSBI v1.5.1
-   ____                    _____ ____ _____
-  / __ \                  / ____|  _ \_   _|
- | |  | |_ __   ___ _ __ | (___ | |_) || |
- | |  | | '_ \ / _ \ '_ \ \___ \|  _ < | |
- | |__| | |_) |  __/ | | |____) | |_) || |_
-  \____/| .__/ \___|_| |_|_____/|____/_____|
-        | |
-        |_|
-
-Platform Name             : riscv-virtio,qemu
-Platform Features         : medeleg
-Platform HART Count       : 1
-Platform IPI Device       : aclint-mswi
-Platform Timer Device     : aclint-mtimer @ 10000000Hz
-Platform Console Device   : uart8250
-Platform HSM Device       : ---
-Platform PMU Device       : ---
-Platform Reboot Device    : syscon-reboot
-Platform Shutdown Device  : syscon-poweroff
-Platform Suspend Device   : ---
-Platform CPPC Device      : ---
-Firmware Base             : 0x80000000
-Firmware Size             : 327 KB
-Firmware RW Offset        : 0x40000
-Firmware RW Size          : 71 KB
-Firmware Heap Offset      : 0x49000
-Firmware Heap Size        : 35 KB (total), 2 KB (reserved), 11 KB (used), 21 KB (free)
-Firmware Scratch Size     : 4096 B (total), 416 B (used), 3680 B (free)
-Runtime SBI Version       : 2.0
-
-Domain0 Name              : root
-Domain0 Boot HART         : 0
-Domain0 HARTs             : 0*
-Domain0 Region00          : 0x0000000000100000-0x0000000000100fff M: (I,R,W) S/U: (R,W)
-Domain0 Region01          : 0x0000000010000000-0x0000000010000fff M: (I,R,W) S/U: (R,W)
-Domain0 Region02          : 0x0000000002000000-0x000000000200ffff M: (I,R,W) S/U: ()
-Domain0 Region03          : 0x0000000080040000-0x000000008005ffff M: (R,W) S/U: ()
-Domain0 Region04          : 0x0000000080000000-0x000000008003ffff M: (R,X) S/U: ()
-Domain0 Region05          : 0x000000000c400000-0x000000000c5fffff M: (I,R,W) S/U: (R,W)
-Domain0 Region06          : 0x000000000c000000-0x000000000c3fffff M: (I,R,W) S/U: (R,W)
-Domain0 Region07          : 0x0000000000000000-0xffffffffffffffff M: () S/U: (R,W,X)
-Domain0 Next Address      : 0x0000000080200000
-Domain0 Next Arg1         : 0x00000000bfe00000
-Domain0 Next Mode         : S-mode
-Domain0 SysReset          : yes
-Domain0 SysSuspend        : yes
-
-Boot HART ID              : 0
-Boot HART Domain          : root
-Boot HART Priv Version    : v1.12
-Boot HART Base ISA        : rv64imafdch
-Boot HART ISA Extensions  : sstc,zicntr,zihpm,zicboz,zicbom,sdtrig,svadu
-Boot HART PMP Count       : 16
-Boot HART PMP Granularity : 2 bits
-Boot HART PMP Address Bits: 54
-Boot HART MHPM Info       : 16 (0x0007fff8)
-Boot HART Debug Triggers  : 2 triggers
-Boot HART MIDELEG         : 0x0000000000001666
-Boot HART MEDELEG         : 0x0000000000f0b509
-
-       d8888                            .d88888b.   .d8888b.
-      d88888                           d88P" "Y88b d88P  Y88b
-     d88P888                           888     888 Y88b.
-    d88P 888 888d888  .d8888b  .d88b.  888     888  "Y888b.
-   d88P  888 888P"   d88P"    d8P  Y8b 888     888     "Y88b.
-  d88P   888 888     888      88888888 888     888       "888
- d8888888888 888     Y88b.    Y8b.     Y88b. .d88P Y88b  d88P
-d88P     888 888      "Y8888P  "Y8888   "Y88888P"   "Y8888P"
-
-arch = riscv64
-platform = riscv64-qemu-virt
-target = riscv64gc-unknown-none-elf
-build_mode = release
-log_level = warn
-smp = 1
-
-[37m[  0.539002 0:2 starry:256] [33mskip elf cache for /musl/busybox: ENOENT[m
-[m[37m[  0.556590 0:2 starry:256] [33mskip elf cache for /glibc/busybox: ENOENT[m
-[m[37m[  0.560347 0:2 starry:256] [33mskip elf cache for /musl/lib/libc.so: ENOENT[m
-[m[37m[  0.562009 0:2 starry:256] [33mskip elf cache for /glibc/lib/ld-linux-riscv64-lp64d.so.1: ENOENT[m
-[m[37m[  0.563190 0:2 starry:256] [33mskip elf cache for /glibc/lib/libc.so.6: ENOENT[m
-[m[37m[  0.564545 0:2 starry:256] [33mskip elf cache for /glibc/lib/libm.so.6: ENOENT[m
-[msh: can't access tty; job control turned off
-/ # [6nls
-[0;0m1.c[m         [1;34metc[m         [1;34mlost+found[m  [1;34mproc[m        [1;34msrv[m         [1;34mvar[m
-[0;0m1.c~[m        [1;34mglibc[m       [1;34mmedia[m       [1;34mroot[m        [1;34msys[m
-[1;34mbin[m         [1;34mhome[m        [1;34mmnt[m         [1;34mrun[m         [1;34mtmp[m
-[1;34mdev[m         [1;34mlib[m         [1;34mopt[m         [1;34msbin[m        [1;34musr[m
-/ # [6n避免[J[Jvim 1.c
-[?1006;1000h[?1002h[>4;2m[?1h=[?2004h[?1004h[1;24r[?12h[?12l[22;2t[22;1t[29m[m[H[2J[?25l[24;1H"1.c" 10L, 30B[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[?1006;1000l[?1002l[?1006;1000h[?1002h[2;1H▽[6n[2;1H  [3;1HPzz\[0%m[6n[3;1H           [1;1H[>c]10;?]11;?[2;1H[K[3;1H[K[5;1Hkllsdfjlsklfkslf
-
-
-sfsf
-
-
-[1m~
-~
-~
-~
-~
-~
-~
-~
-~
-~
-~
-~
-~[m[24;63H1,0-1[9CAll[1;1H[?25h[?4mP+q436f\P+q6b75\P+q6b64\P+q6b72\P+q6b6c\P+q2332\P+q2334\P+q2569\P+q2a37\P+q6b31\[?12$p[?25l[24;53Hj[1;1H[24;53H [2;1H[24;63H2[2;1H[?25h[?25l[24;53Hj[2;1H[24;53H [3;1H[24;63H3[3;1H[?25h[?25l[24;53Hj[3;1H[24;53H [4;1H[24;63H4[4;1H[?25h[?25l[24;53Hk[4;1H[24;53H [3;1H[24;63H3[3;1H[?25h[?25l[24;53Hk[3;1H[24;53H [2;1H[24;63H2[2;1H[?25h[?25l[24;53Hj[2;1H[24;53H [3;1H[24;63H3[3;1H[?25h[?25l[24;53Hj[3;1H[24;53H [4;1H[24;63H4[4;1H[?25h[?25l[24;53Hj[4;1H[24;53H [5;1H[24;63H5,1  [5;1H[?25h[?25l[24;53Hj[5;1H[24;53H [6;1H[24;63H6,0-1[6;1H[?25h[?25l[24;53Hj[6;1H[24;53H [7;1H[24;63H7[7;1H[?25h[?25l[24;53Hj[7;1H[24;53H [8;1H[24;63H8,1  [8;1H[?25h[?25l[24;53Hj[8;1H[24;53H [9;1H[24;63H9,0-1[9;1H[?25h[?25l[24;53Hj[9;1H[24;53H [10;1H[24;63H10,0-1[10;1H[?25h[?25l[24;53Hj[10;1H[24;53H [10;1H[?25h[?25l[24;53Hi[10;1H[24;53H [10;1H[24;1H[1m-- INSERT --[m[24;13H[K[24;63H10,1[10CAll[10;1H[?25h[?25ls[24;66H2[10;2H[?25h[?25ld[24;66H3[10;3H[?25h[?25la[24;66H4[10;4H[?25h[?25ld[24;66H5[10;5H[?25h[?25la[24;66H6[10;6H[?25h[?25ld[24;66H7[10;7H[?25h[?25la[24;66H8[10;8H[?25h[?25ld[24;66H9[10;9H[?25h[24;1H[K[10;8H[?25l[24;53H^[[10;8H[24;53H  [10;9H[24;63H10,8[10CAll[10;8H[?25h[?25l[24;53H:[10;8H[24;53H[K[24;1H:[?25hwq[?25l[?1006;1000l[?1002l[?2004l[>4;m"1.c" 10L, 38B written[23;2t[23;1t[?1004l[?2004l[?1l>[?25h[>4;m
-/ # [6nls
-[0;0m1.c[m         [1;34metc[m         [1;34mlost+found[m  [1;34mproc[m        [1;34msrv[m         [1;34mvar[m
-[0;0m1.c~[m        [1;34mglibc[m       [1;34mmedia[m       [1;34mroot[m        [1;34msys[m
-[1;34mbin[m         [1;34mhome[m        [1;34mmnt[m         [1;34mrun[m         [1;34mtmp[m
-[1;34mdev[m         [1;34mlib[m         [1;34mopt[m         [1;34msbin[m        [1;34musr[m
-/ # [6nsync
-/ # [6n
+编译完成
+运行：qemu-system-loongarch64 -kernel kernel-la -m 36G -nographic -smp 12 -drive file=sdcard-la.img,if=none,format=raw,id=x0 -device virtio-blk-pci,drive=x0 -no-reboot -device virtio-net-pci,netdev=net0 -netdev user,id=net0 -rtc base=utc 
+运行：qemu-system-riscv64 -machine virt -kernel kernel-rv -m 16G -nographic -smp 8 -bios default -drive file=sdcard-rv.img,if=none,format=raw,id=x0 -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0 -no-reboot -device virtio-net-device,netdev=net -netdev user,id=net -rtc base=utc 
+qemu-system-riscv:
+qemu-system-riscv:OpenSBI v1.5.1
+qemu-system-riscv:   ____                    _____ ____ _____
+qemu-system-riscv:  / __ \                  / ____|  _ \_   _|
+qemu-system-riscv: | |  | |_ __   ___ _ __ | (___ | |_) || |
+qemu-system-riscv: | |  | | '_ \ / _ \ '_ \ \___ \|  _ < | |
+qemu-system-riscv: | |__| | |_) |  __/ | | |____) | |_) || |_
+qemu-system-riscv:  \____/| .__/ \___|_| |_|_____/|____/_____|
+qemu-system-riscv:        | |
+qemu-system-riscv:        |_|
+qemu-system-riscv:
+qemu-system-riscv:Platform Name             : riscv-virtio,qemu
+qemu-system-riscv:Platform Features         : medeleg
+qemu-system-riscv:Platform HART Count       : 8
+qemu-system-riscv:Platform IPI Device       : aclint-mswi
+qemu-system-riscv:Platform Timer Device     : aclint-mtimer @ 10000000Hz
+qemu-system-riscv:Platform Console Device   : uart8250
+qemu-system-riscv:Platform HSM Device       : ---
+qemu-system-riscv:Platform PMU Device       : ---
+qemu-system-riscv:Platform Reboot Device    : syscon-reboot
+qemu-system-riscv:Platform Shutdown Device  : syscon-poweroff
+qemu-system-riscv:Platform Suspend Device   : ---
+qemu-system-riscv:Platform CPPC Device      : ---
+qemu-system-riscv:Firmware Base             : 0x80000000
+qemu-system-riscv:Firmware Size             : 399 KB
+qemu-system-riscv:Firmware RW Offset        : 0x40000
+qemu-system-riscv:Firmware RW Size          : 143 KB
+qemu-system-riscv:Firmware Heap Offset      : 0x57000
+qemu-system-riscv:Firmware Heap Size        : 51 KB (total), 3 KB (reserved), 11 KB (used), 36 KB (free)
+qemu-system-riscv:Firmware Scratch Size     : 4096 B (total), 416 B (used), 3680 B (free)
+qemu-system-riscv:Runtime SBI Version       : 2.0
+qemu-system-riscv:
+qemu-system-riscv:Domain0 Name              : root
+qemu-system-riscv:Domain0 Boot HART         : 5
+qemu-system-riscv:Domain0 HARTs             : 0*,1*,2*,3*,4*,5*,6*,7*
+qemu-system-riscv:Domain0 Region00          : 0x0000000000100000-0x0000000000100fff M: (I,R,W) S/U: (R,W)
+qemu-system-riscv:Domain0 Region01          : 0x0000000010000000-0x0000000010000fff M: (I,R,W) S/U: (R,W)
+qemu-system-riscv:Domain0 Region02          : 0x0000000002000000-0x000000000200ffff M: (I,R,W) S/U: ()
+qemu-system-riscv:Domain0 Region03          : 0x0000000080000000-0x000000008003ffff M: (R,X) S/U: ()
+qemu-system-riscv:Domain0 Region04          : 0x0000000080040000-0x000000008007ffff M: (R,W) S/U: ()
+qemu-system-riscv:Domain0 Region05          : 0x000000000c400000-0x000000000c5fffff M: (I,R,W) S/U: (R,W)
+qemu-system-riscv:Domain0 Region06          : 0x000000000c000000-0x000000000c3fffff M: (I,R,W) S/U: (R,W)
+qemu-system-riscv:Domain0 Region07          : 0x0000000000000000-0xffffffffffffffff M: () S/U: (R,W,X)
+qemu-system-riscv:Domain0 Next Address      : 0x0000000080200000
+qemu-system-riscv:Domain0 Next Arg1         : 0x000000047fe00000
+qemu-system-riscv:Domain0 Next Mode         : S-mode
+qemu-system-riscv:Domain0 SysReset          : yes
+qemu-system-riscv:Domain0 SysSuspend        : yes
+qemu-system-riscv:
+qemu-system-riscv:Boot HART ID              : 5
+qemu-system-riscv:Boot HART Domain          : root
+qemu-system-riscv:Boot HART Priv Version    : v1.12
+qemu-system-riscv:Boot HART Base ISA        : rv64imafdch
+qemu-system-riscv:Boot HART ISA Extensions  : sstc,zicntr,zihpm,zicboz,zicbom,sdtrig,svadu
+qemu-system-riscv:Boot HART PMP Count       : 16
+qemu-system-riscv:Boot HART PMP Granularity : 2 bits
+qemu-system-riscv:Boot HART PMP Address Bits: 54
+qemu-system-riscv:Boot HART MHPM Info       : 16 (0x0007fff8)
+qemu-system-riscv:Boot HART Debug Triggers  : 2 triggers
+qemu-system-riscv:Boot HART MIDELEG         : 0x0000000000001666
+qemu-system-riscv:Boot HART MEDELEG         : 0x0000000000f0b509
+qemu-system-riscv:
+qemu-system-riscv:       d8888                            .d88888b.   .d8888b.
+qemu-system-riscv:      d88888                           d88P" "Y88b d88P  Y88b
+qemu-system-riscv:     d88P888                           888     888 Y88b.
+qemu-system-riscv:    d88P 888 888d888  .d8888b  .d88b.  888     888  "Y888b.
+qemu-system-riscv:   d88P  888 888P"   d88P"    d8P  Y8b 888     888     "Y88b.
+qemu-system-riscv:  d88P   888 888     888      88888888 888     888       "888
+qemu-system-riscv: d8888888888 888     Y88b.    Y8b.     Y88b. .d88P Y88b  d88P
+qemu-system-riscv:d88P     888 888      "Y8888P  "Y8888   "Y88888P"   "Y8888P"
+qemu-system-riscv:
+qemu-system-riscv:arch = riscv64
+qemu-system-riscv:platform = riscv64-qemu-virt
+qemu-system-riscv:target = riscv64gc-unknown-none-elf
+qemu-system-riscv:build_mode = release
+qemu-system-riscv:log_level = off
+qemu-system-riscv:smp = 8
+qemu-system-riscv:
+qemu-system-loong:
+qemu-system-loong:       d8888                            .d88888b.   .d8888b.
+qemu-system-loong:      d88888                           d88P" "Y88b d88P  Y88b
+qemu-system-loong:     d88P888                           888     888 Y88b.
+qemu-system-loong:    d88P 888 888d888  .d8888b  .d88b.  888     888  "Y888b.
+qemu-system-loong:   d88P  888 888P"   d88P"    d8P  Y8b 888     888     "Y88b.
+qemu-system-loong:  d88P   888 888     888      88888888 888     888       "888
+qemu-system-loong: d8888888888 888     Y88b.    Y8b.     Y88b. .d88P Y88b  d88P
+qemu-system-loong:d88P     888 888      "Y8888P  "Y8888   "Y88888P"   "Y8888P"
+qemu-system-loong:
+qemu-system-loong:arch = loongarch64
+qemu-system-loong:platform = loongarch64-qemu-virt
+qemu-system-loong:target = loongarch64-unknown-none-softfloat
+qemu-system-loong:build_mode = release
+qemu-system-loong:log_level = off
+qemu-system-loong:smp = 12
+qemu-system-loong:
+qemu-system-riscv:==== stripped buildstorm env overrides ====
+qemu-system-riscv:==== patched cagent launch stagger ====
+qemu-system-riscv:==== /work/tgoskits/target -> tmpfs (RAM) ====
+qemu-system-riscv:==== shell ready (arch=riscv64 cc=/usr/bin/riscv64-linux-gnu-gcc) ====
+qemu-system-riscv:==== AUTO_TEST ====
+qemu-system-riscv:cargo 1.98.0-nightly (fbb61be30 2026-05-26)
+qemu-system-riscv:rustc 1.98.0-nightly (57d06900f 2026-05-27)
+qemu-system-riscv:#### OS COMP TEST GROUP START cagent-glibc ####
+qemu-system-riscv:Simple LLM Server listening on http://127.0.0.1:8080
+qemu-system-riscv:API endpoint: http://127.0.0.1:8080/v1/chat/completions
+qemu-system-riscv:Press Ctrl+C to stop
+qemu-system-riscv:
+qemu-system-riscv:sleep: invalid number ''
+qemu-system-riscv:sleep: invalid number ''
+qemu-system-riscv:sleep: invalid number ''
+qemu-system-riscv:sleep: invalid number ''
+qemu-system-riscv:sleep: invalid number ''
+qemu-system-riscv:Request: POST /v1/chat/completions HTTP/1.1
+qemu-system-riscv:
+qemu-system-riscv:  [Neural Inference]
+qemu-system-riscv:    Template 0 (factorial calculation): score=2.475
+qemu-system-riscv:    Template 1 (date calculation): score=0.000
+qemu-system-riscv:    Template 2 (network connections): score=0.000
+qemu-system-riscv:    Template 3 (cpu cores): score=0.000
+qemu-system-riscv:    Template 4 (disk usage): score=0.000
+qemu-system-riscv:    Template 5 (system uptime): score=0.000
+qemu-system-riscv:    Template 6 (username): score=0.000
+qemu-system-riscv:    Template 7 (listening ports): score=0.000
+qemu-system-riscv:    Template 8 (kernel version): score=0.000
+qemu-system-riscv:    => Selected: factorial calculation (score=2.475)
+qemu-system-riscv:Request: POST /v1/chat/completions HTTP/1.1
+qemu-system-riscv:
+qemu-system-riscv:  [Neural Inference]
+qemu-system-riscv:    Template 0 (factorial calculation): score=0.566
+qemu-system-riscv:    Template 1 (date calculation): score=2.687
+qemu-system-riscv:    Template 2 (network connections): score=0.000
+qemu-system-riscv:    Template 3 (cpu cores): score=0.000
+qemu-system-riscv:    Template 4 (disk usage): score=0.000
+qemu-system-riscv:    Template 5 (system uptime): score=0.000
+qemu-system-riscv:    Template 6 (username): score=0.000
+qemu-system-riscv:    Template 7 (listening ports): score=0.000
+qemu-system-riscv:    Template 8 (kernel version): score=0.000
+qemu-system-riscv:    => Selected: date calculation (score=2.687)
+qemu-system-riscv:sleep: invalid number ''
+qemu-system-riscv:Request: POST /v1/chat/completions HTTP/1.1
+qemu-system-riscv:
+qemu-system-riscv:  [Neural Inference]
+qemu-system-riscv:    Template 0 (factorial calculation): score=0.000
+qemu-system-riscv:    Template 1 (date calculation): score=0.000
+qemu-system-riscv:    Template 2 (network connections): score=3.464
+qemu-system-riscv:    Template 3 (cpu cores): score=0.000
+qemu-system-riscv:    Template 4 (disk usage): score=0.000
+qemu-system-riscv:    Template 5 (system uptime): score=0.000
+qemu-system-riscv:    Template 6 (username): score=0.000
+qemu-system-riscv:    Template 7 (listening ports): score=1.155
+qemu-system-riscv:    Template 8 (kernel version): score=1.155
+qemu-system-riscv:    => Selected: network connections (score=3.464)
+qemu-system-riscv:Request: POST /v1/chat/completions HTTP/1.1
+qemu-system-riscv:
+qemu-system-riscv:  [Neural Inference]
+qemu-system-riscv:    Template 0 (factorial calculation): score=0.000
+qemu-system-riscv:    Template 1 (date calculation): score=0.000
+qemu-system-riscv:    Template 2 (network connections): score=0.000
+qemu-system-riscv:    Template 3 (cpu cores): score=3.182
+qemu-system-riscv:    Template 4 (disk usage): score=0.000
+qemu-system-riscv:    Template 5 (system uptime): score=3.182
+qemu-system-riscv:    Template 6 (username): score=0.000
+qemu-system-riscv:    Template 7 (listening ports): score=0.000
+qemu-system-riscv:    Template 8 (kernel version): score=0.000
+qemu-system-riscv:    => Selected: cpu cores (score=3.182)
+qemu-system-riscv:sleep: invalid number ''
+qemu-system-riscv:Request: POST /v1/chat/completions HTTP/1.1
+qemu-system-riscv:
+qemu-system-riscv:  [Neural Inference]
+qemu-system-riscv:    Template 0 (factorial calculation): score=0.000
+qemu-system-riscv:    Template 1 (date calculation): score=0.000
+qemu-system-riscv:    Template 2 (network connections): score=1.768
+qemu-system-riscv:    Template 3 (cpu cores): score=0.000
+qemu-system-riscv:    Template 4 (disk usage): score=1.414
+qemu-system-riscv:    Template 5 (system uptime): score=0.000
+qemu-system-riscv:    Template 6 (username): score=0.000
+qemu-system-riscv:    Template 7 (listening ports): score=0.000
+qemu-system-riscv:    Template 8 (kernel version): score=3.182
+qemu-system-riscv:    => Selected: kernel version (score=3.182)
+qemu-system-riscv:Request: POST /v1/chat/completions HTTP/1.1
+qemu-system-riscv:
+qemu-system-riscv:sleep: invalid number ''
+qemu-system-riscv:Request: POST /v1/chat/completions HTTP/1.1
+qemu-system-riscv:
+qemu-system-riscv:Request: POST /v1/chat/completions HTTP/1.1
+qemu-system-riscv:
+qemu-system-riscv:Request: POST /v1/chat/completions HTTP/1.1
+qemu-system-riscv:
+qemu-system-riscv:sleep: invalid number ''
+qemu-system-riscv:Request: POST /v1/chat/completions HTTP/1.1
+qemu-system-riscv:
+qemu-system-riscv:Request: POST /v1/chat/completions HTTP/1.1
+qemu-system-riscv:
+qemu-system-riscv:Request: POST /v1/chat/completions HTTP/1.1
+qemu-system-riscv:
+qemu-system-riscv:sleep: invalid number ''
+qemu-system-riscv:Request: POST /v1/chat/completions HTTP/1.1
+qemu-system-riscv:
+qemu-system-riscv:Request: POST /v1/chat/completions HTTP/1.1
+qemu-system-riscv:
+qemu-system-riscv:Request: POST /v1/chat/completions HTTP/1.1
+qemu-system-riscv:
+qemu-system-riscv:Request: POST /v1/chat/completions HTTP/1.1
+qemu-system-riscv:
+qemu-system-riscv:testcase cagent factorial success 1704
+qemu-system-riscv:testcase cagent date success 1780
+qemu-system-riscv:Request: POST /v1/chat/completions HTTP/1.1
+qemu-system-riscv:
+qemu-system-riscv:  [Neural Inference]
+qemu-system-riscv:    Template 0 (factorial calculation): score=0.000
+qemu-system-riscv:    Template 1 (date calculation): score=0.000
+qemu-system-riscv:    Template 2 (network connections): score=0.000
+qemu-system-riscv:    Template 3 (cpu cores): score=0.000
+qemu-system-riscv:    Template 4 (disk usage): score=2.000
+qemu-system-riscv:    Template 5 (system uptime): score=0.000
+qemu-system-riscv:    Template 6 (username): score=0.000
+qemu-system-riscv:    Template 7 (listening ports): score=0.000
+qemu-system-riscv:    Template 8 (kernel version): score=2.500
+qemu-system-riscv:    => Selected: kernel version (score=2.500)
+qemu-system-riscv:testcase cagent kernel success 1076
+qemu-system-riscv:testcase cagent cpu success 1414
+qemu-system-riscv:testcase cagent fs-create success 1141
+qemu-system-riscv:testcase cagent network success 1767
+qemu-system-riscv:testcase cagent fs-readwrite success 1376
+qemu-system-riscv:Request: POST /v1/chat/completions HTTP/1.1
+qemu-system-riscv:
+qemu-system-riscv:Request: POST /v1/chat/completions HTTP/1.1
+qemu-system-riscv:
+qemu-system-riscv:Request: POST /v1/chat/completions HTTP/1.1
+qemu-system-riscv:
+qemu-system-riscv:testcase cagent fs-usage success 895
+qemu-system-riscv:testcase cagent fs-directory success 1137
+qemu-system-riscv:testcase cagent fs-search success 1191
+qemu-system-riscv:
+qemu-system-riscv:Shutting down server...
+qemu-system-riscv:#### OS COMP TEST GROUP END cagent-glibc ####
+qemu-system-riscv:#### OS COMP TEST GROUP START buildstorm-glibc ####
+qemu-system-riscv:rustc 1.98.0-nightly (57d06900f 2026-05-27)
+qemu-system-riscv:cargo 1.98.0-nightly (fbb61be30 2026-05-26)
+qemu-system-riscv:TOOLCHAIN_RESULT status=OK
+qemu-system-riscv:MINIBUILD_RESULT status=OK
+qemu-system-riscv:----- pre-build tg-xtask (untimed) -----
+qemu-system-riscv:   Resolving dependency graph...
+qemu-system-riscv:   Compiling quote v1.0.46
+qemu-system-riscv:   Compiling proc-macro2 v1.0.106
+qemu-system-riscv:   Compiling unicode-ident v1.0.24
+qemu-system-riscv:   Compiling libc v0.2.186
+qemu-system-riscv:   Compiling cfg-if v1.0.4
+qemu-system-riscv:   Compiling log v0.4.33
+qemu-system-riscv:   Compiling shlex v2.0.1
+qemu-system-riscv:   Compiling find-msvc-tools v0.1.9
+qemu-system-riscv:   Compiling itoa v1.0.18
+qemu-system-riscv:   Compiling pkg-config v0.3.33
+qemu-system-riscv:   Compiling smallvec v1.15.2
+qemu-system-riscv:   Compiling memchr v2.8.2
+qemu-system-riscv:   Compiling serde_core v1.0.228
+qemu-system-riscv:   Compiling scopeguard v1.2.0
+qemu-system-riscv:   Compiling bitflags v2.13.0
+qemu-system-riscv:   Compiling parking_lot_core v0.9.12
+qemu-system-riscv:   Compiling futures-core v0.3.32
+qemu-system-riscv:   Compiling lock_api v0.4.14
+qemu-system-riscv:   Compiling bytes v1.12.0
+qemu-system-riscv:   Compiling pin-project-lite v0.2.17
+qemu-system-riscv:   Compiling syn v2.0.118
+qemu-system-riscv:   Compiling once_cell v1.21.4
+qemu-system-riscv:   Compiling thiserror v2.0.18
+qemu-system-riscv:   Compiling jobserver v0.1.34
+qemu-system-riscv:   Compiling equivalent v1.0.2
+qemu-system-riscv:   Compiling foldhash v0.2.0
+qemu-system-riscv:   Compiling allocator-api2 v0.2.21
+qemu-system-riscv:   Compiling cc v1.2.65
+qemu-system-riscv:   Compiling futures-sink v0.3.32
+qemu-system-riscv:   Compiling ident_case v1.0.1
+qemu-system-riscv:   Compiling stable_deref_trait v1.2.1
+qemu-system-riscv:   Compiling version_check v0.9.5
+qemu-system-riscv:   Compiling errno v0.3.14
+qemu-system-riscv:   Compiling mio v1.2.1
+qemu-system-riscv:   Compiling socket2 v0.6.4
+qemu-system-riscv:   Compiling signal-hook-registry v1.4.8
+qemu-system-riscv:   Compiling parking_lot v0.12.5
+qemu-system-riscv:   Compiling hashbrown v0.17.1
+qemu-system-riscv:   Compiling http v1.4.2
+qemu-system-riscv:   Compiling futures-io v0.3.32
+qemu-system-riscv:   Compiling typenum v1.20.1
+qemu-system-riscv:   Compiling autocfg v1.5.1
+qemu-system-riscv:   Compiling slab v0.4.12
+qemu-system-riscv:   Compiling cmake v0.1.58
+qemu-system-riscv:   Compiling futures-channel v0.3.32
+qemu-system-riscv:   Compiling tracing-core v0.1.36
+qemu-system-riscv:   Compiling num-traits v0.2.19
+qemu-system-riscv:   Compiling serde v1.0.228
+qemu-system-riscv:   Compiling zmij v1.0.21
+qemu-system-riscv:   Compiling fs_extra v1.3.0
+qemu-system-riscv:   Compiling dunce v1.0.5
+qemu-system-riscv:   Compiling rustversion v1.0.22
+qemu-system-riscv:   Compiling heck v0.5.0
+qemu-system-riscv:   Compiling ryu v1.0.23
+qemu-system-riscv:   Compiling futures-task v0.3.32
+qemu-system-riscv:   Compiling unicode-width v0.2.2
+qemu-system-riscv:   Compiling aws-lc-sys v0.42.0
+qemu-system-riscv:   Compiling httparse v1.10.1
+qemu-system-riscv:   Compiling serde_json v1.0.150
+qemu-system-riscv:   Compiling zeroize v1.9.0
+qemu-system-riscv:   Compiling getrandom v0.3.4
+qemu-system-riscv:   Compiling zerocopy v0.8.52
+qemu-system-riscv:   Compiling ring v0.17.14
+qemu-system-riscv:   Compiling percent-encoding v2.3.2
+qemu-system-riscv:   Compiling castaway v0.2.4
+qemu-system-riscv:   Compiling unicode-segmentation v1.13.3
+qemu-system-riscv:   Compiling aws-lc-rs v1.17.1
+qemu-system-riscv:   Compiling static_assertions v1.1.0
+qemu-system-riscv:   Compiling litemap v0.8.2
+qemu-system-riscv:   Compiling writeable v0.6.3
+qemu-system-riscv:   Compiling signal-hook v0.3.18
+qemu-system-riscv:   Compiling synstructure v0.13.2
+qemu-system-riscv:   Compiling compact_str v0.9.1
+qemu-system-riscv:   Compiling rustls-pki-types v1.15.0
+qemu-system-riscv:   Compiling http-body v1.0.1
+qemu-system-riscv:   Compiling generic-array v0.14.7
+qemu-system-riscv:   Compiling icu_properties_data v2.2.0
+qemu-system-riscv:   Compiling rustix v1.1.4
+qemu-system-riscv:   Compiling strsim v0.11.1
+qemu-system-riscv:   Compiling icu_normalizer_data v2.2.0
+qemu-system-riscv:   Compiling vcpkg v0.2.15
+qemu-system-riscv:   Compiling utf8_iter v1.0.4
+qemu-system-riscv:   Compiling darling_core v0.23.0
+qemu-system-riscv:   Compiling getrandom v0.2.17
+qemu-system-riscv:   Compiling either v1.16.0
+qemu-system-riscv:   Compiling libz-sys v1.1.29
+qemu-system-riscv:   Compiling linux-raw-sys v0.12.1
+qemu-system-riscv:   Compiling untrusted v0.9.0
+qemu-system-riscv:   Compiling crc32fast v1.5.0
+qemu-system-riscv:   Compiling tower-service v0.3.3
+qemu-system-riscv:   Compiling utf8parse v0.2.2
+qemu-system-riscv:   Compiling anstyle-parse v1.0.0
+qemu-system-riscv:   Compiling thiserror-impl v2.0.18
+qemu-system-riscv:   Compiling zerofrom-derive v0.1.7
+qemu-system-riscv:   Compiling yoke-derive v0.8.2
+qemu-system-riscv:   Compiling tokio-macros v2.7.0
+qemu-system-riscv:   Compiling tokio v1.52.3
+qemu-system-riscv:   Compiling zerovec-derive v0.11.3
+qemu-system-riscv:   Compiling zerofrom v0.1.8
+qemu-system-riscv:   Compiling yoke v0.8.3
+qemu-system-riscv:   Compiling displaydoc v0.2.6
+qemu-system-riscv:   Compiling serde_derive v1.0.228
+qemu-system-riscv:   Compiling futures-macro v0.3.32
+qemu-system-riscv:   Compiling tracing-attributes v0.1.31
+qemu-system-riscv:   Compiling zerotrie v0.2.4
+qemu-system-riscv:   Compiling futures-util v0.3.32
+qemu-system-riscv:   Compiling zerovec v0.11.6
+qemu-system-riscv:   Compiling darling_macro v0.23.0
+qemu-system-riscv:   Compiling strum_macros v0.28.0
+qemu-system-riscv:   Compiling tinystr v0.8.3
+qemu-system-riscv:   Compiling potential_utf v0.1.5
+qemu-system-riscv:   Compiling tracing v0.1.44
+qemu-system-riscv:   Compiling icu_locale_core v2.2.0
+qemu-system-riscv:   Compiling icu_collections v2.2.0
+qemu-system-riscv:   Compiling itertools v0.14.0
+qemu-system-riscv:   Compiling icu_provider v2.2.0
+qemu-system-riscv:   Compiling signal-hook-mio v0.2.5
+qemu-system-riscv:   Compiling tokio-util v0.7.18
+qemu-system-riscv:   Compiling indexmap v2.14.0
+qemu-system-riscv:   Compiling hashbrown v0.16.1
+qemu-system-riscv:   Compiling rustls v0.23.41
+qemu-system-riscv:   Compiling simd-adler32 v0.3.9
+qemu-system-riscv:   Compiling base64 v0.22.1
+qemu-system-riscv:   Compiling httpdate v1.0.3
+qemu-system-riscv:   Compiling anstyle-query v1.1.5
+qemu-system-riscv:   Compiling fnv v1.0.7
+qemu-system-riscv:   Compiling is_terminal_polyfill v1.70.2
+qemu-system-riscv:   Compiling anstyle v1.0.14
+qemu-system-riscv:   Compiling adler2 v2.0.1
+qemu-system-riscv:   Compiling instability v0.3.12
+qemu-system-riscv:   Compiling atomic-waker v1.1.2
+qemu-system-riscv:   Compiling colorchoice v1.0.5
+qemu-system-riscv:   Compiling try-lock v0.2.5
+qemu-system-riscv:   Compiling miniz_oxide v0.8.9
+qemu-system-riscv:   Compiling anstream v1.0.0
+qemu-system-riscv:   Compiling kasuari v0.4.12

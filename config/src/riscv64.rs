@@ -16,7 +16,7 @@ pub const USER_HEAP_BASE: usize = 0x5000_0000;
 /// The size of the user heap.
 pub const USER_HEAP_SIZE: usize = 0x400_0000;
 /// brk() 扩展上限
-pub const USER_HEAP_MAX: usize = 0x8000_0000;
+pub const USER_HEAP_MAX: usize = 0x400_0000;
 
 /// The base address for user interpreter.
 pub const USER_INTERP_BASE: usize = 0x2000_0000;

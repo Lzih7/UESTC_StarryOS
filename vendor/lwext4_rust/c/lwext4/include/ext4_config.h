@@ -125,10 +125,12 @@ extern "C" {
 
 /**@brief   Cache size of block device.
  * BuildStorm 需要 rustc/cargo（~80MB）+ libc.so.6(~2MB) + ld-linux + 大量源码。
- * 64 个缓冲(256KB) 远远不够——每次 execve 都要从 15GB ext4 重新读取代码页和
- * 共享库。调大到 1024 (4MB) 让共享库和热点代码留在 RAM，避免反复磁盘 I/O。 */
+ * 1024 个缓冲(4MB) 在 SMP cargo build 下也偏小：随着 .o/.rlib/.a 累积，bcache
+ * 更容易在 ext4_block_get() 内触发 shake，并在持有 ext4 全局 FS 锁时刷脏块。
+ * 先提高到 16384 (64MB)，继续降低 shake 频率，尽量把大 .rlib/.a 写盘时的
+ * hold_ms 峰值压下去。 */
 #ifndef CONFIG_BLOCK_DEV_CACHE_SIZE
-#define CONFIG_BLOCK_DEV_CACHE_SIZE 1024
+#define CONFIG_BLOCK_DEV_CACHE_SIZE 16384
 #endif
 
 

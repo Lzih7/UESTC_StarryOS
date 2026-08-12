@@ -1,5 +1,5 @@
-mod eventfd;
 mod fs;
+mod eventfd;
 mod net;
 mod pipe;
 mod stdio;
@@ -7,7 +7,10 @@ mod unix;
 
 use core::{any::Any, ffi::c_int, time::Duration};
 
-use alloc::{collections::BTreeSet, sync::Arc};
+use alloc::{
+    collections::BTreeSet,
+    sync::Arc,
+};
 use axerrno::{LinuxError, LinuxResult};
 use axfs_ng_vfs::{DeviceId, FileNodeOps};
 use axio::PollState;
@@ -21,8 +24,8 @@ use starry_core::{resources::AX_FILE_LIMIT, task::StarryTaskExt, vfs::Device};
 pub use self::{
     eventfd::EventFd,
     fs::{
-        Directory, File, ResolveAtResult, metadata_to_kstat, register_special_file_rdev,
-        resolve_at, with_fs,
+        Directory, File, ResolveAtResult, metadata_to_kstat, register_special_file_rdev, resolve_at,
+        with_fs,
     },
     net::Socket,
     pipe::Pipe,
@@ -182,7 +185,7 @@ scope_local::scope_local! {
                 .unwrap_or_else(|_| panic!()); // stderr
             fd_table
         }));
-
+    
     /// FD_CLOEXEC flags for each fd.
     pub static FD_CLOEXEC_TABLE: Arc<RwLock<BTreeSet<c_int>>> =
         Arc::new(RwLock::new(BTreeSet::new()));
@@ -218,7 +221,7 @@ pub fn add_file_like_from(f: Arc<dyn FileLike>, min_fd: c_int) -> LinuxResult<c_
     if table.count() as u64 >= max_nofile {
         return Err(LinuxError::EMFILE);
     }
-
+    
     // Find the smallest available fd >= min_fd
     for fd in min_fd as usize..max_nofile as usize {
         if !table.is_assigned(fd) {
@@ -226,7 +229,7 @@ pub fn add_file_like_from(f: Arc<dyn FileLike>, min_fd: c_int) -> LinuxResult<c_
             return Ok(fd as c_int);
         }
     }
-
+    
     Err(LinuxError::EMFILE)
 }
 
@@ -237,13 +240,13 @@ pub fn close_file_like(fd: c_int) -> LinuxResult {
         .remove(fd as usize)
         .ok_or(LinuxError::EBADF)?;
     debug!("close_file_like <= count: {}", Arc::strong_count(&f));
-
+    
     // Remove FD_CLOEXEC flag if present
     FD_CLOEXEC_TABLE.write().remove(&fd);
-
+    
     // Call close to cleanup resources (e.g., Unix socket namespace)
     f.close()?;
-
+    
     Ok(())
 }
 
@@ -252,7 +255,7 @@ pub fn set_fd_cloexec(fd: c_int, cloexec: bool) -> LinuxResult {
     if !FD_TABLE.read().is_assigned(fd as usize) {
         return Err(LinuxError::EBADF);
     }
-
+    
     let mut table = FD_CLOEXEC_TABLE.write();
     if cloexec {
         table.insert(fd);
@@ -267,7 +270,7 @@ pub fn get_fd_cloexec(fd: c_int) -> LinuxResult<bool> {
     if !FD_TABLE.read().is_assigned(fd as usize) {
         return Err(LinuxError::EBADF);
     }
-
+    
     Ok(FD_CLOEXEC_TABLE.read().contains(&fd))
 }
 

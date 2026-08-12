@@ -265,15 +265,16 @@ pub(crate) struct WritebackGuard {
 }
 impl WritebackGuard {
     pub fn new(bdev: *mut ext4_blockdev) -> Self {
-        // LA64 调试：暂时禁用 write-back，排查目录项丢失。
-        // unsafe { ext4_block_cache_write_back(bdev, 1) };
+        // 写回已在 mount 时全局启用，不需要每次读写时 toggle。
+        // 反复 toggle 可能导致 bcache shake 因为 refctr 竞争而
+        // 死循环，进而使 cargo build 卡死。
+        // unsafe { ext4_block_cache_write_back(bdev, 1); }
         Self { bdev }
     }
 }
 impl Drop for WritebackGuard {
     fn drop(&mut self) {
-        // LA64 调试：暂时禁用 write-back。
-        // unsafe { ext4_block_cache_write_back(self.bdev, 0) };
+        // unsafe { ext4_block_cache_write_back(self.bdev, 0); }
         let _ = self.bdev;
     }
 }

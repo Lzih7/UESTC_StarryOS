@@ -537,7 +537,7 @@ pub rlim_max: __u64,
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
- pub struct clone_args {
+pub struct clone_args {
 pub flags: __u64,
 pub pidfd: __u64,
 pub child_tid: __u64,

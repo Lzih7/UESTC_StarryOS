@@ -14,7 +14,7 @@ pub fn sys_pipe2(fds: UserPtr<[c_int; 2]>, flags: i32) -> LinuxResult<isize> {
     if flags & !valid_flags != 0 {
         return Err(LinuxError::EINVAL);
     }
-
+    
     if flags != 0 {
         debug!("sys_pipe2: flags: {}", flags);
     }
@@ -22,18 +22,18 @@ pub fn sys_pipe2(fds: UserPtr<[c_int; 2]>, flags: i32) -> LinuxResult<isize> {
     let fds = fds.get_as_mut()?;
 
     let (read_end, write_end) = Pipe::new();
-
+    
     // Set O_NONBLOCK if requested
     if flags & (O_NONBLOCK as i32) != 0 {
         read_end.set_nonblocking(true)?;
         write_end.set_nonblocking(true)?;
     }
-
+    
     let read_fd = read_end.add_to_fd_table()?;
     let write_fd = write_end
         .add_to_fd_table()
         .inspect_err(|_| close_file_like(read_fd).unwrap())?;
-
+    
     // Set O_CLOEXEC if requested
     if flags & (O_CLOEXEC as i32) != 0 {
         set_fd_cloexec(read_fd, true)?;

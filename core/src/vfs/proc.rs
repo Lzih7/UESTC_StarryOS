@@ -21,7 +21,7 @@ use spin::RwLock;
 
 use crate::{
     task::{
-        core_pattern, get_thread, processes, set_core_pattern, StarryTaskExt,
+        ProcessData, core_pattern, get_thread, processes, set_core_pattern, StarryTaskExt,
         TaskStat, ThreadData,
     },
     vfs::simple::{
@@ -127,7 +127,8 @@ DirectMap1G:     1048576 kB
 const SHM_SYSCTL_SHMMAX_DEFAULT: usize = 1 << 30;
 const SHM_SYSCTL_SHMMNI_DEFAULT: usize = 4096;
 const SHM_SYSCTL_SHMALL_DEFAULT: usize = 1 << 20;
-const SYSVIPC_SHM_HEADER: &str = "       key      shmid perms      size  cpid  lpid nattch   uid   gid  cuid  cgid      atime      dtime      ctime       rss      swap\n";
+const SYSVIPC_SHM_HEADER: &str =
+    "       key      shmid perms      size  cpid  lpid nattch   uid   gid  cuid  cgid      atime      dtime      ctime       rss      swap\n";
 
 static SYSVIPC_SHM_SNAPSHOT: RwLock<Vec<u8>> = RwLock::new(Vec::new());
 static SHM_SYSCTL_SHMMAX: RwLock<usize> = RwLock::new(SHM_SYSCTL_SHMMAX_DEFAULT);
@@ -316,6 +317,20 @@ impl SimpleDirOps<RawMutex> for ThreadDir {
         let fs = self.fs.clone();
         let thread = self.thread.upgrade().ok_or(VfsError::ENOENT)?;
         Ok(match name {
+            "exe" => {
+                // 中文注释：`ProcessData`（含 exe_path）挂在 **进程** 上，不是线程。
+                // 之前误用 `thread.data::<ProcessData>()`，而线程上只有 `ThreadData`，
+                // downcast 永远失败 → /proc/self/exe 与 /proc/<pid>/exe 一直返回 ENOENT，
+                // 导致 cargo/rustc 的 `current_exe()` 报 "no /proc/self/exe available"。
+                let proc_data = thread
+                    .process()
+                    .data::<crate::task::ProcessData>()
+                    .ok_or(VfsError::ENOENT)?;
+                let exe_path = proc_data.exe_path.read().clone();
+                // Create a symlink-like file: its content is the target path
+                let sym = Arc::new(SimpleSymlink { target: exe_path });
+                NodeOpsMux::File(sym)
+            }
             "stat" => SimpleFile::new(fs, move || {
                 match TaskStat::from_thread(&thread) {
                     Ok(stat) => Ok(format!("{}", stat).into_bytes()),
@@ -375,15 +390,6 @@ impl SimpleDirOps<RawMutex> for ThreadDir {
             })
             .into(),
             "mounts" => SimpleFile::new(fs, move || Ok(crate::vfs::proc_mounts_snapshot())).into(),
-            "exe" => SimpleFile::new_symlink(fs, move || {
-                let process_data = thread
-                    .process()
-                    .data::<crate::task::ProcessData>()
-                    .ok_or(VfsError::ENOENT)?;
-                let path = process_data.exe_path.read().clone();
-                Ok(path.into_bytes())
-            })
-            .into(),
             "coredump_filter" => SimpleFile::new(
                 fs,
                 RwFile::new(move |req| {
@@ -628,7 +634,7 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
             SimpleDir::new_maker(fs.clone(), Arc::new(fs_dir))
         });
 
-        // /proc/sys/vm/drop_caches — 释放可回收内存（init.sh 调用）
+        // /proc/sys/vm/drop_caches — 释放可回收内存（init 脚本调用）
         sys.add("vm", {
             let mut vm_dir = DirMapping::new();
             vm_dir.add(
@@ -637,43 +643,13 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
                     fs.clone(),
                     RwFile::new(|req| match req {
                         SimpleFileOperation::Write(data) => {
-                            if data
-                                .first()
-                                .map_or(false, |&b| b == b'1' || b == b'2' || b == b'3')
-                            {
+                            if data.first().map_or(false, |&b| b == b'1' || b == b'2' || b == b'3') {
                                 crate::vfs::reclaim_all_tmpfs();
-                                crate::mm::clear_elf_cache();
+                                crate::page_cache::clear_file_page_cache();
                             }
                             Ok(None)
                         }
                         SimpleFileOperation::Read => Ok(Some(b"0\n".to_vec())),
-                    }),
-                ),
-            );
-            vm_dir.add(
-                "text_page_cache",
-                SimpleFile::new(
-                    fs.clone(),
-                    RwFile::new(|req| match req {
-                        SimpleFileOperation::Write(data) => {
-                            let enable = data.first().map_or(false, |&b| b == b'1');
-                            crate::mm::ENABLE_TEXT_CACHE
-                                .store(enable, core::sync::atomic::Ordering::Relaxed);
-                            if !enable {
-                                crate::mm::clear_text_cache();
-                            }
-                            Ok(None)
-                        }
-                        SimpleFileOperation::Read => {
-                            let v = if crate::mm::ENABLE_TEXT_CACHE
-                                .load(core::sync::atomic::Ordering::Relaxed)
-                            {
-                                b"1\n"
-                            } else {
-                                b"0\n"
-                            };
-                            Ok(Some(v.to_vec()))
-                        }
                     }),
                 ),
             );

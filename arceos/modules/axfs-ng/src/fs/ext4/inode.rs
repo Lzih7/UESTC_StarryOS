@@ -1,6 +1,6 @@
 use core::any::Any;
 
-use alloc::{borrow::ToOwned, string::String, sync::Arc};
+use alloc::{borrow::ToOwned, format, string::String, sync::Arc};
 use axfs_ng_vfs::{
     DeviceId, DirEntry, DirEntrySink, DirNode, DirNodeOps, FileNode, FileNodeOps, FilesystemOps,
     Metadata, MetadataUpdate, NodeOps, NodePermission, NodeType, Reference, VfsError, VfsResult,
@@ -13,6 +13,8 @@ use super::{
     Ext4Filesystem,
     util::{LwExt4Filesystem, into_vfs_err, into_vfs_type},
 };
+
+const DEFAULT_WRITE_LOCK_CHUNK: usize = 512 * 1024;
 
 pub struct Inode<M> {
     fs: Arc<Ext4Filesystem<M>>,
@@ -67,6 +69,93 @@ impl<M: RawMutex + Send + Sync + 'static> Inode<M> {
             }
             Err(e) => Err(into_vfs_err(e))
         }
+    }
+
+    fn log_lock_slow(&self, op: &str, wait_ns: u64, hold_ns: u64, detail: &str) {
+        let wait_ms = wait_ns as f64 / 1_000_000.0;
+        let hold_ms = hold_ns as f64 / 1_000_000.0;
+        if wait_ms >= 300.0 || hold_ms >= 300.0 {
+            axlog::warn!(
+                "[EXT4_LOCK_SLOW] op={} ino={} wait_ms={:.3} hold_ms={:.3} {}",
+                op,
+                self.ino,
+                wait_ms,
+                hold_ms,
+                detail,
+            );
+        }
+    }
+
+    fn write_at_with_chunk_size(&self, buf: &[u8], offset: u64, chunk_size: usize) -> VfsResult<usize> {
+        let len = buf.len();
+        if len == 0 {
+            return Ok(0);
+        }
+
+        let chunk_size = chunk_size.max(1);
+        let mut written = 0usize;
+        let mut total_wait_ns = 0u64;
+        let mut total_hold_ns = 0u64;
+        let mut max_hold_ns = 0u64;
+        let mut chunks = 0usize;
+
+        while written < len {
+            let end = (written + chunk_size).min(len);
+            let wait_start = axhal::time::wall_time_nanos();
+            let mut fs = self.fs.lock();
+            let locked_at = axhal::time::wall_time_nanos();
+            let chunk_result = fs
+                .write_at(self.ino, &buf[written..end], offset + written as u64)
+                .map_err(into_vfs_err);
+            let done_at = axhal::time::wall_time_nanos();
+            let wait_ns = locked_at - wait_start;
+            let hold_ns = done_at - locked_at;
+            total_wait_ns += wait_ns;
+            total_hold_ns += hold_ns;
+            max_hold_ns = max_hold_ns.max(hold_ns);
+            chunks += 1;
+
+            match chunk_result {
+                Ok(0) => break,
+                Ok(n) => written += n,
+                Err(err) => {
+                    self.log_lock_slow(
+                        "write_at",
+                        total_wait_ns,
+                        max_hold_ns,
+                        &format!(
+                            "offset={:#x} len={} chunk_size={} chunks={} written={} total_hold_ms={:.3} partial_err=true",
+                            offset,
+                            len,
+                            chunk_size,
+                            chunks,
+                            written,
+                            total_hold_ns as f64 / 1_000_000.0
+                        ),
+                    );
+                    return Err(err);
+                }
+            }
+        }
+
+        self.log_lock_slow(
+            "write_at",
+            total_wait_ns,
+            max_hold_ns,
+            &format!(
+                "offset={:#x} len={} chunk_size={} chunks={} total_hold_ms={:.3}",
+                offset,
+                len,
+                chunk_size,
+                chunks,
+                total_hold_ns as f64 / 1_000_000.0
+            ),
+        );
+        Ok(written)
+    }
+
+    pub fn write_at_bulk(&self, buf: &[u8], offset: u64, chunk_size: usize) -> VfsResult<usize> {
+        self.write_at_with_chunk_size(buf, offset, chunk_size)
     }
 }
 
@@ -155,21 +244,9 @@ impl<M: RawMutex + Send + Sync + 'static> FileNodeOps<M> for Inode<M> {
     }
 
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
-        let len = buf.len();
-        // 记录大块写入（>16KB），用于排查 ext4 写入卡顿
-        if len > 16384 {
-            axlog::debug!("[ext4 write] ino={} offset={} len={}", self.ino, offset, len);
-        }
-        let t0 = axhal::time::wall_time_nanos();
-        let result = self.fs
-            .lock()
-            .write_at(self.ino, buf, offset)
-            .map_err(into_vfs_err);
-        let elapsed = (axhal::time::wall_time_nanos() - t0) as f64 / 1_000_000_000.0;
-        if elapsed > 0.5 || len > 1048576 {
-            axlog::debug!("[ext4 write done] ino={} len={} elapsed={:.3}s", self.ino, len, elapsed);
-        }
-        result
+        // Keep each ext4 global-lock hold bounded so one multi-megabyte output
+        // file does not serialize all cargo jobs for several seconds.
+        self.write_at_with_chunk_size(buf, offset, DEFAULT_WRITE_LOCK_CHUNK)
     }
 
     fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
@@ -182,7 +259,18 @@ impl<M: RawMutex + Send + Sync + 'static> FileNodeOps<M> for Inode<M> {
     }
 
     fn set_len(&self, len: u64) -> VfsResult<()> {
-        self.fs.lock().set_len(self.ino, len).map_err(into_vfs_err)
+        let wait_start = axhal::time::wall_time_nanos();
+        let mut fs = self.fs.lock();
+        let locked_at = axhal::time::wall_time_nanos();
+        let result = fs.set_len(self.ino, len).map_err(into_vfs_err);
+        let done_at = axhal::time::wall_time_nanos();
+        self.log_lock_slow(
+            "set_len",
+            locked_at - wait_start,
+            done_at - locked_at,
+            &format!("len={}", len),
+        );
+        result
     }
 
     fn set_symlink(&self, target: &str) -> VfsResult<()> {
@@ -199,9 +287,15 @@ impl<M: RawMutex + Send + Sync + 'static> DirNodeOps<M> for Inode<M> {
         let mut count = 0;
         const MAX_DIR_ENTRIES: usize = 100000;
         while let Some(entry) = reader.current() {
-            let name = core::str::from_utf8(entry.name())
-                .map_err(|_| VfsError::EINVAL)?
-                .to_owned();
+            let raw_name = entry.name();
+            let name = match core::str::from_utf8(raw_name) {
+                Ok(s) => s.to_owned(),
+                Err(_) => {
+                    log::warn!("ext4 read_dir: non-UTF8 name ino={} len={}", entry.ino(), raw_name.len());
+                    reader.step().map_err(into_vfs_err)?;
+                    continue;
+                }
+            };
             let ino = entry.ino() as u64;
             let node_type = into_vfs_type(entry.inode_type());
             reader.step().map_err(into_vfs_err)?;
@@ -240,10 +334,19 @@ impl<M: RawMutex + Send + Sync + 'static> DirNodeOps<M> for Inode<M> {
                 return Err(VfsError::EINVAL);
             }
         };
+        let wait_start = axhal::time::wall_time_nanos();
         let mut fs = self.fs.lock();
+        let locked_at = axhal::time::wall_time_nanos();
         let ino = fs
             .create(self.ino, name, inode_type, permission.bits() as _)
             .map_err(into_vfs_err)?;
+        let done_at = axhal::time::wall_time_nanos();
+        self.log_lock_slow(
+            "create",
+            locked_at - wait_start,
+            done_at - locked_at,
+            &format!("name={} type={:?}", name, node_type),
+        );
         let reference = Reference::new(
             self.this.as_ref().and_then(WeakDirEntry::upgrade),
             name.to_owned(),
@@ -270,14 +373,35 @@ impl<M: RawMutex + Send + Sync + 'static> DirNodeOps<M> for Inode<M> {
     }
 
     fn unlink(&self, name: &str) -> VfsResult<()> {
-        self.fs.lock().unlink(self.ino, name).map_err(into_vfs_err)
+        let wait_start = axhal::time::wall_time_nanos();
+        let mut fs = self.fs.lock();
+        let locked_at = axhal::time::wall_time_nanos();
+        let result = fs.unlink(self.ino, name).map_err(into_vfs_err);
+        let done_at = axhal::time::wall_time_nanos();
+        self.log_lock_slow(
+            "unlink",
+            locked_at - wait_start,
+            done_at - locked_at,
+            &format!("name={}", name),
+        );
+        result
     }
 
     fn rename(&self, src_name: &str, dst_dir: &DirNode<M>, dst_name: &str) -> VfsResult<()> {
         let dst_dir: Arc<Self> = dst_dir.downcast().map_err(|_| VfsError::EINVAL)?;
-        self.fs
-            .lock()
+        let wait_start = axhal::time::wall_time_nanos();
+        let mut fs = self.fs.lock();
+        let locked_at = axhal::time::wall_time_nanos();
+        let result = fs
             .rename(self.ino, src_name, dst_dir.ino, dst_name)
-            .map_err(into_vfs_err)
+            .map_err(into_vfs_err);
+        let done_at = axhal::time::wall_time_nanos();
+        self.log_lock_slow(
+            "rename",
+            locked_at - wait_start,
+            done_at - locked_at,
+            &format!("src={} dst_ino={} dst={}", src_name, dst_dir.ino, dst_name),
+        );
+        result
     }
 }

@@ -291,6 +291,14 @@ pub struct ProcessData {
 
     /// The child exit wait queue
     pub child_exit_wq: WaitQueue,
+    /// `vfork()` / `clone(CLONE_VFORK)` 父进程阻塞在此队列上，
+    /// 等待子进程 `execve()` 或 `_exit()` 唤醒。
+    pub vfork_wq: WaitQueue,
+    /// `vfork_wq` 的伴随标志：子进程 `execve()`/`_exit()` 时置位，
+    /// 父进程用 `wait_until(|| vfork_done)` 避免丢失唤醒的竞态。
+    pub vfork_done: AtomicBool,
+    /// 当前进程是否由 `vfork()` / `clone(CLONE_VFORK)` 创建。
+    pub is_vfork_child: bool,
     /// 进程因默认 stop 信号进入停止态时，用这个等待队列挂起/恢复执行。
     pub stop_wq: WaitQueue,
     /// The exit signal of the thread
@@ -309,7 +317,7 @@ pub struct ProcessData {
 
     /// The default mask for file permissions.
     pub umask: AtomicU32,
-
+    
     /// Real user ID
     pub uid: AtomicU32,
     /// Effective user ID
@@ -334,6 +342,9 @@ pub struct ProcessData {
     pub madvise_dodump_ranges: RwLock<Vec<(usize, usize)>>,
     /// 被 `MADV_WIPEONFORK` 标记的地址区间，元素为 [start, end)。
     pub wipe_on_fork_ranges: RwLock<Vec<(usize, usize)>>,
+    /// CPU pin：>=0 时进程及子线程只在该 CPU 上运行。
+    /// init 脚本通过 `STARRY_PIN_CPU=N` 环境变量控制。
+    pub cpu_pin: AtomicI32,
 }
 
 static CORE_PATTERN: RwLock<String> = RwLock::new(String::new());
@@ -345,17 +356,21 @@ impl ProcessData {
         aspace: Arc<Mutex<AddrSpace>>,
         signal_actions: Arc<Mutex<SignalActions>>,
         exit_signal: Option<Signo>,
+        is_vfork_child: bool,
     ) -> Self {
         Self {
             exe_path: RwLock::new(exe_path),
             aspace,
             scope: RwLock::new(Scope::new()),
             heap_bottom: AtomicUsize::new(starry_config::USER_HEAP_BASE),
-            heap_top: AtomicUsize::new(starry_config::USER_HEAP_BASE),
+            heap_top: AtomicUsize::new(starry_config::USER_HEAP_BASE + starry_config::USER_HEAP_SIZE),
 
             rlim: RwLock::default(),
 
             child_exit_wq: WaitQueue::new(),
+            vfork_wq: WaitQueue::new(),
+            vfork_done: AtomicBool::new(false),
+            is_vfork_child,
             stop_wq: WaitQueue::new(),
             exit_signal,
 
@@ -370,7 +385,7 @@ impl ProcessData {
             futex_table: FutexTable::new(),
 
             umask: AtomicU32::new(0o022),
-
+            
             // Default to root user (uid=0, gid=0)
             uid: AtomicU32::new(0),
             euid: AtomicU32::new(0),
@@ -384,6 +399,7 @@ impl ProcessData {
             madvise_dontdump_ranges: RwLock::new(Vec::new()),
             madvise_dodump_ranges: RwLock::new(Vec::new()),
             wipe_on_fork_ranges: RwLock::new(Vec::new()),
+            cpu_pin: AtomicI32::new(-1),
         }
     }
 

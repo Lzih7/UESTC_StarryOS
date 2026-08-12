@@ -10,6 +10,7 @@ extern crate alloc;
 
 pub mod futex;
 pub mod mm;
+pub mod page_cache;
 pub mod resources;
 pub mod task;
 mod time;

@@ -96,21 +96,9 @@ echo
 # 这里在启动阶段用 glibc busybox 跑一次空操作，把 ld-linux / libc.so /
 # libgcc_s.so / libm.so 全部页预先 fault 进 page cache，后续每次
 # fork+exec 都能走热路径。
-echo "pre-warming glibc pages"
-/glibc/busybox true 2>/dev/null || true
-echo "pre-warm done"
+# 不再预热 — 依赖 lwext4 bcache 和 ELF FilePageCache
 
-# 中文注释：比赛环境默认开机就跑测试；当 `BOOT_MODE=shell` 时，
-# 这里只完成最基本的 rootfs/链接/环境准备，然后直接进入交互 shell。
-# 为了保证“不要关机”，用户即使在 shell 里执行 `exit`，这里也会自动再拉起一次。
-if [ "$BOOT_MODE" = "shell" ]; then
-    echo "#### BOOT_MODE=shell: skip all tests and enter interactive shell ####"
-    while true; do
-        /bin/sh
-        echo "#### shell exited, restarting ####"
-        sleep 1
-    done
-fi
+# 中文注释：默认开机即跑测试，跑完按脚本自身逻辑收尾。
 
 
 
@@ -175,15 +163,13 @@ __RV_LTP_CASES__
         case "$f" in
             fs_bind*)
                 if [ "$text_cache_on" -eq 0 ]; then
-                    echo "=== ENTER text_page_cache for fs_bind block at $f ==="
-                    echo 1 > /proc/sys/vm/text_page_cache
+                    echo "=== ENTER fs_bind block at $f (text page cache always on) ==="
                     text_cache_on=1
                 fi
                 ;;
             *)
                 if [ "$text_cache_on" -eq 1 ]; then
-                    echo "=== EXIT text_page_cache before non-fs_bind case $f ==="
-                    echo 0 > /proc/sys/vm/text_page_cache
+                    echo "=== EXIT fs_bind block before non-fs_bind case $f ==="
                     text_cache_on=0
                 fi
                 ;;
@@ -196,8 +182,7 @@ __RV_LTP_CASES__
         echo "FAIL LTP CASE $f : $ret"
     done
     if [ "$text_cache_on" -eq 1 ]; then
-        echo "=== EXIT text_page_cache after trailing fs_bind block ==="
-        echo 0 > /proc/sys/vm/text_page_cache
+        echo "=== EXIT fs_bind block after trailing block ==="
     fi
     cd ../../..
 
@@ -235,7 +220,7 @@ run_one_netperf_suite() {
     cleanup_background_test_processes
 
     # 中文注释：这里也尽量贴近测试盘原始写法，直接复用 `netperf_testcode.sh`
-    # 的主体内容，不再把 5 个 case 展开到 `init.sh`。
+    # 的主体内容，不再把 5 个 case 展开到 `1.sh`。
     # 测试盘里的 musl/glibc 两份脚本本身已经会输出
     # `#### OS COMP TEST GROUP START/END netperf-musl/glibc ####`。
     #
@@ -384,14 +369,6 @@ run_one_lmbench_suite() {
     ENOUGH=50000 ./lmbench_testcode.sh
 }
 
-run_compat_tests() {
-    echo "#### OS COMP TEST GROUP START compat-tests ####"
-    /bin/sh /compat-tests/run-all.sh
-    ret=$?
-    echo "#### OS COMP TEST GROUP END compat-tests: $ret ####"
-    return "$ret"
-}
-
 run_other_tests() {
     cd /musl
     # 中文注释：basic_testcode.sh 会直接执行 `./basic/run-all.sh`，
@@ -409,13 +386,13 @@ run_other_tests() {
 
     cd /musl
     timeout 60 ./libctest_testcode.sh
-    timeout 60 ./libcbench_testcode.sh
+    STARRY_PIN_CPU=0 timeout 60 ./libcbench_testcode.sh
 
     cleanup_background_test_processes
 
     cd /glibc
     # timeout 60 ./libctest_testcode.sh
-    timeout 60 ./libcbench_testcode.sh
+    STARRY_PIN_CPU=0 timeout 60 ./libcbench_testcode.sh
 
     cd /tmp
     ln -v -sf /musl/busybox busybox
@@ -467,9 +444,7 @@ run_other_tests() {
 # 1. `CASES=other`：跑整套 non-LTP 记分项
 # 2. 其它非空 `CASES`：按普通 LTP case 列表处理
 if [[ -n "$LTP_CASES" ]]; then
-    if [[ "$LTP_CASES" == "compat-tests" ]]; then
-        run_compat_tests
-    elif [[ "$LTP_CASES" == "other" ]]; then
+    if [[ "$LTP_CASES" == "other" ]]; then
         run_other_tests
     else
         cd /musl

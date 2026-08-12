@@ -1,6 +1,6 @@
 use core::net::SocketAddr;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use axerrno::{AxError, AxResult, ax_err, ax_err_type};
 use axhal::time::{ticks_to_nanos, wall_time};
@@ -228,23 +228,22 @@ impl UdpSocket {
         } else {
             loop {
                 SOCKET_SET.poll_interfaces();
-                let result =
-                    SOCKET_SET.with_socket_mut::<udp::Socket, _, _>(self.handle, |socket| {
-                        if !socket.is_open() {
-                            ax_err!(NotConnected, "socket recv() failed")
-                        } else if socket.can_recv() {
-                            socket
-                                .recv_slice(buf)
-                                .map(|(len, meta)| (len, into_core_sockaddr(meta.endpoint)))
-                                .map_err(|_| ax_err_type!(BadState, "socket recv_from() failed"))
-                        } else if wall_time() >= deadline {
-                            // 中文注释：旧实现把超时判断放在 `recv_slice()` 失败之后，
-                            // 队列一直为空时永远走不到这里，导致阻塞接收不会超时返回。
-                            Err(AxError::Unsupported)
-                        } else {
-                            Err(AxError::WouldBlock)
-                        }
-                    });
+                let result = SOCKET_SET.with_socket_mut::<udp::Socket, _, _>(self.handle, |socket| {
+                    if !socket.is_open() {
+                        ax_err!(NotConnected, "socket recv() failed")
+                    } else if socket.can_recv() {
+                        socket
+                            .recv_slice(buf)
+                            .map(|(len, meta)| (len, into_core_sockaddr(meta.endpoint)))
+                            .map_err(|_| ax_err_type!(BadState, "socket recv_from() failed"))
+                    } else if wall_time() >= deadline {
+                        // 中文注释：旧实现把超时判断放在 `recv_slice()` 失败之后，
+                        // 队列一直为空时永远走不到这里，导致阻塞接收不会超时返回。
+                        Err(AxError::Unsupported)
+                    } else {
+                        Err(AxError::WouldBlock)
+                    }
+                });
                 match result {
                     Ok(value) => return Ok(value),
                     Err(AxError::WouldBlock) => axtask::yield_now(),

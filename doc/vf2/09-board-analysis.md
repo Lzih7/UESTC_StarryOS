@@ -23,7 +23,7 @@
 
 - `riscv64` 架构支持
 - `loongarch64` 架构支持
-- `BOOT_MODE=shell`，可直接跳过测试进入 shell
+- VF2/2k 脚本（`3.sh`）直接进入 shell、跳过测试
 - 精简根盘生成脚本，可生成 `extra_rv.img` 和 `extra_la.img`
 
 但仓库当前现成的平台只有：
@@ -142,7 +142,7 @@
 3. 定时器
 4. 块设备
 5. ext4 根盘
-6. `BOOT_MODE=shell`
+6. `3.sh`（最小串口 shell）
 
 ### 3.8 结论
 
@@ -258,7 +258,7 @@
 2. 准备一个最小 rootfs 分区
 3. 把 `extra_la.img` 的内容同步进这个分区
 4. 修改启动项让内核从这块盘启动
-5. 用 `BOOT_MODE=shell` 保证进系统后不跑测试
+5. 用 `3.sh` 保证进系统后直接进 shell、不跑测试
 
 也就是说，这里“自己的磁盘”更像：
 

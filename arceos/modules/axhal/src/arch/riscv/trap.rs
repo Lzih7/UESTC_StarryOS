@@ -28,7 +28,7 @@ fn handle_page_fault(
     }
     // 低地址 fault 打印完整寄存器帮助定位
     if is_user && vaddr.as_usize() < 0x10000 {
-        axlog::warn!(
+        axlog::debug!(
             "[pf-low] vaddr={:#x} sepc={:#x} access={:?}\n  ra={:#x} sp={:#x} tp={:#x} gp={:#x}\n  a0={:#x} a1={:#x} a2={:#x} a3={:#x} a4={:#x} a5={:#x} a6={:#x} a7={:#x}\n  t0={:#x} t1={:#x} t2={:#x} t3={:#x} t4={:#x} t5={:#x} t6={:#x}",
             vaddr.as_usize(), tf.sepc, access_flags,
             tf.regs.ra, tf.regs.sp, tf.regs.tp, tf.regs.gp,
@@ -78,6 +78,7 @@ fn riscv_trap_handler(tf: &mut TrapFrame, from_user: bool) {
                 handle_trap!(IRQ, scause.bits());
             }
             _ => {
+                crate::trap::unhandled_exception_callback(tf, scause.bits(), vaddr, from_user);
                 panic!("Unhandled trap {:?} @ {:#x}:\n{:#x?}", cause, tf.sepc, tf);
             }
         }

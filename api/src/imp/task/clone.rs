@@ -4,10 +4,14 @@ use alloc::sync::Arc;
 use axerrno::{LinuxError, LinuxResult};
 use axfs_ng::FS_CONTEXT;
 use axhal::arch::{TrapFrame, UspaceContext};
+#[cfg(target_arch = "loongarch64")]
+use axhal::time::monotonic_time_nanos;
 use axprocess::Pid;
 use axsignal::Signo;
 use axsync::Mutex;
-use axtask::{TaskExtProxy, current};
+#[cfg(target_arch = "loongarch64")]
+use axsync::MutexGuard;
+use axtask::{AxCpuMask, TaskExtProxy, current};
 use bitflags::bitflags;
 use linux_raw_sys::general::*;
 use starry_core::{
@@ -16,10 +20,11 @@ use starry_core::{
 };
 
 use crate::{
-    apply_wipe_on_fork_ranges, clone_process_file_mappings,
+    apply_wipe_on_fork_ranges,
+    clone_process_file_mappings,
     file::{FD_CLOEXEC_TABLE, FD_TABLE},
     imp::ipc::inherit_proc_shm,
-    ptr::{UserConstPtr, UserPtr},
+    ptr::UserPtr,
 };
 
 bitflags! {
@@ -90,6 +95,30 @@ bitflags! {
 static FORK_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 const FORK_RECLAIM_INTERVAL: usize = 500;
 
+#[cfg(target_arch = "loongarch64")]
+static HEAVY_FORK_GATE: Mutex<()> = Mutex::new(());
+#[cfg(target_arch = "loongarch64")]
+const HEAVY_FORK_WAIT_WARN_NS: u64 = 500_000_000;
+#[cfg(target_arch = "loongarch64")]
+const HEAVY_FORK_HOLD_WARN_NS: u64 = 2_000_000_000;
+
+#[cfg(target_arch = "loongarch64")]
+fn acquire_heavy_fork_gate(parent_pid: Pid, parent_tid: u64, flags: CloneFlags) -> MutexGuard<'static, ()> {
+    let wait_start_ns = monotonic_time_nanos();
+    let guard = HEAVY_FORK_GATE.lock();
+    let wait_ns = monotonic_time_nanos().saturating_sub(wait_start_ns);
+    if wait_ns >= HEAVY_FORK_WAIT_WARN_NS {
+        axlog::ax_println!(
+            "[HEAVY_FORK_GATE] acquired pid={} tid={} flags={:#x} wait={}ms",
+            parent_pid,
+            parent_tid,
+            flags.bits(),
+            wait_ns / 1_000_000
+        );
+    }
+    guard
+}
+
 pub fn sys_clone(
     tf: &TrapFrame,
     flags: u32,
@@ -103,8 +132,8 @@ pub fn sys_clone(
         flags, stack, current().id().as_u64());
 
     // 预判式回收：fork 频繁时主动释放 tmpfs 避免 OOM
-    // 2026-init.sh 预热了工具链到 tmpfs，不能 truncate
-    if option_env!("INIT_SH") != Some("2026-init.sh") {
+    // 2.sh（RUN_TYPE=2）预热了工具链到 tmpfs，不能 truncate
+    if option_env!("RUN_TYPE") != Some("2") {
         let n = FORK_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         if n % FORK_RECLAIM_INTERVAL == 0 {
             starry_core::vfs::reclaim_all_tmpfs();
@@ -188,14 +217,27 @@ pub fn sys_clone(
             ext.thread.process().clone()
         };
         let builder = parent.fork(tid);
+        #[cfg(target_arch = "loongarch64")]
+        let needs_heavy_fork_gate = !(flags.contains(CloneFlags::VM) && !flags.contains(CloneFlags::VFORK));
+        #[cfg(target_arch = "loongarch64")]
+        let heavy_fork_gate = needs_heavy_fork_gate.then(|| {
+            let guard = acquire_heavy_fork_gate(ext.thread.process().pid(), curr.id().as_u64(), flags);
+            (guard, monotonic_time_nanos())
+        });
 
         let aspace = if flags.contains(CloneFlags::VM) && !flags.contains(CloneFlags::VFORK) {
+            // 线程 / 其他真正的 CLONE_VM 语义：共享同一个地址空间容器。
             ext.process_data().aspace.clone()
         } else {
-            // 中文注释：`vfork()` 子进程虽然会先阻塞父进程，但子进程后续一旦
-            // `execve()`，新的程序镜像不能把父进程正在等待的旧地址空间一起替换掉。
-            // 这里对 `CLONE_VFORK` 走独立地址空间副本，避免父进程恢复后写回
-            // `waitpid()` 状态时访问到已经被子进程 `execve()` 改写的用户栈。
+            // 中文注释：`CLONE_VFORK | CLONE_VM`（glibc `posix_spawn` 常见组合）
+            // 若直接共享同一个 `Arc<Mutex<AddrSpace>>`，子进程 `execve()` 成功后
+            // `*aspace = new_aspace` 会把父进程仍在等待中的地址空间对象整体替换掉，
+            // 父进程恢复执行时可能在原来的 text/so 映射上触发 EXECUTE page fault。
+            //
+            // 这里对 vfork 非线程路径退一步：仍让父进程等待子进程 `execve/_exit`，
+            // 但子进程拿一份独立的 COW 地址空间副本，避免 exec 覆盖父进程的
+            // `ProcessData.aspace` 容器本身。这样比 Linux 共享 VM 语义更保守，
+            // 但能保持 `posix_spawn`/`cargo` 链路稳定。
             let mut aspace = {
                 let result = ext.process_data().aspace.lock().try_clone();
                 match result {
@@ -209,6 +251,21 @@ pub fn sys_clone(
             copy_from_kernel(&mut aspace)?;
             Arc::new(Mutex::new(aspace))
         };
+        #[cfg(target_arch = "loongarch64")]
+        if let Some((guard, gate_acquired_ns)) = heavy_fork_gate {
+            let held_ns = monotonic_time_nanos().saturating_sub(gate_acquired_ns);
+            if held_ns >= HEAVY_FORK_HOLD_WARN_NS {
+                axlog::ax_println!(
+                    "[HEAVY_FORK_GATE] release pid={} tid={} child_tid={} flags={:#x} held={}ms",
+                    ext.thread.process().pid(),
+                    curr.id().as_u64(),
+                    tid,
+                    flags.bits(),
+                    held_ns / 1_000_000
+                );
+            }
+            drop(guard);
+        }
         new_task
             .ctx_mut()
             .set_page_table_root(aspace.lock().page_table_root());
@@ -225,34 +282,17 @@ pub fn sys_clone(
             aspace,
             signal_actions,
             exit_signal,
+            flags.contains(CloneFlags::VFORK),
         );
         process_data.umask = AtomicU32::new(ext.process_data().umask.load(Ordering::SeqCst));
 
         // Inherit uid/gid from parent process
-        process_data.uid.store(
-            ext.process_data().uid.load(Ordering::SeqCst),
-            Ordering::SeqCst,
-        );
-        process_data.euid.store(
-            ext.process_data().euid.load(Ordering::SeqCst),
-            Ordering::SeqCst,
-        );
-        process_data.suid.store(
-            ext.process_data().suid.load(Ordering::SeqCst),
-            Ordering::SeqCst,
-        );
-        process_data.gid.store(
-            ext.process_data().gid.load(Ordering::SeqCst),
-            Ordering::SeqCst,
-        );
-        process_data.egid.store(
-            ext.process_data().egid.load(Ordering::SeqCst),
-            Ordering::SeqCst,
-        );
-        process_data.sgid.store(
-            ext.process_data().sgid.load(Ordering::SeqCst),
-            Ordering::SeqCst,
-        );
+        process_data.uid.store(ext.process_data().uid.load(Ordering::SeqCst), Ordering::SeqCst);
+        process_data.euid.store(ext.process_data().euid.load(Ordering::SeqCst), Ordering::SeqCst);
+        process_data.suid.store(ext.process_data().suid.load(Ordering::SeqCst), Ordering::SeqCst);
+        process_data.gid.store(ext.process_data().gid.load(Ordering::SeqCst), Ordering::SeqCst);
+        process_data.egid.store(ext.process_data().egid.load(Ordering::SeqCst), Ordering::SeqCst);
+        process_data.sgid.store(ext.process_data().sgid.load(Ordering::SeqCst), Ordering::SeqCst);
         process_data
             .supplementary_gids
             .write()
@@ -330,68 +370,46 @@ pub fn sys_clone(
     }
 
     let thread = process.new_thread(tid).data(thread_data).build();
+    if flags.contains(CloneFlags::THREAD) {
+        warn!(
+            "[THREAD_CLONE] pid={} parent_tid={} child_tid={} tls={:#x} stack={:#x}",
+            process.pid(),
+            curr.id().as_u64(),
+            tid,
+            tls,
+            stack
+        );
+    }
     add_thread_to_table(&thread);
     *new_task.task_ext_mut() = Some(unsafe { TaskExtProxy::from_impl(StarryTaskExt::new(thread)) });
     let task = axtask::spawn_task(new_task);
+    // 继承父进程的 CPU pin
+    let pin = ext.process_data().cpu_pin.load(Ordering::Relaxed);
+    if pin >= 0 {
+        task.set_cpumask(AxCpuMask::one_shot(pin as usize));
+    }
     StarryTaskExt::of(&task)
         .thread_data()
         .init_task(|| Arc::downgrade(&task));
+    // 中文注释：诊断性节流，仅在新进程启动尖峰处主动让出一次 CPU，
+    // 用来摊平 cagent 的 fork/exec 并发波峰，不改变 TLB shootdown 语义。
+    if !flags.contains(CloneFlags::THREAD) {
+        super::maybe_pace_process_launch();
+    }
+
+    // `CLONE_VFORK`：父进程必须阻塞，直到子进程 `execve()` 或 `_exit()`。
+    // 子进程通过 `vfork_done` 标志 + `vfork_wq.notify_all()` 唤醒父进程。
+    // 使用 `wait_until` 检查标志位，避免"子进程先唤醒、父进程后睡眠"的丢失唤醒竞态。
+    if flags.contains(CloneFlags::VFORK) {
+        let parent_data = ext.process_data();
+        parent_data
+            .vfork_wq
+            .wait_until(|| parent_data.vfork_done.load(Ordering::Acquire));
+        // 复位标志位，便于父进程后续再次 vfork。
+        parent_data.vfork_done.store(false, Ordering::Release);
+    }
 
     Ok(tid as _)
-}
-
-/// 使用 Linux 可扩展的 `clone3` 参数结构创建子任务。
-pub fn sys_clone3(
-    tf: &TrapFrame,
-    args: UserConstPtr<clone_args>,
-    size: usize,
-) -> LinuxResult<isize> {
-    // 小于 VER0 的长度无效；对于更大的结构，需要专门处理，不能静默接受
-    // 内核尚不认识且内容非零的尾部字段。
-    if size < CLONE_ARGS_SIZE_VER0 as usize{
-        return Err(LinuxError::EINVAL);
-    }
-    if size > CLONE_ARGS_SIZE_VER2 as usize{
-        return Err(LinuxError::E2BIG);
-    }
-    // 从用户空间安全读取 `args`。空指针或其他不可读指针必须
-    // 返回 EFAULT，绝不能直接解引用原始地址。
-    let a =args.get_as_ref()?;
-
-
-    // 在缩窄类型前检查 u64 类型的 flags 和其他字段。
-    // 第一阶段先拒绝尚不支持的 PIDFD、set_tid 和 cgroup 功能。
-    let flags = u32::try_from(a.flags).map_err(|_| LinuxError::EINVAL)?;
-    let stack = usize::try_from(a.stack).map_err(|_| LinuxError::EINVAL)?;
-    let parent_tid = usize::try_from(a.parent_tid).map_err(|_| LinuxError::EINVAL)?;
-    let tls = usize::try_from(a.tls).map_err(|_| LinuxError::EINVAL)?;
-    let stack_size = usize::try_from(a.stack_size).map_err(|_| LinuxError::EINVAL)?;
-    let child_tid = usize::try_from(a.child_tid).map_err(|_| LinuxError::EINVAL)?;
-    let exit_signal = u32::try_from(a.exit_signal).map_err(|_| LinuxError::EINVAL)?;
-    if flags & 0xff != 0 {
-        return Err(LinuxError::EINVAL);
-    }
-    if a.flags & CLONE_PIDFD as u64 != 0 || a.set_tid != 0 || a.cgroup != 0 || a.set_tid_size != 0 {
-        return Err(LinuxError::EINVAL);
-    }
-     if exit_signal & !0xff != 0   {
-        return Err(LinuxError::EINVAL);
-    }
-    // 将 clone3 描述的栈区间转换为 sys_clone 需要的子进程栈指针，
-    // 同时检查 stack + stack_size 是否发生整数溢出。
-    let child_stack = stack.checked_add(stack_size).ok_or(LinuxError::EINVAL)?;
-    // 合并 flags 和 exit_signal，然后复用 sys_clone，确保已有的
-    // 进程/线程创建逻辑以及架构上下文处理仍然只有一份。
-    let flag = flags | exit_signal;
-   #[cfg(any(target_arch = "x86_64", target_arch = "loongarch64"))]
-{
-    sys_clone(tf, flag, child_stack, parent_tid, child_tid, tls)
-}
-
-#[cfg(not(any(target_arch = "x86_64", target_arch = "loongarch64")))]
-{
-    sys_clone(tf, flag, child_stack, parent_tid, tls, child_tid)
-}
 }
 
 pub fn sys_fork(tf: &TrapFrame) -> LinuxResult<isize> {

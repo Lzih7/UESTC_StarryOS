@@ -1,17 +1,29 @@
 use core::ffi::{c_char, c_int};
 
-use alloc::{sync::Arc, vec, vec::Vec};
+use alloc::{sync::Arc, vec};
 use axerrno::{LinuxError, LinuxResult};
 use axfs_ng::{FS_CONTEXT, FileFlags, OpenOptions};
 use axfs_ng_vfs::{MetadataUpdate, NodeType};
 use axhal::time::wall_time;
 use axio::{Seek, SeekFrom};
-use linux_raw_sys::general::{__kernel_off_t, SEEK_DATA, SEEK_HOLE, iovec};
+use linux_raw_sys::general::{__kernel_off_t, iovec, SEEK_DATA, SEEK_HOLE};
+use starry_core::page_cache::{begin_file_write, end_file_write, invalidate_file_page_cache};
 
 use crate::{
     file::{Directory, File, FileLike, Pipe, Socket, UnixSocket, get_file_like},
     ptr::{UserConstPtr, UserPtr, nullable},
 };
+
+fn copy_user_bytes_to_kernel(buf: UserConstPtr<u8>, len: usize) -> LinuxResult<alloc::vec::Vec<u8>> {
+    if len == 0 {
+        return Ok(vec![]);
+    }
+    let user_buf = buf.get_as_slice(len)?;
+
+    let mut kernel_buf = vec![0; len];
+    kernel_buf.copy_from_slice(user_buf);
+    Ok(kernel_buf)
+}
 
 fn write_user_buf(buf: UserPtr<u8>, data: &[u8]) -> LinuxResult<()> {
     if !data.is_empty() {
@@ -35,7 +47,7 @@ fn resize_file(file: &axfs_ng_vfs::FileNode<axsync::RawMutex>, len: u64) -> Linu
         return Ok(file.set_len(len)?);
     }
 
-    // 中文注释：当前 ext4 后端只实现了截短，未实现“直接把文件扩到更大长度”。
+    // 中文注释：当前 ext4 后端只实现了截短，未实现”直接把文件扩到更大长度”。
     // 这里改成从 EOF 连续 append 零块扩容，避免 `write_at(offset > EOF)`
     // 内部再次走到未实现的 `set_len(offset)` 分支。
     let mut remain = len - cur;
@@ -48,27 +60,25 @@ fn resize_file(file: &axfs_ng_vfs::FileNode<axsync::RawMutex>, len: u64) -> Linu
     Ok(())
 }
 
-fn write_file_with_offset(
-    file: &File,
-    offset: u64,
-    buf: &[u8],
-    update_pos: bool,
-) -> LinuxResult<usize> {
+fn write_file_with_offset(file: &File, offset: u64, buf: &[u8], update_pos: bool) -> LinuxResult<usize> {
     let end = offset
         .checked_add(buf.len() as u64)
         .ok_or(LinuxError::EINVAL)?;
-    let mut inner = file.inner();
+    let need_extend = {
+        let inner = file.inner();
+        end > inner.access(FileFlags::WRITE)?.len()?
+    };
 
     // 中文注释：先把文件长度补到目标末尾，再做覆盖写入。
     // 这样 `splice(pipe -> file)` 就不会在真实写数据时顺手触发 ext4 的扩容路径，
     // 尽量避开 loongarch64 上目前容易把 extent 元数据写坏的分支。
-    if end > inner.access(FileFlags::WRITE)?.len()? {
-        inner.access(FileFlags::WRITE)?.set_len(end)?;
+    if need_extend {
+        file.set_len_with_cache(end)?;
     }
 
-    let written = inner.write_at(buf, offset)?;
+    let written = file.write_at_with_cache(buf, offset)?;
     if update_pos {
-        inner.seek(SeekFrom::Start(offset + written as u64))?;
+        file.inner().seek(SeekFrom::Start(offset + written as u64))?;
     }
     Ok(written)
 }
@@ -77,12 +87,7 @@ fn write_file_with_offset(
 ///
 /// Return the read size if success.
 pub fn sys_read(fd: i32, buf: UserPtr<u8>, len: usize) -> LinuxResult<isize> {
-    debug!(
-        "sys_read <= fd: {}, buf: {:?}, len: {}",
-        fd,
-        buf.address(),
-        len
-    );
+    debug!("sys_read <= fd: {}, buf: {:?}, len: {}", fd, buf.address(), len);
     if len == 0 {
         return Ok(0);
     }
@@ -154,24 +159,17 @@ fn writev_impl(
 
     let iovs = iov.get_as_slice(iovcnt)?;
 
-    let bufs = iovs
-        .iter()
-        .filter_map(|iov| {
-            if iov.iov_len == 0 {
-                None
-            } else {
-                let buf = UserConstPtr::<u8>::from(iov.iov_base as usize);
-                Some(buf.get_as_slice(iov.iov_len as _))
-            }
-        })
-        .collect::<LinuxResult<Vec<_>>>()?;
-
     let mut ret = 0;
-    for buf in bufs {
-        let write = f(buf)?;
+    for iov in iovs {
+        if iov.iov_len == 0 {
+            continue;
+        }
+        let buf = UserConstPtr::<u8>::from(iov.iov_base as usize);
+        let kernel_buf = copy_user_bytes_to_kernel(buf, iov.iov_len as usize)?;
+        let write = f(&kernel_buf)?;
         ret += write;
 
-        if write < buf.len() {
+        if write < kernel_buf.len() {
             break;
         }
     }
@@ -192,27 +190,31 @@ pub fn sys_write(fd: i32, buf: UserConstPtr<u8>, len: usize) -> LinuxResult<isiz
     if len == 0 {
         return Ok(0);
     }
-    let buf = buf.get_as_slice(len)?;
+    let kernel_buf = copy_user_bytes_to_kernel(buf, len)?;
     if len >= 4096 {
         trace!("[WRITE] fd={} len={}", fd, len);
     }
     debug!(
         "sys_write <= fd: {}, buf: {:p}, len: {}",
         fd,
-        buf.as_ptr(),
-        buf.len()
+        buf.address().as_usize() as *const u8,
+        kernel_buf.len()
     );
-    use linux_raw_sys::general::{RLIM_INFINITY, RLIMIT_FSIZE, SI_KERNEL};
-    use starry_core::task::{StarryTaskExt, current};
+    use linux_raw_sys::general::{RLIMIT_FSIZE, RLIM_INFINITY, SI_KERNEL};
+    use starry_core::task::{current, StarryTaskExt};
     let curr = current();
-    let fsize_limit = StarryTaskExt::of(&curr).process_data().rlim.read()[RLIMIT_FSIZE].current;
+    let fsize_limit = StarryTaskExt::of(&curr)
+        .process_data()
+        .rlim
+        .read()[RLIMIT_FSIZE]
+        .current;
 
     if fsize_limit != RLIM_INFINITY as u64 {
         if let Ok(file) = crate::file::File::from_fd(fd) {
             // 中文注释：这里必须读取 fd 当前记录的真实偏移，
             // 不能用 seek(Current(0))，否则超过 EOF 的合法偏移会被错误裁回文件大小。
             let current_pos = file.inner().position();
-            if current_pos + buf.len() as u64 > fsize_limit {
+              if current_pos + kernel_buf.len() as u64 > fsize_limit {
                 use axsignal::{SignalInfo, Signo};
                 let proc = StarryTaskExt::of(&curr).process_data();
                 let sig_info = SignalInfo::new(Signo::SIGXFSZ, SI_KERNEL as i32);
@@ -221,7 +223,8 @@ pub fn sys_write(fd: i32, buf: UserConstPtr<u8>, len: usize) -> LinuxResult<isiz
             }
         }
     }
-    let result = get_file_like(fd)?.write(buf);
+
+      let result = get_file_like(fd)?.write(&kernel_buf);
     if result.is_err() {
         trace!("[WRITE_FAIL] fd={} len={} err={:?}", fd, len, result);
     }
@@ -230,10 +233,14 @@ pub fn sys_write(fd: i32, buf: UserConstPtr<u8>, len: usize) -> LinuxResult<isiz
 
 pub fn sys_writev(fd: i32, iov: UserConstPtr<iovec>, iovcnt: usize) -> LinuxResult<isize> {
     debug!("sys_writev <= fd: {}, iovcnt: {}", fd, iovcnt);
-    use linux_raw_sys::general::{RLIM_INFINITY, RLIMIT_FSIZE, SI_KERNEL};
-    use starry_core::task::{StarryTaskExt, current};
+    use linux_raw_sys::general::{RLIMIT_FSIZE, RLIM_INFINITY, SI_KERNEL};
+    use starry_core::task::{current, StarryTaskExt};
     let curr = current();
-    let fsize_limit = StarryTaskExt::of(&curr).process_data().rlim.read()[RLIMIT_FSIZE].current;
+    let fsize_limit = StarryTaskExt::of(&curr)
+        .process_data()
+        .rlim
+        .read()[RLIMIT_FSIZE]
+        .current;
 
     if fsize_limit != RLIM_INFINITY as u64 {
         if let Ok(file) = crate::file::File::from_fd(fd) {
@@ -276,24 +283,23 @@ fn seek_data_or_hole(
         return Err(LinuxError::ENXIO);
     }
 
-    let block_has_data =
-        |file: &mut axfs_ng::File<axsync::RawMutex>, block_start: u64| -> LinuxResult<bool> {
-            let mut buf = [0u8; SCAN_CHUNK];
-            let block_end = (block_start + block_size).min(size);
-            let mut pos = block_start;
-            while pos < block_end {
-                let len = (block_end - pos).min(SCAN_CHUNK as u64) as usize;
-                let read = file.read_at(&mut buf[..len], pos)?;
-                if read == 0 {
-                    break;
-                }
-                if buf[..read].iter().any(|byte| *byte != 0) {
-                    return Ok(true);
-                }
-                pos += read as u64;
+    let block_has_data = |file: &mut axfs_ng::File<axsync::RawMutex>, block_start: u64| -> LinuxResult<bool> {
+        let mut buf = [0u8; SCAN_CHUNK];
+        let block_end = (block_start + block_size).min(size);
+        let mut pos = block_start;
+        while pos < block_end {
+            let len = (block_end - pos).min(SCAN_CHUNK as u64) as usize;
+            let read = file.read_at(&mut buf[..len], pos)?;
+            if read == 0 {
+                break;
             }
-            Ok(false)
-        };
+            if buf[..read].iter().any(|byte| *byte != 0) {
+                return Ok(true);
+            }
+            pos += read as u64;
+        }
+        Ok(false)
+    };
 
     let mut block_start = (offset / block_size) * block_size;
     let current_block_has_data = block_has_data(file, block_start)?;
@@ -373,14 +379,26 @@ pub fn sys_truncate(path: UserConstPtr<c_char>, length: __kernel_off_t) -> Linux
         .write(true)
         .open(&binding, path)?
         .into_file()?;
-    resize_file(file.access(FileFlags::WRITE)?, length as _)?;
+    let meta = file.metadata()?;
+    let guarded = meta.node_type == NodeType::RegularFile;
+    if guarded {
+        begin_file_write(meta.device, meta.inode, Some(path), "truncate");
+    }
+    let result = resize_file(file.access(FileFlags::WRITE)?, length as _);
+    if guarded {
+        if result.is_ok() {
+            invalidate_file_page_cache(meta.device, meta.inode);
+        }
+        end_file_write(meta.device, meta.inode);
+    }
+    result?;
     Ok(0)
 }
 
 pub fn sys_ftruncate(fd: c_int, length: __kernel_off_t) -> LinuxResult<isize> {
     debug!("sys_ftruncate <= {} {}", fd, length);
     let f = File::from_fd(fd)?;
-    resize_file(f.inner().access(FileFlags::WRITE)?, length as _)?;
+    f.set_len_with_cache(length as _)?;
     Ok(0)
 }
 
@@ -401,9 +419,7 @@ pub fn sys_fallocate(
         return Err(LinuxError::EINVAL);
     }
     let f = File::from_fd(fd)?;
-    let inner = f.inner();
-    let file = inner.access(FileFlags::WRITE)?;
-    let cur_len = file.len()?;
+    let cur_len = f.inner().access(FileFlags::WRITE)?.len()?;
     let target_len = offset as u64 + len as u64;
     if target_len <= cur_len {
         return Ok(0);
@@ -412,7 +428,7 @@ pub fn sys_fallocate(
     // 对支持 sparse file 的实现，这可以避免把大文件预分配变成真实零写。
     // 对不支持 sparse 的实现，set_len 仍会自行落到后端的实际扩容逻辑。
     let _ = offset;
-    file.set_len(target_len)?;
+    f.set_len_with_cache(target_len)?;
     Ok(0)
 }
 
@@ -451,7 +467,7 @@ pub fn sys_pread64(
 }
 
 pub fn sys_pwrite64(
-    fd: c_int,
+    fd: i32,
     buf: UserConstPtr<u8>,
     len: usize,
     offset: __kernel_off_t,
@@ -462,16 +478,16 @@ pub fn sys_pwrite64(
     if len == 0 {
         return Ok(0);
     }
-    let buf = buf.get_as_slice(len)?;
+    let kernel_buf = copy_user_bytes_to_kernel(buf, len)?;
     let f = File::from_fd(fd)?;
     let write = {
-        let mut inner = f.inner();
-        if inner.is_append() {
+        let is_append = f.inner().is_append();
+        if is_append {
             // 中文注释：Linux 上带 `O_APPEND` 的 `pwrite()` 会忽略传入 offset，
             // 直接追加到 EOF，但不会修改当前 fd 偏移。
-            inner.access(FileFlags::WRITE)?.append(buf)?.0
+            f.append_with_cache(&kernel_buf)?.0
         } else {
-            inner.write_at(buf, offset as _)?
+            f.write_at_with_cache(&kernel_buf, offset as _)?
         }
     };
     Ok(write as _)
@@ -530,15 +546,13 @@ pub fn sys_pwritev2(
     }
     let f = File::from_fd(fd)?;
     writev_impl(iov, iovcnt, |buf| {
-        let write = {
-            let mut inner = f.inner();
-            if inner.is_append() {
-                inner.access(FileFlags::WRITE)?.append(buf)?.0
-            } else {
-                let write = inner.write_at(buf, offset as _)?;
-                offset += write as __kernel_off_t;
-                write
-            }
+        let is_append = f.inner().is_append();
+        let write = if is_append {
+            f.append_with_cache(buf)?.0
+        } else {
+            let write = f.write_at_with_cache(buf, offset as _)?;
+            offset += write as __kernel_off_t;
+            write
         };
         Ok(write)
     })
@@ -565,7 +579,7 @@ impl<'a> SendFile<'a> {
         match self {
             SendFile::Direct(file) => file.write(buf),
             SendFile::Offset(file, offset) => {
-                let bytes_written = file.inner().write_at(buf, **offset)?;
+                let bytes_written = file.write_at_with_cache(buf, **offset)?;
                 **offset += bytes_written as u64;
                 Ok(bytes_written)
             }
@@ -658,8 +672,7 @@ fn validate_splice_destination(fd: c_int) -> LinuxResult {
         };
     }
 
-    if file_like.clone().into_any().is::<UnixSocket>()
-        || file_like.clone().into_any().is::<Socket>()
+    if file_like.clone().into_any().is::<UnixSocket>() || file_like.clone().into_any().is::<Socket>()
     {
         return Ok(());
     }
@@ -790,8 +803,8 @@ pub fn sys_copy_file_range(
         return Err(LinuxError::EXDEV);
     }
 
-    let mut off_in = nullable!(off_in.get_as_mut())?;
-    let mut off_out = nullable!(off_out.get_as_mut())?;
+    let off_in = nullable!(off_in.get_as_mut())?;
+    let off_out = nullable!(off_out.get_as_mut())?;
 
     let mut src_pos = match off_in.as_ref() {
         Some(pos) => {
@@ -813,8 +826,12 @@ pub fn sys_copy_file_range(
     };
 
     if src_meta.inode == dst_meta.inode {
-        let end_in = src_pos.checked_add(len as u64).ok_or(LinuxError::EINVAL)?;
-        let end_out = dst_pos.checked_add(len as u64).ok_or(LinuxError::EINVAL)?;
+        let end_in = src_pos
+            .checked_add(len as u64)
+            .ok_or(LinuxError::EINVAL)?;
+        let end_out = dst_pos
+            .checked_add(len as u64)
+            .ok_or(LinuxError::EINVAL)?;
         if src_pos < end_out && dst_pos < end_in {
             return Err(LinuxError::EINVAL);
         }
@@ -843,13 +860,7 @@ pub fn sys_copy_file_range(
         }
 
         {
-            let mut inner = dst.inner();
-            let end = dst_pos.checked_add(read as u64).ok_or(LinuxError::EINVAL)?;
-            let file = inner.access(FileFlags::WRITE)?;
-            if end > file.len()? {
-                resize_file(file, end)?;
-            }
-            let written = inner.write_at(&buf[..read], dst_pos)?;
+            let written = write_file_with_offset(dst.as_ref(), dst_pos, &buf[..read], false)?;
             src_pos += written as u64;
             dst_pos += written as u64;
             total += written;
@@ -1009,9 +1020,9 @@ pub fn sys_splice(
             }
             #[cfg(not(target_arch = "riscv64"))]
             {
-                let offset = file.inner().position();
-                let written = write_file_with_offset(&file, offset, &buf[..read], true)?;
-                return Ok(written as isize);
+            let offset = file.inner().position();
+            let written = write_file_with_offset(&file, offset, &buf[..read], true)?;
+            return Ok(written as isize);
             }
         }
     }

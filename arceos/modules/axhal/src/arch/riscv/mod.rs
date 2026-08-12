@@ -8,6 +8,8 @@ use memory_addr::{PhysAddr, VirtAddr};
 use riscv::asm;
 use riscv::register::{satp, sstatus, stvec};
 
+use crate::paging::MappingFlags;
+
 #[cfg(feature = "uspace")]
 pub use self::context::UspaceContext;
 pub use self::context::{GeneralRegisters, TaskContext, TrapFrame};
@@ -78,6 +80,70 @@ pub fn flush_tlb(vaddr: Option<VirtAddr>) {
     } else {
         asm::sfence_vma_all();
     }
+}
+
+/// TLB shootdown: invalidate `vaddr` on ALL harts via SBI RFENCE.
+/// Must be called after modifying page tables that may be cached in remote TLBs.
+pub fn shootdown_tlb(vaddr: VirtAddr) {
+    // Flush local first
+    asm::sfence_vma(0, vaddr.as_usize());
+    // SBI RFENCE: invalidate on all other harts
+    unsafe {
+        core::arch::asm!(
+            "ecall",
+            in("a7") 0x52464E43u64, // EID = "RFNC"
+            in("a6") 1u64,            // FID = remote_sfence_vma
+            in("a0") u64::MAX,        // hart_mask = all harts
+            in("a1") 0u64,            // hart_mask_base
+            in("a2") vaddr.as_usize(),
+            in("a3") 0x1000u64,       // size = 4K
+        );
+    }
+}
+
+/// TLB shootdown for a virtual address range on ALL harts.
+///
+/// This is cheaper than calling [`shootdown_tlb`] page-by-page when a clone or
+/// mprotect-style operation downgrades a long run of mappings. Locally we flush
+/// the whole TLB once, then use SBI RFENCE to invalidate just `[start, start +
+/// size)` on remote harts.
+pub fn shootdown_tlb_range(start: VirtAddr, size: usize) {
+    if size == 0 {
+        return;
+    }
+    asm::sfence_vma_all();
+    unsafe {
+        core::arch::asm!(
+            "ecall",
+            in("a7") 0x52464E43u64, // EID = "RFNC"
+            in("a6") 1u64,          // FID = remote_sfence_vma
+            in("a0") u64::MAX,      // hart_mask = all harts
+            in("a1") 0u64,          // hart_mask_base
+            in("a2") start.as_usize(),
+            in("a3") size as u64,
+        );
+    }
+}
+
+/// RV uses SBI RFENCE for remote shootdown — no software IPI, no stall tracking.
+#[inline]
+pub fn handle_tlb_ipi() {}
+
+/// RV uses SBI RFENCE for remote shootdown — no software IPI, no stall tracking.
+#[inline]
+pub fn maybe_report_stalled_shootdown() {}
+
+#[inline]
+pub fn lazy_user_mapping_requires_tlb_flush(_flags: MappingFlags) -> bool {
+    false
+}
+
+#[inline]
+pub fn sync_lazy_user_mapping(_flags: MappingFlags) {}
+
+#[inline]
+pub fn user_elf_segment_uses_filecache(_flags: MappingFlags) -> bool {
+    true
 }
 
 /// Writes Supervisor Trap Vector Base Address Register (`stvec`).

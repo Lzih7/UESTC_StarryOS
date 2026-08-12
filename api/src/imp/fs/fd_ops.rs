@@ -11,13 +11,14 @@ use linux_raw_sys::general::{
     O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NOATIME, O_NOFOLLOW, O_NONBLOCK,
     O_PATH, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
 };
+use starry_core::page_cache::{begin_file_write, end_file_write, invalidate_file_page_cache};
 use starry_core::task::{StarryTaskExt, current, current_umask};
 
 use crate::{
     file::{
         Directory, FD_CLOEXEC_TABLE, FD_TABLE, File, FileLike, Pipe, Socket, Stdin, Stdout,
-        UnixSocket, add_file_like, add_file_like_from, close_file_like, get_fd_cloexec,
-        get_file_like, set_fd_cloexec, with_fs,
+        UnixSocket, add_file_like, add_file_like_from, close_file_like, get_file_like, get_fd_cloexec,
+        set_fd_cloexec, with_fs,
     },
     ptr::{UserConstPtr, UserPtr},
     sys_getegid, sys_geteuid,
@@ -29,14 +30,17 @@ const LOCK_EX: c_int = 2;
 const LOCK_NB: c_int = 4;
 const LOCK_UN: c_int = 8;
 
-fn check_open_mode_bits(
-    mode: NodePermission,
-    file_uid: u32,
-    file_gid: u32,
-    uid: u32,
-    gid: u32,
-    flags: u32,
-) -> LinuxResult<()> {
+fn is_debug_build_io_path(path: &str) -> bool {
+    let in_debug_build = path.contains("/work/tgoskits/target/debug/build/")
+        || path.contains("/work/macrocheck-target/debug/build/");
+    in_debug_build
+        && (path.ends_with(".o")
+            || path.ends_with(".a")
+            || path.contains("/build_script_build")
+            || path.ends_with("/build-script-build"))
+}
+
+fn check_open_mode_bits(mode: NodePermission, file_uid: u32, file_gid: u32, uid: u32, gid: u32, flags: u32) -> LinuxResult<()> {
     if uid == 0 || flags & O_PATH != 0 {
         return Ok(());
     }
@@ -157,6 +161,7 @@ pub fn sys_openat(
     let options = flags_to_options(flags, mode, (euid, egid));
     with_fs(dirfd, |fs| {
         let mut created_owner = None;
+        let mut trunc_target = None;
 
         let resolved = if flags_u32 & O_NOFOLLOW != 0 {
             fs.resolve_no_follow(path)
@@ -178,6 +183,9 @@ pub fn sys_openat(
                 }
 
                 let meta = loc.metadata()?;
+                  if flags_u32 & O_TRUNC != 0 && meta.node_type == NodeType::RegularFile {
+                      trunc_target = Some((loc.mountpoint().device(), loc.inode()));
+                  }
                 if flags_u32 & O_NOATIME != 0 && euid != 0 && meta.uid != euid {
                     return Err(LinuxError::EPERM);
                 }
@@ -192,10 +200,7 @@ pub fn sys_openat(
                 // 中文注释：当前先补最小 FIFO 打开语义。
                 // `open06` 只覆盖“写端 O_NONBLOCK 打开且没有读端”这一分支，
                 // 这里在没有全局 FIFO 读端跟踪前，先按无读端处理返回 `ENXIO`。
-                if meta.node_type == NodeType::Fifo
-                    && flags_u32 & O_NONBLOCK != 0
-                    && flags_u32 & 0b11 == O_WRONLY
-                {
+                if meta.node_type == NodeType::Fifo && flags_u32 & O_NONBLOCK != 0 && flags_u32 & 0b11 == O_WRONLY {
                     return Err(LinuxError::ENXIO);
                 }
 
@@ -204,13 +209,30 @@ pub fn sys_openat(
             Err(LinuxError::ENOENT) if flags_u32 & O_CREAT != 0 => {
                 let (parent, _) = fs.resolve_parent(Path::new(path))?;
                 let parent_meta = parent.metadata()?;
-                created_owner =
-                    Some((euid, inherited_gid(parent_meta.mode, parent_meta.gid, egid)));
+                created_owner = Some((euid, inherited_gid(parent_meta.mode, parent_meta.gid, egid)));
             }
             Err(err) => return Err(err),
         }
 
-        let result = options.open(fs, path)?;
+        if let Some((device, inode)) = trunc_target {
+            begin_file_write(device, inode, Some(path), "open_trunc");
+            // #region debug-point A:open-trunc
+            if is_debug_build_io_path(path) {
+                warn!(
+                    "[BUILD_IO_TRUNC] path={} dev={} ino={} flags={:#x}",
+                    path, device, inode, flags_u32
+                );
+            }
+            // #endregion debug-point A:open-trunc
+        }
+        let result = options.open(fs, path);
+        if let Some((device, inode)) = trunc_target {
+            if result.is_ok() {
+                invalidate_file_page_cache(device, inode);
+            }
+            end_file_write(device, inode);
+        }
+        let result = result?;
         if let (Some(owner), OpenResult::File(file)) = (created_owner, &result) {
             // 中文注释：普通文件新建后也要像 Linux 一样继承父目录的 SGID 组，
             // 否则 `open10` 这类用例会看到新文件仍错误地落在进程自身 gid 上。
@@ -222,8 +244,8 @@ pub fn sys_openat(
         }
         Ok(result)
     })
-    .and_then(|result| add_to_fd(result, flags))
-    .map(|fd| fd as isize)
+        .and_then(|result| add_to_fd(result, flags))
+        .map(|fd| fd as isize)
 }
 
 /// Open a file by `filename` and insert it into the file descriptor table.
@@ -285,7 +307,7 @@ pub fn sys_dup2(old_fd: c_int, new_fd: c_int) -> LinuxResult<isize> {
     fd_table
         .add_at(new_fd as _, f)
         .map_err(|_| LinuxError::EBADF)?;
-
+    
     // dup2() clears FD_CLOEXEC on new_fd
     FD_CLOEXEC_TABLE.write().remove(&new_fd);
 
@@ -315,12 +337,12 @@ pub fn sys_dup3(old_fd: c_int, new_fd: c_int, flags: c_int) -> LinuxResult<isize
 
     // Perform dup2
     sys_dup2(old_fd, new_fd)?;
-
+    
     // Set FD_CLOEXEC if O_CLOEXEC is requested
     if flags.contains(Dup3Flags::O_CLOEXEC) {
         set_fd_cloexec(new_fd, true)?;
     }
-
+    
     Ok(new_fd as _)
 }
 

@@ -1,10 +1,7 @@
-use core::net::{IpAddr, Ipv4Addr, SocketAddr};
-
-use crate::{
-    file::{FileLike, Socket, UnixSocket, set_fd_cloexec},
-    ptr::{UserConstPtr, UserPtr, nullable},
-    socket::{SocketAddrExt, UnixAddr, read_sockaddr_family},
+use core::{
+    net::{IpAddr, Ipv4Addr, SocketAddr},
 };
+
 use axerrno::{LinuxError, LinuxResult};
 use axnet::{TcpSocket, UdpSocket};
 use axsync::Mutex;
@@ -14,6 +11,11 @@ use linux_raw_sys::{
         AF_INET, AF_INET6, AF_UNIX, IPPROTO_TCP, IPPROTO_UDP, SHUT_RD, SHUT_RDWR, SHUT_WR,
         SOCK_DGRAM, SOCK_RAW, SOCK_STREAM, sockaddr, socklen_t,
     },
+};
+use crate::{
+    file::{FileLike, Socket, UnixSocket, set_fd_cloexec},
+    ptr::{UserConstPtr, UserPtr, nullable},
+    socket::{SocketAddrExt, UnixAddr, read_sockaddr_family},
 };
 
 fn write_addrlen(addrlen: UserPtr<socklen_t>, value: socklen_t) -> LinuxResult<()> {
@@ -27,9 +29,7 @@ fn current_ipv4_addr() -> Option<Ipv4Addr> {
 fn is_local_bind_addr(addr: &SocketAddr) -> bool {
     match addr.ip() {
         IpAddr::V4(ip) => {
-            ip.is_unspecified()
-                || ip.is_loopback()
-                || current_ipv4_addr().is_some_and(|it| it == ip)
+            ip.is_unspecified() || ip.is_loopback() || current_ipv4_addr().is_some_and(|it| it == ip)
         }
         IpAddr::V6(ip) => ip.is_unspecified() || ip.is_loopback(),
     }
@@ -88,6 +88,15 @@ pub fn sys_socket(domain: u32, raw_ty: u32, proto: u32) -> LinuxResult<isize> {
                 socket.set_nonblocking(true)?;
             }
             let fd = socket.add_to_fd_table()?;
+            warn!(
+                "[NET_STAGE] socket pid={} fd={} type={}",
+                starry_core::task::StarryTaskExt::of(&axtask::current())
+                    .thread
+                    .process()
+                    .pid(),
+                fd,
+                if ty == SOCK_STREAM { "TCP" } else { "UDP" }
+            );
             debug!("[SYS_SOCKET] created fd={} type={}", fd, if ty == SOCK_STREAM { "TCP" } else { "UDP" });
             if raw_ty & O_CLOEXEC != 0 {
                 // 中文注释：`SOCK_CLOEXEC` 需要把新创建的 socket fd 标记为 close-on-exec。
@@ -161,26 +170,26 @@ pub fn sys_socketpair(
 
 pub fn sys_bind(fd: i32, addr: UserConstPtr<sockaddr>, addrlen: u32) -> LinuxResult<isize> {
     let family = sockaddr_family(addr, addrlen)?;
-
+    
     match family {
         AF_UNIX => {
             let unix_addr = UnixAddr::read_from_user(addr, addrlen)?;
             debug!("sys_bind <= fd: {}, unix_addr: {:?}", fd, unix_addr);
-
+            
             // Try to get UnixSocket first, fall back to error handling for other socket types
             let socket = UnixSocket::from_fd(fd);
             if let Ok(unix_sock) = socket {
                 unix_sock.bind(unix_addr)?;
                 return Ok(0);
             }
-
+            
             // If not UnixSocket, check if it's a regular socket and return appropriate error
             let sock = Socket::from_fd(fd);
             if let Ok(_) = sock {
                 // Regular socket trying to bind to Unix address - wrong address family
                 return Err(LinuxError::EAFNOSUPPORT);
             }
-
+            
             // File descriptor exists but not a socket
             Err(LinuxError::ENOTSOCK)
         }
@@ -214,6 +223,15 @@ pub fn sys_connect(fd: i32, addr: UserConstPtr<sockaddr>, addrlen: u32) -> Linux
         }
         AF_INET | AF_INET6 => {
             let addr = normalize_peer_addr(SocketAddr::read_from_user(addr, addrlen)?);
+            warn!(
+                "[NET_STAGE] connect-enter pid={} fd={} addr={}",
+                starry_core::task::StarryTaskExt::of(&axtask::current())
+                    .thread
+                    .process()
+                    .pid(),
+                fd,
+                addr
+            );
             debug!("[SYS_CONNECT] fd={} addr={}", fd, addr);
 
             let result = Socket::from_fd(fd)?.connect(addr).map_err(|e| {
@@ -231,6 +249,16 @@ pub fn sys_connect(fd: i32, addr: UserConstPtr<sockaddr>, addrlen: u32) -> Linux
                 Ok(()) => debug!("[SYS_CONNECT] fd={} connected to {}", fd, addr),
                 Err(e) => debug!("[SYS_CONNECT] fd={} connect to {} failed: {:?}", fd, addr, e),
             }
+            warn!(
+                "[NET_STAGE] connect-exit pid={} fd={} addr={} result={:?}",
+                starry_core::task::StarryTaskExt::of(&axtask::current())
+                    .thread
+                    .process()
+                    .pid(),
+                fd,
+                addr,
+                result
+            );
             result?;
 
             Ok(0)

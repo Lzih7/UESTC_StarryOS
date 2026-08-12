@@ -1,9 +1,9 @@
 use alloc::{vec, vec::Vec};
-use axerrno::{LinuxError, LinuxResult};
 use core::{mem::size_of, slice};
+use axerrno::{LinuxError, LinuxResult};
 use linux_raw_sys::{
     general::{__kernel_timespec, iovec},
-    net::{MSG_ERRQUEUE, MSG_OOB, mmsghdr, msghdr, sockaddr, socklen_t},
+    net::{mmsghdr, msghdr, sockaddr, socklen_t, MSG_ERRQUEUE, MSG_OOB},
 };
 
 use crate::{
@@ -69,16 +69,17 @@ fn validate_iovcnt(iovcnt: usize) -> LinuxResult<()> {
     Ok(())
 }
 
-fn total_iov_len<T>(iovs: &[T], mut len_of: impl FnMut(&T) -> usize) -> LinuxResult<usize> {
+fn total_iov_len<T>(
+    iovs: &[T],
+    mut len_of: impl FnMut(&T) -> usize,
+) -> LinuxResult<usize> {
     let mut total_len = 0u64;
     for iov in iovs {
         let len = len_of(iov);
         if len > isize::MAX as usize {
             return Err(LinuxError::EINVAL);
         }
-        total_len = total_len
-            .checked_add(len as u64)
-            .ok_or(LinuxError::EINVAL)?;
+        total_len = total_len.checked_add(len as u64).ok_or(LinuxError::EINVAL)?;
         if total_len > isize::MAX as u64 {
             return Err(LinuxError::EINVAL);
         }
@@ -174,8 +175,7 @@ fn recvmsg_impl(fd: i32, msg: &msghdr, flags: u32) -> LinuxResult<(usize, msghdr
 
     let mut out_msg = *msg;
     validate_iovcnt(msg.msg_iovlen)?;
-    let iovs =
-        UserPtr::<iovec>::from(msg.msg_iov as *mut iovec).get_as_mut_slice(msg.msg_iovlen)?;
+    let iovs = UserPtr::<iovec>::from(msg.msg_iov as *mut iovec).get_as_mut_slice(msg.msg_iovlen)?;
     let total_len = total_iov_len(iovs, |iov| iov.iov_len as usize)?;
     let mut data = vec![0u8; total_len];
 
@@ -239,7 +239,7 @@ pub fn sys_sendto(
     validate_send_flags(flags)?;
     validate_sendto_addrlen(addr, addrlen)?;
     let bytes = buf.get_as_slice(len)?;
-
+    
     // Try UnixSocket first
     if let Ok(unix_sock) = UnixSocket::from_fd(fd) {
         if addr.is_null() || addrlen == 0 {
@@ -253,7 +253,7 @@ pub fn sys_sendto(
             return Ok(sent as isize);
         }
     }
-
+    
     // Fall back to Socket (Tcp/Udp)
     let socket = Socket::from_fd(fd)?;
     let sent = match socket.as_ref() {
@@ -291,14 +291,14 @@ pub fn sys_recvfrom(
     validate_recv_flags(flags)?;
     read_recvfrom_addrlen(addr, addrlen)?;
     let mut kernel_buf = vec![0; len];
-
+    
     // Try UnixSocket first
     if let Ok(unix_sock) = UnixSocket::from_fd(fd) {
         let (recv, remote_addr) = unix_sock.recvfrom(&mut kernel_buf)?;
         if recv > 0 {
             buf.write_bytes(&kernel_buf[..recv])?;
         }
-
+        
         if let Some(remote_addr) = remote_addr
             && !addr.is_null()
         {
@@ -308,10 +308,10 @@ pub fn sys_recvfrom(
                 write_user_value(UserPtr::from(addrlen as *mut socklen_t), &len)?;
             }
         }
-
+        
         return Ok(recv as isize);
     }
-
+    
     // Fall back to Socket (Tcp/Udp)
     let socket = Socket::from_fd(fd)?;
     let (recv, remote_addr) = socket.recvfrom(&mut kernel_buf)?;
@@ -345,12 +345,7 @@ pub fn sys_recvmsg(fd: i32, msg: UserPtr<msghdr>, flags: u32) -> LinuxResult<isi
     Ok(recv as isize)
 }
 
-pub fn sys_sendmmsg(
-    fd: i32,
-    msgvec: UserPtr<mmsghdr>,
-    vlen: u32,
-    flags: u32,
-) -> LinuxResult<isize> {
+pub fn sys_sendmmsg(fd: i32, msgvec: UserPtr<mmsghdr>, vlen: u32, flags: u32) -> LinuxResult<isize> {
     let vlen = vlen as usize;
     validate_iovcnt(vlen)?;
     let mut sent_msgs = 0usize;

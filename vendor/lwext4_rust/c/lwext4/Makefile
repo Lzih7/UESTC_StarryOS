@@ -25,7 +25,7 @@ COMMON_DEFINITIONS =                                      \
 	-DCMAKE_INSTALL_PREFIX=./install \
 
 define generate_common
-	rm -R -f build_$(1)
+	rm -rf build_$(1)
 	mkdir build_$(1)
 	cd build_$(1) && cmake -G"Unix Makefiles"           \
 	$(COMMON_DEFINITIONS)                               \
@@ -74,7 +74,7 @@ mingw:
 	$(call generate_common,$@,-DWIN32=1)
 
 lib_only:
-	rm -R -f build_lib_only
+	rm -rf build_lib_only
 	mkdir build_lib_only
 	cd build_lib_only && cmake $(COMMON_DEFINITIONS) -DLIB_ONLY=TRUE ..
 
@@ -82,7 +82,7 @@ all:
 	generic
 
 clean:
-	rm -R -f build_*
-	rm -R -f ext_images
+	rm -rf build_*
+	rm -rf ext_images
 
 include fs_test.mk

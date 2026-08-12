@@ -11,9 +11,9 @@ use linux_raw_sys::general::{
     SIG_BLOCK, SIG_SETMASK, SIG_UNBLOCK, SS_DISABLE, kernel_sigaction, siginfo, timespec,
 };
 use starry_core::{
-    ITimerType,
     mm::access_user_memory,
     task::{StarryTaskExt, get_process, get_process_group, get_thread, processes},
+    ITimerType,
 };
 
 use crate::{
@@ -286,11 +286,7 @@ pub fn sys_rt_sigtimedwait(
         .map(|ts| ts.try_into_time_value())
         .transpose()?;
 
-    let Some(sig) = StarryTaskExt::of(&curr)
-        .thread_data()
-        .signal
-        .wait_timeout(set, timeout)
-    else {
+    let Some(sig) = StarryTaskExt::of(&curr).thread_data().signal.wait_timeout(set, timeout) else {
         return Err(LinuxError::EAGAIN);
     };
 
