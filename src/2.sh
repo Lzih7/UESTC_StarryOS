@@ -164,11 +164,18 @@ rustc --version
 
 cd /glibc
 bash cagent_testcode.sh
-./buildstorm_testcode.sh
+./buildstorm_testcode.sh &
+BUILDSTORM_PID=$!
+echo "==== buildstorm started pid=${BUILDSTORM_PID} ===="
 
-echo "==== done ===="
+BUILDSTORM_RC=0
+wait "$BUILDSTORM_PID" || BUILDSTORM_RC=$?
+echo "==== buildstorm finished pid=${BUILDSTORM_PID} rc=${BUILDSTORM_RC} ===="
+echo "==== done, powering off ===="
+/musl/busybox sync 2>/dev/null
 /musl/busybox poweroff -f 2>/dev/null
 
+# poweroff 不可用时保留交互 shell，避免 init 脚本直接退出。
 while true; do
     /musl/busybox sh -i
     echo "#### shell exited, restarting ####"
