@@ -133,7 +133,7 @@ cmd_run() {
         LOG="${LOG:-warn}" \
         SMP="${SMP}" \
         MEM="${MEM}" \
-        FEATURES="${FEATURES:-net,fs,page-alloc-64g,smp}" \
+        FEATURES="${FEATURES:-net,fs,page-alloc-64g,smp,rtc}" \
         BLK=y \
         NET=y \
         $QEMU_ARGS \

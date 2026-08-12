@@ -455,6 +455,18 @@ impl TaskInner {
     pub(crate) fn set_on_cpu(&self, on_cpu: bool) {
         self.on_cpu.store(on_cpu, Ordering::Release)
     }
+
+    /// Atomically claims this task for the current CPU.
+    ///
+    /// LoongArch64 diagnostic helper: a failure means another CPU still owns
+    /// the task, so restoring its context here would race with that CPU.
+    #[cfg(all(feature = "smp", target_arch = "loongarch64"))]
+    #[inline]
+    pub(crate) fn try_claim_on_cpu(&self) -> bool {
+        self.on_cpu
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
 }
 
 impl fmt::Debug for TaskInner {
@@ -513,12 +525,11 @@ impl CurrentTask {
             if (ptr as usize) & 0x7 != 0 {
                 return None;
             }
+            // current_task_ptr() 只借用调度器持有的 Arc 原始指针。这里用
+            // ManuallyDrop 包装 from_raw 的结果，既不增加也不减少引用计数。
+            // 不能读取 strong_count 来“验证”可疑指针：读取本身要求指针有效；
+            // 更不能在异常分支 drop，否则会凭空减少一次强引用并制造悬空指针。
             let raw = unsafe { AxTaskRef::from_raw(ptr) };
-            let refcount = Arc::strong_count(&raw);
-            if refcount > 100_000 {
-                drop(raw);
-                return None;
-            }
             Some(Self(ManuallyDrop::new(raw)))
         } else {
             None
