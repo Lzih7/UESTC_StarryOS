@@ -345,6 +345,10 @@ pub struct ProcessData {
     /// CPU pin：>=0 时进程及子线程只在该 CPU 上运行。
     /// init 脚本通过 `STARRY_PIN_CPU=N` 环境变量控制。
     pub cpu_pin: AtomicI32,
+    /// LA 的 exit_group 发起者保存进程退出状态。被 SIGKILL 唤醒的兄弟
+    /// 线程不能用自己的 137 覆盖原始退出状态。
+    #[cfg(target_arch = "loongarch64")]
+    pub group_exit_code: AtomicI32,
 }
 
 static CORE_PATTERN: RwLock<String> = RwLock::new(String::new());
@@ -400,6 +404,8 @@ impl ProcessData {
             madvise_dodump_ranges: RwLock::new(Vec::new()),
             wipe_on_fork_ranges: RwLock::new(Vec::new()),
             cpu_pin: AtomicI32::new(-1),
+            #[cfg(target_arch = "loongarch64")]
+            group_exit_code: AtomicI32::new(0),
         }
     }
 
