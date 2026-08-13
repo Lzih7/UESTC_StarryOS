@@ -107,6 +107,12 @@ fn build_init_script() -> (&'static str, String) {
 /// 注意：此函数不会返回，内核持续运行直到系统关闭。
 #[unsafe(no_mangle)]
 fn main() {
+    // RV 的 BuildStorm 诊断按需由测试脚本通过 `dmesg -n 4` 打开。
+    // 默认只显示 error，避免其他测试阶段产生大量 warn 日志。
+    #[cfg(target_arch = "riscv64")]
+    axlog::set_max_level("error");
+    #[cfg(target_arch = "loongarch64")]
+    axlog::set_max_level("error");
     axhal::trap::set_unhandled_exception_handler(mm::log_unhandled_user_exception);
     // -------------------------------------------------------------------------
     // 步骤 1：创建 init 进程

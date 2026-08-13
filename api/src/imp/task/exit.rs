@@ -81,7 +81,42 @@ pub fn do_exit(exit_code: i32, group_exit: bool) -> ! {
         debug!("exit robust list failed: {:?}", err);
     }
 
-    if thread.exit(exit_code) || group_exit {
+    // LA 会在进程级退出时主动解除用户页映射。exit_group 发起者必须先
+    // 标记组退出、唤醒兄弟线程；只有真正的最后线程才允许清理地址空间。
+    // 否则 rustc 主线程退出时仍在运行的辅助线程会从已 unmap 的代码页
+    // 继续取指，表现为 EXECUTE | USER page fault。
+    let joining_group_exit = group_exit && process.is_group_exited();
+    let initiating_group_exit = group_exit && !process.is_group_exited();
+    if initiating_group_exit {
+        if let Some(data) = process.data::<ProcessData>() {
+            data.group_exit_code.store(exit_code, Ordering::Release);
+        }
+    }
+
+    let initiating_thread_was_last = if initiating_group_exit {
+        let was_last = thread.exit(exit_code);
+        process.group_exit();
+        let sig = SignalInfo::new(Signo::SIGKILL, SI_KERNEL as _);
+        for thr in process.threads() {
+            let _ = send_signal_thread(&thr, sig.clone());
+        }
+        if let Some(data) = process.data::<ProcessData>() {
+            data.wake_private_futex_waiters();
+        }
+        Some(was_last)
+    } else {
+        None
+    };
+    let thread_exit_code = if joining_group_exit {
+        process
+            .data::<ProcessData>()
+            .map_or(exit_code, |data| data.group_exit_code.load(Ordering::Acquire))
+    } else {
+        exit_code
+    };
+    let is_last = initiating_thread_was_last.unwrap_or_else(|| thread.exit(thread_exit_code));
+
+    if is_last {
         // 中文注释：`ProcessData.scope` 会跟着 zombie 进程一起存活到父进程 wait/reap，
         // 如果这里不主动把作用域里的 fd 表清空，像 `iperf3 -s -D` 这种 daemon
         // 即使已经被 `kill -9`，监听 socket 也会因为 `Arc<dyn FileLike>` 还挂在
@@ -155,19 +190,6 @@ pub fn do_exit(exit_code: i32, group_exit: bool) -> ! {
         clear_proc_shm(process.pid());
         clear_process_file_mappings(process.pid());
     }
-    if group_exit && !process.is_group_exited() {
-        process.group_exit();
-        let sig = SignalInfo::new(Signo::SIGKILL, SI_KERNEL as _);
-        for thr in process.threads() {
-            let _ = send_signal_thread(&thr, sig.clone());
-        }
-        if let Some(data) = process.data::<ProcessData>() {
-            // 中文注释：glibc 的 `pthread_cond_wait()` 最终会睡在 futex 上。
-            // `exit_group()` 只投递 `SIGKILL` 还不够，阻塞线程可能永远醒不过来，
-            // 这里补一次显式唤醒，让它们回到内核路径后尽快观察到组退出。
-            data.wake_private_futex_waiters();
-        }
-    }
     axtask::exit(exit_code)
 }
 
@@ -208,6 +230,15 @@ pub fn do_exit(exit_code: i32, group_exit: bool) -> ! {
     }
 
     let is_last = thread.exit(exit_code);
+    if is_last {
+        warn!(
+            "[PROCESS_EXIT] pid={} tid={} code={} group={}",
+            process.pid(),
+            curr.id().as_u64(),
+            exit_code,
+            group_exit
+        );
+    }
     if !is_last {
         warn!(
             "[THREAD_EXIT] pid={} tid={} code={} clear_child_tid={:#x}",
@@ -233,8 +264,8 @@ pub fn do_exit(exit_code: i32, group_exit: bool) -> ! {
         }
     }
 
-    // 只有最后一个退出的线程才执行地址空间清理和进程退出，
-    // 避免在其他线程还在使用地址空间时 unmap 导致 page fault。
+    // 只有最后一个退出的线程才执行进程级退出。RV 不在这里主动 unmap
+    // 用户地址空间，由后续 GC 回收，避免其他 CPU 上的收尾线程访问失效映射。
     if is_last {
         // 中文注释：`ProcessData.scope` 会跟着 zombie 进程一起存活到父进程 wait/reap，
         // 如果这里不主动把作用域里的 fd 表清空，像 `iperf3 -s -D` 这种 daemon
@@ -265,17 +296,6 @@ pub fn do_exit(exit_code: i32, group_exit: bool) -> ! {
                 flush_process_file_mappings_on_exit(&data.aspace.lock(), process.pid())
         {
             warn!("flush shared file mappings failed: {:?}", err);
-        }
-        // 中文注释：loongArch64/aarch64 使用分离用户/内核页表（PGDL/PGDH），
-        // 在 do_exit 中 unmap 用户页是安全的。riscv64/x86_64 共享页表，
-        // 高頻 fork/exit 时在进程上下文操作页表会触发 QEMU 静默退出，
-        // 改为等 GC task drop 时自然回收。
-        if let Some(data) = process.data::<ProcessData>() {
-            if Arc::strong_count(&data.aspace) <= 1 {
-                let mut aspace = data.aspace.lock();
-                let _ = aspace.unmap_user_areas();
-                drop(aspace);
-            }
         }
         let process_exit_code = process.exit_code();
         process.exit();

@@ -164,12 +164,35 @@ rustc --version
 
 cd /glibc
 bash cagent_testcode.sh
+
+# RV/LA 的 BuildStorm 定向诊断仅在测试运行期间开启；官方测试脚本保持不变。
+# 若 2.sh 在 wait 期间被中断，trap 也会把运行时日志级别恢复为 error。
+case "$ARCH" in
+    riscv64)
+        dmesg -n 4 >/dev/null 2>&1 || true
+        trap 'dmesg -n 3 >/dev/null 2>&1 || true' EXIT HUP INT TERM
+        ;;
+    loongarch64)
+        dmesg -n 4 >/dev/null 2>&1 || true
+        trap 'dmesg -n 3 >/dev/null 2>&1 || true' EXIT HUP INT TERM
+        ;;
+esac
 ./buildstorm_testcode.sh &
 BUILDSTORM_PID=$!
 echo "==== buildstorm started pid=${BUILDSTORM_PID} ===="
 
 BUILDSTORM_RC=0
 wait "$BUILDSTORM_PID" || BUILDSTORM_RC=$?
+case "$ARCH" in
+    riscv64)
+        dmesg -n 3 >/dev/null 2>&1 || true
+        trap - EXIT HUP INT TERM
+        ;;
+    loongarch64)
+        dmesg -n 3 >/dev/null 2>&1 || true
+        trap - EXIT HUP INT TERM
+        ;;
+esac
 echo "==== buildstorm finished pid=${BUILDSTORM_PID} rc=${BUILDSTORM_RC} ===="
 echo "==== done, powering off ===="
 /musl/busybox sync 2>/dev/null

@@ -133,11 +133,27 @@ pub fn sys_waitpid(pid: i32, exit_code_ptr: UserPtr<i32>, options: u32) -> Linux
             axtask::yield_now();
             return Ok(0);
         } else {
+            #[cfg(target_arch = "riscv64")]
+            warn!(
+                "[WAIT4_SLEEP] parent={} children={:?}",
+                process.pid(),
+                children.iter().map(|child| child.pid()).collect::<Vec<_>>()
+            );
             process_data.child_exit_wq.wait_until(|| {
                 children.iter().any(|child| child.is_zombie())
                     || (options.contains(WaitOptions::WUNTRACED)
                         && take_waitable_stopped_child(&children, false).is_some())
             });
+            #[cfg(target_arch = "riscv64")]
+            warn!(
+                "[WAIT4_WAKE] parent={} child={:?} zombie={}",
+                process.pid(),
+                children
+                    .iter()
+                    .find(|child| child.is_zombie())
+                    .map(|child| child.pid()),
+                children.iter().any(|child| child.is_zombie())
+            );
         }
     }
 }
