@@ -186,23 +186,12 @@ case "$ARCH" in
         trap 'dmesg -n 3 >/dev/null 2>&1 || true' EXIT HUP INT TERM
         ;;
 esac
-./buildstorm_testcode.sh &
-BUILDSTORM_PID=$!
-echo "==== buildstorm started pid=${BUILDSTORM_PID} ===="
 
-BUILDSTORM_RC=0
-wait "$BUILDSTORM_PID" || BUILDSTORM_RC=$?
-case "$ARCH" in
-    riscv64)
-        dmesg -n 3 >/dev/null 2>&1 || true
-        trap - EXIT HUP INT TERM
-        ;;
-    loongarch64)
-        dmesg -n 3 >/dev/null 2>&1 || true
-        trap - EXIT HUP INT TERM
-        ;;
-esac
-echo "==== buildstorm finished pid=${BUILDSTORM_PID} rc=${BUILDSTORM_RC} ===="
+#todo 添加cat buildstorm_testcode.sh 然后sleep 1秒
+cat buildstorm_testcode.sh
+sleep 1
+./buildstorm_testcode.sh
+
 echo "==== done, powering off ===="
 /musl/busybox sync 2>/dev/null
 /musl/busybox poweroff -f 2>/dev/null
