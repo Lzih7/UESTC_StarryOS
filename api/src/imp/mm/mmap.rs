@@ -29,6 +29,34 @@ use starry_core::{
 use crate::file::{File, FileLike};
 use crate::ptr::{UserPtr, nullable};
 
+/// Reports residency of every page in an existing mapping.
+pub fn sys_mincore(addr: usize, len: usize, vec: UserPtr<u8>) -> LinuxResult<isize> {
+    const PAGE_SIZE: usize = 4096;
+    if addr & (PAGE_SIZE - 1) != 0 {
+        return Err(LinuxError::EINVAL);
+    }
+    if len == 0 {
+        return Ok(0);
+    }
+    let end = addr.checked_add(len).ok_or(LinuxError::ENOMEM)?;
+    let page_count = len.checked_add(PAGE_SIZE - 1).ok_or(LinuxError::ENOMEM)? / PAGE_SIZE;
+    let mut residency = vec![0u8; page_count];
+    let current = current();
+    let aspace = StarryTaskExt::of(&current).process_data().aspace.lock();
+    for (index, byte) in residency.iter_mut().enumerate() {
+        let page = addr
+            .checked_add(index * PAGE_SIZE)
+            .ok_or(LinuxError::ENOMEM)?;
+        if page >= end || aspace.find_area(VirtAddr::from(page)).is_none() {
+            return Err(LinuxError::ENOMEM);
+        }
+        *byte = u8::from(aspace.is_page_resident(VirtAddr::from(page)));
+    }
+    drop(aspace);
+    vec.write_bytes(&residency)?;
+    Ok(0)
+}
+
 type KernelFileHandle = Arc<Mutex<axfs_ng::File<RawMutex>>>;
 
 #[derive(Clone)]

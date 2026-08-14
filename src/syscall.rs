@@ -361,6 +361,7 @@ fn handle_syscall_impl(tf: &mut TrapFrame, sysno: Sysno) -> LinuxResult<isize> {
         Sysno::munlock => sys_munlock(tf.arg0(), tf.arg1() as _),
         Sysno::madvise => sys_madvise(tf.arg0(), tf.arg1() as _, tf.arg2() as _),
         Sysno::msync => sys_msync(tf.arg0(), tf.arg1() as _, tf.arg2() as _),
+        Sysno::mincore => sys_mincore(tf.arg0(), tf.arg1(), tf.arg2().into()),
         Sysno::get_mempolicy => sys_get_mempolicy(
             tf.arg0().into(),
             tf.arg1().into(),
@@ -610,6 +611,24 @@ fn handle_syscall_impl(tf: &mut TrapFrame, sysno: Sysno) -> LinuxResult<isize> {
         Sysno::eventfd2 => sys_eventfd2(tf.arg0() as _, tf.arg1() as _),
         #[cfg(target_arch = "riscv64")]
         Sysno::riscv_hwprobe => Ok(0), // stub: no hw features probed
+        #[cfg(target_arch = "riscv64")]
+        Sysno::riscv_flush_icache => {
+            const SYS_RISCV_FLUSH_ICACHE_LOCAL: usize = 1;
+            let flags = tf.arg2();
+            if flags & !SYS_RISCV_FLUSH_ICACHE_LOCAL != 0 {
+                Err(LinuxError::EINVAL)
+            } else {
+                axhal::arch::flush_icache_all_harts(
+                    flags & SYS_RISCV_FLUSH_ICACHE_LOCAL != 0,
+                );
+                Ok(0)
+            }
+        }
+        // QEMU probes these optional Linux facilities and falls back on ENOSYS.
+        // Keep the fallback explicit so capability probing does not flood logs.
+        Sysno::seccomp | Sysno::memfd_create | Sysno::io_uring_setup | Sysno::signalfd4 => {
+            Err(LinuxError::ENOSYS)
+        }
         Sysno::clone3 => Err(LinuxError::ENOSYS),
         Sysno::rseq => Err(LinuxError::ENOSYS),
 

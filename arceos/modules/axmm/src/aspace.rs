@@ -954,6 +954,12 @@ impl AddrSpace {
         self.areas.find(vaddr)
     }
 
+    /// Returns whether a virtual page currently has a resident page-table
+    /// entry. The containing area may exist while a lazy page is not resident.
+    pub fn is_page_resident(&self, vaddr: VirtAddr) -> bool {
+        self.pt.query(vaddr).is_ok()
+    }
+
     pub fn describe_vaddr(&self, vaddr: VirtAddr) -> Option<String> {
         let area = self.find_area(vaddr)?;
         let mut desc = format!(

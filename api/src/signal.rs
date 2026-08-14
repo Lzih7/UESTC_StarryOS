@@ -154,13 +154,20 @@ pub fn send_signal_thread(thr: &Thread, sig: SignalInfo) -> LinuxResult<()> {
 
 pub fn send_signal_process(proc: &Process, sig: SignalInfo) -> LinuxResult<()> {
     info!("Send signal {:?} to process {}", sig.signo(), proc.pid());
-    let Some(proc) = proc.data::<ProcessData>() else {
+    let Some(proc_data) = proc.data::<ProcessData>() else {
         return Err(LinuxError::EPERM);
     };
     if sig.signo() == axsignal::Signo::SIGCONT {
-        proc.resume_stopped();
+        proc_data.resume_stopped();
     }
-    proc.signal.send_signal(sig);
+    proc_data.signal.send_signal(sig);
+    // A process-directed signal must make progress even after the thread-group
+    // leader has exited.  QEMU commonly leaves worker threads asleep in a
+    // private futex; merely queueing SIGTERM leaves every worker asleep, so the
+    // parent blocks forever in wait4().  Wake the process futex waiters so one
+    // of the live threads returns through the signal-check path and handles the
+    // pending process signal.  Spurious futex wakeups are permitted by Linux.
+    proc_data.wake_private_futex_waiters();
     Ok(())
 }
 
