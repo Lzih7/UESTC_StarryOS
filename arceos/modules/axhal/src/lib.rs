@@ -73,5 +73,20 @@ pub mod mp {
 
 pub use self::platform::platform_init;
 
+/// Emits a platform-specific early boot diagnostic marker when supported.
+/// It is a no-op on LoongArch platforms other than Loongson 2K1000LA.
+#[cfg(target_arch = "loongarch64")]
+#[inline]
+pub fn early_debug_marker(byte: u8) {
+    #[cfg(platform_family = "loongarch64-ls2k1000")]
+    self::platform::early_marker(byte);
+    #[cfg(not(platform_family = "loongarch64-ls2k1000"))]
+    let _ = byte;
+}
+
+/// Whether this LoongArch build targets the physical Loongson 2K1000LA board.
+#[cfg(target_arch = "loongarch64")]
+pub const IS_LS2K1000: bool = cfg!(platform_family = "loongarch64-ls2k1000");
+
 #[cfg(feature = "smp")]
 pub use self::platform::platform_init_secondary;

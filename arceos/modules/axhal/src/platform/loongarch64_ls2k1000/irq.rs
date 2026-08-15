@@ -8,8 +8,9 @@ use loongArch64::register::{
     estat, ticlr,
 };
 
-/// The maximum number of IRQs.
-pub const MAX_IRQ_COUNT: usize = 12;
+/// The maximum number of SoC interrupt sources documented by 2K1000LA.
+/// LIOINTC routing is still pending; only the CPU timer is enabled below.
+pub const MAX_IRQ_COUNT: usize = 64;
 
 /// The timer IRQ number.
 pub const TIMER_IRQ_NUM: usize = estat::Interrupt::Timer as usize;

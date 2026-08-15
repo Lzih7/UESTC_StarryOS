@@ -35,8 +35,15 @@ export BLK = y
 export NET = y
 VF2_IP ?= 192.168.2.2
 VF2_GW ?= 192.168.2.1
-LS2K_IP ?= 192.168.2.2
-LS2K_GW ?= 192.168.2.1
+LS2K_IP ?= 192.168.100.20
+LS2K_GW ?= 192.168.100.1
+# 2K1000LA secondary-core startup/IPI routing is not implemented yet.
+# Keep the real-board image strictly UP even when the generic feature set
+# enables SMP for QEMU.
+# U-Boot provides TFTP before entering the kernel. The in-kernel 2K1000 GMAC
+# driver is not implemented yet, so enabling `net` would panic after probing no
+# NIC. Keep only the features that have a real-board implementation.
+LS2K_FEATURES ?= fs,page-alloc-64g,rtc,dyn,driver-ls2k1000-ahci
 export LTP_CASES
 export RUN_TYPE
 
@@ -102,9 +109,10 @@ rv_vf2_build:
 	@mkdir -p ./tftpboot && cp $(DIR)_riscv64-starfive-vf2.bin ./tftpboot/starryos.bin
 
 la_2k_build:
-	@RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) RUN_TYPE=3 FEATURES="$(FEATURES)" IP=$(LS2K_IP) GW=$(LS2K_GW) $(MAKE) ARCH=loongarch64 PLATFORM=loongarch64-ls2k1000 BLK=y MODE=$(MODE) LOG=$(LOG) build
+	@PATH="$(CURDIR)/scripts/ls2k-toolchain:$$PATH" RUSTUP_TOOLCHAIN=$(RUSTUP_TOOLCHAIN) RUN_TYPE=3 FEATURES="$(LS2K_FEATURES)" IP=$(LS2K_IP) GW=$(LS2K_GW) $(MAKE) ARCH=loongarch64 PLATFORM=loongarch64-ls2k1000 SMP=1 BLK=y MODE=$(MODE) LOG=$(LOG) build
 	@cp $(DIR)_loongarch64-ls2k1000.bin ./kernel-la-2k
 	@mkdir -p ./tftpboot && cp $(DIR)_loongarch64-ls2k1000.bin ./tftpboot/kernel-la-2k.bin
+	@python3 ./scripts/mkimage_legacy_loongarch.py ./kernel-la-2k ./tftpboot/kernel-la-2k.uImage
 
 rv_vf2: rv_vf2_build
 la_2k: la_2k_build

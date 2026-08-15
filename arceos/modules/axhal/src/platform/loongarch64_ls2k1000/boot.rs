@@ -65,19 +65,38 @@ unsafe extern "C" fn _start() -> ! {
         lu52i.d     $t0, $t0, -1792     # CA, PLV0, 0x9000 xxxx xxxx xxxx
         csrwr       $t0, 0x181          # LOONGARCH_CSR_DMWIN1
 
+        # Early real-board markers. UART0 is accessed through uncached DMW0;
+        # these bytes do not depend on Rust, the stack, MMU, or logger.
+        li.d        $t1, 0x800000001fe20000
+        li.w        $t2, 0x41            # A: entered _start, DMW ready
+        st.b        $t2, $t1, 0
+
+        # PMON supplies the FDT pointer in a1. a1 is caller-saved, so preserve
+        # it across the Rust initialization calls below.
+        move        $s0, $a1
+
         # Setup Stack
         la.global   $sp, {boot_stack}
         li.d        $t0, {boot_stack_size}
         add.d       $sp, $sp, $t0       # setup boot stack
+        li.w        $t2, 0x42            # B: boot stack ready
+        st.b        $t2, $t1, 0
 
         # Init MMU
         bl          {init_boot_page_table}
+        li.d        $t1, 0x800000001fe20000
+        li.w        $t2, 0x43            # C: boot page table ready
+        st.b        $t2, $t1, 0
         bl          {init_mmu}          # setup boot page table and enable MMU
+        li.d        $t1, 0x800000001fe20000
+        li.w        $t2, 0x44            # D: MMU enabled
+        st.b        $t2, $t1, 0
 
-        # PMON passes fw_arg1 (DTB physical address) in a1.
-        # It's preserved through DMW + MMU setup; pass it to rust_entry.
+        # Restore PMON fw_arg1 (DTB physical address) for rust_entry.
+        move        $a1, $s0
         csrrd       $a0, 0x20            # a0 = cpuid
-        # a1 still holds DTB from PMON
+        li.w        $t2, 0x45            # E: jumping to rust_entry
+        st.b        $t2, $t1, 0
         la.global   $t0, {entry}
         jirl        $zero, $t0, 0",
         boot_stack_size = const TASK_STACK_SIZE,

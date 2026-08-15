@@ -471,7 +471,7 @@ pub fn add_membership(multicast_addr: IpAddress, _interface_addr: IpAddress) {
     );
 }
 
-pub(crate) fn init(_net_dev: AxNetDevice) {
+fn init_loopback() {
     let mut device = LoopbackDev::new(Medium::Ip);
     let config = Config::new(smoltcp::wire::HardwareAddress::Ip);
 
@@ -488,6 +488,23 @@ pub(crate) fn init(_net_dev: AxNetDevice) {
     LOOPBACK.init_once(Mutex::new(iface));
     LOOPBACK_DEV.init_once(Mutex::new(device));
 
+    SOCKET_SET.init_once(SocketSetWrapper::new());
+    LISTEN_TABLE.init_once(ListenTable::new());
+
+    // The poller advances loopback sockets even when no physical NIC exists.
+    let _net_poller = axtask::spawn(|| loop {
+        SOCKET_SET.try_poll_interfaces();
+        axtask::sleep(core::time::Duration::from_millis(1));
+    });
+}
+
+pub(crate) fn init_loopback_only() {
+    init_loopback();
+}
+
+pub(crate) fn init(_net_dev: AxNetDevice) {
+    init_loopback();
+
     let ether_addr = EthernetAddress(_net_dev.mac_address().0);
     let eth0 = InterfaceWrapper::new("eth0", _net_dev, ether_addr);
 
@@ -502,15 +519,4 @@ pub(crate) fn init(_net_dev: AxNetDevice) {
     info!("  ip:       {}/{}", ip, IP_PREFIX);
     info!("  gateway:  {}", gateway);
 
-    SOCKET_SET.init_once(SocketSetWrapper::new());
-    LISTEN_TABLE.init_once(ListenTable::new());
-
-    // 后台 poller：每 ~1ms 用非阻塞 try_poll 推进网络栈，
-    // 确保即使没有用户态线程在 poll，TCP/UDP 包也能被及时收发。
-    let _net_poller = axtask::spawn(|| {
-        loop {
-            SOCKET_SET.try_poll_interfaces();
-            axtask::sleep(core::time::Duration::from_millis(1));
-        }
-    });
 }

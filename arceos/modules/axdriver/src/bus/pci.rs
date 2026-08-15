@@ -84,6 +84,12 @@ fn config_pci_device(
 
 impl AllDevices {
     pub(crate) fn probe_bus_devices(&mut self) {
+        // LS2K1000 AHCI is registered by its platform-specific global probe.
+        // Its firmware PCI configuration window is not a generic ECAM space;
+        // enumerating it as 128 ECAM buses can hang the real machine.
+        if axconfig::PLATFORM == "loongarch64-ls2k1000" {
+            return;
+        }
         // Skip PCI probe when ECAM base is 0 (no PCIe on this platform)
         if axconfig::devices::PCI_ECAM_BASE == 0 || axconfig::devices::PCI_BUS_END == 0 {
             return;

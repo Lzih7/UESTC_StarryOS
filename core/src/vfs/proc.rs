@@ -65,7 +65,7 @@ impl<M: RawMutexTrait + Send + Sync + 'static> NodeOps<M> for SimpleSymlink {
     fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> { self }
 }
 
-const DUMMY_MEMINFO: &str = "MemTotal:       32536204 kB
+const _DUMMY_MEMINFO: &str = "MemTotal:       32536204 kB
 MemFree:         5506524 kB
 MemAvailable:   18768344 kB
 Buffers:            3264 kB
@@ -484,7 +484,31 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
         "modules",
         SimpleFile::new(fs.clone(), || Ok("hwpoison_inject 0 0 - Live 0x0\n")),
     );
-    root.add("meminfo", SimpleFile::new(fs.clone(), || Ok(DUMMY_MEMINFO)));
+    root.add(
+        "meminfo",
+        SimpleFile::new(fs.clone(), || {
+            let allocator = axalloc::global_allocator();
+            let used_kb = allocator.used_bytes() / 1024;
+            let available_kb = allocator.available_bytes() / 1024;
+            let total_kb = used_kb.saturating_add(available_kb);
+            Ok(format!(
+                "MemTotal:       {total_kb:>8} kB\n\
+                 MemFree:        {available_kb:>8} kB\n\
+                 MemAvailable:   {available_kb:>8} kB\n\
+                 Buffers:               0 kB\n\
+                 Cached:                0 kB\n\
+                 SwapCached:            0 kB\n\
+                 Active:                0 kB\n\
+                 Inactive:              0 kB\n\
+                 Shmem:                 0 kB\n\
+                 Slab:                  0 kB\n\
+                 KernelStack:           0 kB\n\
+                 PageTables:            0 kB\n\
+                 SwapTotal:             0 kB\n\
+                 SwapFree:              0 kB\n"
+            ))
+        }),
+    );
     // /proc/uptime — 返回真实的 wall time（秒）和 idle time（0）。
     // BuildStorm 用它做编译计时（T0/T1 = cut -d' ' -f1 /proc/uptime）。
     root.add(

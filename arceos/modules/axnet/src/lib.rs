@@ -52,3 +52,9 @@ pub fn init_network(mut net_devs: AxDeviceContainer<AxNetDevice>) {
     info!("  use NIC 0: {:?}", dev.device_name());
     net_impl::init(dev);
 }
+
+/// Initializes sockets and the loopback interface without a physical NIC.
+pub fn init_loopback_only() {
+    info!("Initialize loopback-only network subsystem...");
+    net_impl::init_loopback_only();
+}

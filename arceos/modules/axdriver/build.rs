@@ -1,5 +1,11 @@
 const NET_DEV_FEATURES: &[&str] = &["fxmac", "ixgbe", "virtio-net"];
-const BLOCK_DEV_FEATURES: &[&str] = &["ramdisk", "bcm2835-sdhci", "virtio-blk", "jh7110-sd"];
+const BLOCK_DEV_FEATURES: &[&str] = &[
+    "ramdisk",
+    "bcm2835-sdhci",
+    "virtio-blk",
+    "jh7110-sd",
+    "ls2k1000-ahci",
+];
 const DISPLAY_DEV_FEATURES: &[&str] = &["virtio-gpu"];
 
 fn make_cfg_values(str_list: &[&str]) -> String {

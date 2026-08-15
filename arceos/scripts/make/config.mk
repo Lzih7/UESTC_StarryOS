@@ -3,10 +3,14 @@
 # 将 MEM (如 8G / 1G) 转换为字节数的十六进制，用于 phys-memory-size
 MEM_STRIPPED := $(subst G,,$(MEM))
 MEM_BYTES := $(shell printf '0x%x' $$(( $(MEM_STRIPPED) * 1024 * 1024 * 1024 )))
-# LA64 QEMU: 256MB lowmem + 余量 highmem，内核只管理 highmem
-ifeq ($(ARCH),loongarch64)
+# LA64 QEMU: 256MB lowmem + 余量 highmem，内核只管理 highmem。
+# 2K1000 是离散 DDR bank，不能套用 QEMU 的减 256MB 规则；
+# 在多 bank allocator 接入前只使用连续的 Bank0。
+ifeq ($(PLAT_NAME),loongarch64-qemu-virt)
   LA_MEM_MB := $(shell echo $$(( $(MEM_STRIPPED) * 1024 - 256 )))
   PHYS_MEM_BYTES := $(shell printf '0x%x' $$(( $(LA_MEM_MB) * 1024 * 1024 )))
+else ifeq ($(PLAT_NAME),loongarch64-ls2k1000)
+  PHYS_MEM_BYTES := 0x06e00000
 else
   PHYS_MEM_BYTES := $(MEM_BYTES)
 endif
