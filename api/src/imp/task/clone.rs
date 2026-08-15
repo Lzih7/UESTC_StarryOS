@@ -397,19 +397,18 @@ pub fn sys_clone(
         super::maybe_pace_process_launch();
     }
 
-    // `CLONE_VFORK`：父进程必须阻塞，直到子进程 `execve()` 或 `_exit()`。
-    // 子进程通过 `vfork_done` 标志 + `vfork_wq.notify_all()` 唤醒父进程。
-    // 使用 `wait_until` 检查标志位，避免"子进程先唤醒、父进程后睡眠"的丢失唤醒竞态。
+    // `CLONE_VFORK` completion 必须属于刚创建的子进程，不能放在父
+    // ProcessData 上。Cargo 会从多个线程并发 posix_spawn；若共享父进程
+    // 的一个 bool/wq，一次完成会唤醒所有 waiter，首个 waiter 清零后
+    // 其余线程可能永久睡眠。
     if flags.contains(CloneFlags::VFORK) {
-        let parent_data = ext.process_data();
-        parent_data
+        let child_data = process.data::<ProcessData>().ok_or(LinuxError::ESRCH)?;
+        child_data
             .vfork_wq
-            .wait_until(|| parent_data.vfork_done.load(Ordering::Acquire));
+            .wait_until(|| child_data.vfork_done.load(Ordering::Acquire));
         if curr.exit_pending() {
             return Err(LinuxError::EINTR);
         }
-        // 复位标志位，便于父进程后续再次 vfork。
-        parent_data.vfork_done.store(false, Ordering::Release);
     }
 
     Ok(tid as _)

@@ -291,11 +291,11 @@ pub struct ProcessData {
 
     /// The child exit wait queue
     pub child_exit_wq: WaitQueue,
-    /// `vfork()` / `clone(CLONE_VFORK)` 父进程阻塞在此队列上，
-    /// 等待子进程 `execve()` 或 `_exit()` 唤醒。
+    /// `vfork()` / `clone(CLONE_VFORK)` 的逐子进程完成队列。
+    /// 创建该子进程的父线程阻塞在这里，等待其 `execve()` 或 `_exit()`。
     pub vfork_wq: WaitQueue,
-    /// `vfork_wq` 的伴随标志：子进程 `execve()`/`_exit()` 时置位，
-    /// 父进程用 `wait_until(|| vfork_done)` 避免丢失唤醒的竞态。
+    /// `vfork_wq` 的伴随标志；状态属于这个子进程，不能由父进程下的
+    /// 多个并发 vfork 共享。
     pub vfork_done: AtomicBool,
     /// 当前进程是否由 `vfork()` / `clone(CLONE_VFORK)` 创建。
     pub is_vfork_child: bool,

@@ -224,6 +224,24 @@ pub fn request_task_exit(task: &AxTaskRef) {
     wake_task(task);
 }
 
+/// Returns whether `task` is still owned by a CPU.
+///
+/// A task can already have published its logical exit while the scheduler on
+/// its CPU is still completing the final context switch.  Exec must not free
+/// the old address space until this becomes false.
+#[inline]
+pub fn task_is_on_cpu(task: &AxTaskRef) -> bool {
+    #[cfg(feature = "smp")]
+    {
+        task.on_cpu()
+    }
+    #[cfg(not(feature = "smp"))]
+    {
+        let _ = task;
+        false
+    }
+}
+
 /// Current task is going to sleep for the given duration.
 ///
 /// If the feature `irq` is not enabled, it uses busy-wait instead.

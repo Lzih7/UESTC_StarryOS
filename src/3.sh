@@ -23,7 +23,7 @@ ARCH=$(uname -m 2>/dev/null || echo "riscv64")
 # - `8`：打印所有内核消息（等价于放开全部控制台输出）
 # 这里在进入 VF2 交互 shell 前临时放开到 warn，便于现场看启动/驱动告警；
 # 如果 shell 路线退出或被中断，再恢复回 error，避免后续串口日志过多。
-dmesg -n 4 >/dev/null 2>&1 || true
+dmesg -n 3 >/dev/null 2>&1 || true
 
 if command -v ip >/dev/null 2>&1; then
     ip link set lo up 2>/dev/null || true

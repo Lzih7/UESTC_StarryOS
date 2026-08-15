@@ -308,25 +308,41 @@ impl DwMmcSd {
         // CMD7: SELECT_CARD — put card in transfer state
         self.send_cmd(7, self.rca, CMD_RESP_EXP | CMD_RESP_CRC)?;
 
-        // ACMD6: SET_BUS_WIDTH — switch to 4-bit mode
-        self.send_cmd(55, self.rca, CMD_RESP_EXP | CMD_RESP_CRC).ok();
-        self.send_cmd(6, 2, CMD_RESP_EXP | CMD_RESP_CRC).ok(); // arg=2 → 4-bit
-        self.write(SDMMC_CTYPE, CTYPE_4BIT);
+        // ACMD6: SET_BUS_WIDTH — switch to 4-bit mode.  Do not change the
+        // controller width unless the card accepted both commands; otherwise
+        // the controller and card would use different data-bus widths.
+        let four_bit = self
+            .send_cmd(55, self.rca, CMD_RESP_EXP | CMD_RESP_CRC)
+            .and_then(|_| self.send_cmd(6, 2, CMD_RESP_EXP | CMD_RESP_CRC))
+            .is_ok();
+        self.write(
+            SDMMC_CTYPE,
+            if four_bit { CTYPE_4BIT } else { CTYPE_1BIT },
+        );
+        if !four_bit {
+            warn!("SD: ACMD6 failed, keeping the card in 1-bit mode");
+        }
 
         // CMD16: SET_BLOCKLEN = 512
         self.send_cmd(16, 512, CMD_RESP_EXP | CMD_RESP_CRC)?;
         self.block_size = 512;
 
-        // Switch to high speed (~25 MHz): set clock divider for 25 MHz
-        // 50 MHz / 2 = 25 MHz, divider = 1
+        // Use a conservative transfer clock.  Older VF2 firmware leaves the
+        // JH7110 MMC sampling phase in a different state, on which 25 MHz can
+        // produce response CRC errors on the first CMD17.  With a 50 MHz
+        // source, divider 4 gives about 6.25 MHz.
         self.write(SDMMC_CLKENA, 0);
         self.update_clock();
-        self.write(SDMMC_CLKDIV, 1); // /2 = 25 MHz
+        self.write(SDMMC_CLKDIV, 4);
         self.write(SDMMC_CLKENA, 1);
         self.update_clock();
 
         self.log_regs("after-init-card");
-        info!("SD card initialized: RCA={:08x}, 4-bit, 25MHz", self.rca);
+        info!(
+            "SD card initialized: RCA={:08x}, {}-bit, ~6.25MHz",
+            self.rca,
+            if four_bit { 4 } else { 1 },
+        );
         Ok(())
     }
 

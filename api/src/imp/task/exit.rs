@@ -198,13 +198,12 @@ pub fn do_exit(exit_code: i32, group_exit: bool) -> ! {
             }
             if let Some(data) = parent.data::<ProcessData>() {
                 data.child_exit_wq.notify_all(false);
-                if process
-                    .data::<ProcessData>()
-                    .is_some_and(|child_data| child_data.is_vfork_child)
-                {
-                    data.vfork_done.store(true, Ordering::Release);
-                    data.vfork_wq.notify_all(false);
-                }
+            }
+            if let Some(child_data) = process.data::<ProcessData>()
+                && child_data.is_vfork_child
+            {
+                child_data.vfork_done.store(true, Ordering::Release);
+                child_data.vfork_wq.notify_all(false);
             }
         }
 
@@ -325,13 +324,12 @@ pub fn do_exit(exit_code: i32, group_exit: bool) -> ! {
             }
             if let Some(data) = parent.data::<ProcessData>() {
                 data.child_exit_wq.notify_all(false);
-                if process
-                    .data::<ProcessData>()
-                    .is_some_and(|child_data| child_data.is_vfork_child)
-                {
-                    data.vfork_done.store(true, Ordering::Release);
-                    data.vfork_wq.notify_all(false);
-                }
+            }
+            if let Some(child_data) = process.data::<ProcessData>()
+                && child_data.is_vfork_child
+            {
+                child_data.vfork_done.store(true, Ordering::Release);
+                child_data.vfork_wq.notify_all(false);
             }
         }
 
