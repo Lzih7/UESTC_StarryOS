@@ -7,10 +7,9 @@ use axfs_ng::FS_CONTEXT;
 use axfs_ng_vfs::NodePermission;
 use axhal::arch::TrapFrame;
 use axtask::{current, yield_now};
-use linux_raw_sys::general::SI_KERNEL;
 use starry_core::{
     mm::{copy_from_kernel, load_user_app, map_trampoline, new_user_aspace_empty},
-    task::StarryTaskExt,
+    task::{StarryTaskExt, ThreadData},
 };
 
 use crate::{
@@ -92,40 +91,37 @@ pub fn sys_execve(
         let n = process.threads().len();
         warn!("[execve] process has {} threads, terminating others...", n);
 
-        // 仿照 exit_group：先标记组退出，投递 SIGKILL 唤醒阻塞中的线程，
-        // 再逐个从线程组移除。只靠 thread.exit() 是不够的——线程可能正
-        // 阻塞在 mutex/futex 上，SIGKILL 能打断它们让它们回到 exit 路径。
-        process.group_exit();
-        let sigkill = axsignal::SignalInfo::new(
-            axsignal::Signo::SIGKILL,
-            SI_KERNEL as _,
-        );
+        // Linux exec de-thread 只终止兄弟线程，不能把整个进程标记成
+        // exit_group，也不能从另一颗 CPU 直接调用 Thread::exit()。后者会
+        // 让仍在运行的任务与已经移除的线程对象/地址空间发生竞态。
+        // 请求兄弟在自己的安全内核边界退出，并把任意阻塞状态唤醒。
         for thread in process.threads() {
             if thread.tid() != my_tid {
-                let _ = crate::signal::send_signal_thread(&thread, sigkill.clone());
+                if let Some(data) = thread.data::<ThreadData>()
+                    && let Ok(task) = data.get_task()
+                {
+                    axtask::request_task_exit(&task);
+                }
             }
         }
-        // 唤醒可能睡在私有 futex 上的线程（pthread_cond_wait 等）
-        if let Some(data) = process.data::<starry_core::task::ProcessData>() {
-            data.wake_private_futex_waiters();
-        }
-        // 从线程组移除
-        for thread in process.threads() {
-            if thread.tid() != my_tid {
-                thread.exit(0);
-            }
-        }
-        // yield 等待它们实际停止
+
+        // 有界等待，避免异常兄弟线程把 execve 永久卡死。未完全收敛时
+        // 保留旧地址空间并返回错误，绝不在活跃兄弟上替换页表。
         let mut yield_count = 0;
-        while process.threads().len() > 1 && yield_count < 1000 {
+        while process.threads().len() > 1 && yield_count < 100_000 {
             yield_now();
             yield_count += 1;
         }
+        let remaining = process.threads().len();
         warn!(
-            "[execve] de-threaded {} of {} threads, proceeding",
-            n - process.threads().len(),
-            n
+            "[execve] de-threaded {} of {} threads, remaining={}",
+            n - remaining,
+            n,
+            remaining
         );
+        if remaining > 1 {
+            return Err(LinuxError::EBUSY);
+        }
     }
 
     let metadata = {

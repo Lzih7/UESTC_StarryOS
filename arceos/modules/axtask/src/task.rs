@@ -60,6 +60,9 @@ pub struct TaskInner {
     /// Mark whether the task is in the wait queue.
     in_wait_queue: AtomicBool,
 
+    /// Irrevocable request to terminate this task at the next safe kernel boundary.
+    exit_pending: AtomicBool,
+
     /// Used to indicate whether the task is running on a CPU.
     #[cfg(feature = "smp")]
     on_cpu: AtomicBool,
@@ -246,6 +249,7 @@ impl TaskInner {
             // By default, the task is allowed to run on all CPUs.
             cpumask: SpinNoIrq::new(AxCpuMask::full()),
             in_wait_queue: AtomicBool::new(false),
+            exit_pending: AtomicBool::new(false),
             #[cfg(feature = "irq")]
             timer_ticket_id: AtomicU64::new(0),
             #[cfg(feature = "smp")]
@@ -343,6 +347,18 @@ impl TaskInner {
     #[inline]
     pub(crate) fn set_in_wait_queue(&self, in_wait_queue: bool) {
         self.in_wait_queue.store(in_wait_queue, Ordering::Release);
+    }
+
+    /// Returns whether this task has been asked to terminate.
+    #[inline]
+    pub fn exit_pending(&self) -> bool {
+        self.exit_pending.load(Ordering::Acquire)
+    }
+
+    /// Publishes an irrevocable termination request.
+    #[inline]
+    pub(crate) fn set_exit_pending(&self) {
+        self.exit_pending.store(true, Ordering::Release);
     }
 
     /// Returns task's current timer ticket ID.

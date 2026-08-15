@@ -408,12 +408,33 @@ impl<G: BaseGuard> CurrentRunQueueRef<'_, G> {
             curr.preempt_count()
         );
 
+        // Close the request-exit vs. block race while the destination queue is
+        // locked.  A task for which exit was already published must not sleep.
+        if curr.exit_pending() {
+            drop(wq_guard);
+            return;
+        }
+
         // Mark the task as blocked, this has to be done before adding it to the wait queue
         // while holding the lock of the wait queue.
         curr.set_state(TaskState::Blocked);
         curr.set_in_wait_queue(true);
 
         wq_guard.push_back(curr.clone());
+
+        // The exit request may have raced with the Running -> Blocked
+        // transition.  If the requester observed Running it could not wake us,
+        // so recheck before switching out and undo the queue insertion.  If a
+        // remote requester already changed Blocked -> Ready, the CAS fails and
+        // we must reschedule normally so that requester's on_cpu wait finishes.
+        if curr.exit_pending()
+            && curr.transition_state(TaskState::Blocked, TaskState::Running)
+        {
+            wq_guard.retain(|task| !curr.ptr_eq(task));
+            curr.set_in_wait_queue(false);
+            drop(wq_guard);
+            return;
+        }
         // Drop the lock of wait queue explictly.
         drop(wq_guard);
 
@@ -433,9 +454,15 @@ impl<G: BaseGuard> CurrentRunQueueRef<'_, G> {
         assert!(!curr.is_idle());
 
         let now = axhal::time::wall_time();
-        if now < deadline {
+        if now < deadline && !curr.exit_pending() {
             crate::timers::set_alarm_wakeup(deadline, curr.clone());
             curr.set_state(TaskState::Blocked);
+            if curr.exit_pending()
+                && curr.transition_state(TaskState::Blocked, TaskState::Running)
+            {
+                curr.timer_ticket_expired();
+                return;
+            }
             self.inner.resched();
         }
     }

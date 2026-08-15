@@ -199,6 +199,31 @@ pub fn yield_now() {
     current_run_queue::<NoPreemptIrqSave>().yield_current()
 }
 
+/// Requests that `task` leave at its next safe kernel boundary.
+///
+/// A blocked task is moved back to a ready queue regardless of which concrete
+/// wait queue put it to sleep.  The old wait-queue entry is removed lazily by
+/// the normal wake-up path; the `Blocked -> Ready` transition guarantees that
+/// it cannot be enqueued twice.
+fn wake_task(task: &AxTaskRef) {
+    match task.state() {
+        TaskState::Blocked => {
+            select_run_queue::<NoPreemptIrqSave>(task).unblock_task(task.clone(), true);
+        }
+        TaskState::Running => {
+            #[cfg(feature = "preempt")]
+            task.set_preempt_pending(true);
+        }
+        TaskState::Ready | TaskState::Exited => {}
+    }
+}
+
+/// Publishes an irrevocable exit request and wakes the target task.
+pub fn request_task_exit(task: &AxTaskRef) {
+    task.set_exit_pending();
+    wake_task(task);
+}
+
 /// Current task is going to sleep for the given duration.
 ///
 /// If the feature `irq` is not enabled, it uses busy-wait instead.

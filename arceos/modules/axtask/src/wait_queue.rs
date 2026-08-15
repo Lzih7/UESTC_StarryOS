@@ -78,6 +78,9 @@ impl WaitQueue {
     /// notifies it.
     pub fn wait(&self) {
         let curr = crate::current();
+        if curr.exit_pending() {
+            return;
+        }
         current_run_queue::<NoPreemptIrqSave>().blocked_resched(self.queue.lock());
         self.cancel_events(curr, false);
     }
@@ -95,7 +98,7 @@ impl WaitQueue {
         loop {
             let mut rq = current_run_queue::<NoPreemptIrqSave>();
             let wq = self.queue.lock();
-            if condition() {
+            if condition() || curr.exit_pending() {
                 break;
             }
             rq.blocked_resched(wq);
@@ -110,6 +113,9 @@ impl WaitQueue {
     pub fn wait_timeout(&self, dur: core::time::Duration) -> bool {
         let mut rq = current_run_queue::<NoPreemptIrqSave>();
         let curr = crate::current();
+        if curr.exit_pending() {
+            return false;
+        }
         let deadline = axhal::time::wall_time() + dur;
         debug!(
             "task wait_timeout: {} deadline={:?}",
@@ -138,6 +144,9 @@ impl WaitQueue {
         F: FnMut() -> bool,
     {
         let curr = crate::current();
+        if curr.exit_pending() {
+            return false;
+        }
         let deadline = axhal::time::wall_time() + dur;
         debug!(
             "task wait_timeout: {}, deadline={:?}",
@@ -153,7 +162,7 @@ impl WaitQueue {
                 break;
             }
             let wq = self.queue.lock();
-            if condition() {
+            if condition() || curr.exit_pending() {
                 timeout = false;
                 break;
             }

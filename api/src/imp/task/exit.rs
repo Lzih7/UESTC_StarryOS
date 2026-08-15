@@ -8,7 +8,7 @@ use axtask::current;
 use linux_raw_sys::general::{CLD_EXITED, CLD_KILLED, SI_KERNEL, robust_list_head};
 use starry_core::{
     futex::FutexKey,
-    task::{ProcessData, StarryTaskExt},
+    task::{ProcessData, StarryTaskExt, ThreadData},
 };
 
 use crate::{
@@ -43,6 +43,56 @@ fn fill_sigchld_siginfo(sig: &mut SignalInfo, child_pid: Pid, child_uid: u32, ex
         fields._uid = child_uid as _;
         fields._status = status;
     }
+}
+
+const NO_GROUP_EXIT: i32 = i32::MIN;
+
+/// Publish one process-wide exit request and wake every sibling through the
+/// scheduler, regardless of the concrete wait queue on which it is blocked.
+fn prepare_group_exit(
+    process: &Arc<axprocess::Process>,
+    current_tid: Pid,
+    requested_code: i32,
+    group_exit: bool,
+) -> i32 {
+    let Some(data) = process.data::<ProcessData>() else {
+        return requested_code;
+    };
+    if !group_exit {
+        let published = data.group_exit_code.load(Ordering::Acquire);
+        return if published == NO_GROUP_EXIT {
+            requested_code
+        } else {
+            published
+        };
+    }
+
+    let winner = data
+        .group_exit_code
+        .compare_exchange(
+            NO_GROUP_EXIT,
+            requested_code,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_ok();
+    let exit_code = data.group_exit_code.load(Ordering::Acquire);
+    if winner {
+        process.group_exit();
+        let sig = SignalInfo::new(Signo::SIGKILL, SI_KERNEL as _);
+        for sibling in process.threads() {
+            if sibling.tid() == current_tid {
+                continue;
+            }
+            if let Some(thread_data) = sibling.data::<ThreadData>()
+                && let Ok(task) = thread_data.get_task()
+            {
+                axtask::request_task_exit(&task);
+            }
+            let _ = send_signal_thread(&sibling, sig.clone());
+        }
+    }
+    exit_code
 }
 
 #[cfg(target_arch = "loongarch64")]
@@ -81,40 +131,11 @@ pub fn do_exit(exit_code: i32, group_exit: bool) -> ! {
         debug!("exit robust list failed: {:?}", err);
     }
 
-    // LA 会在进程级退出时主动解除用户页映射。exit_group 发起者必须先
-    // 标记组退出、唤醒兄弟线程；只有真正的最后线程才允许清理地址空间。
-    // 否则 rustc 主线程退出时仍在运行的辅助线程会从已 unmap 的代码页
-    // 继续取指，表现为 EXECUTE | USER page fault。
-    let joining_group_exit = group_exit && process.is_group_exited();
-    let initiating_group_exit = group_exit && !process.is_group_exited();
-    if initiating_group_exit {
-        if let Some(data) = process.data::<ProcessData>() {
-            data.group_exit_code.store(exit_code, Ordering::Release);
-        }
-    }
-
-    let initiating_thread_was_last = if initiating_group_exit {
-        let was_last = thread.exit(exit_code);
-        process.group_exit();
-        let sig = SignalInfo::new(Signo::SIGKILL, SI_KERNEL as _);
-        for thr in process.threads() {
-            let _ = send_signal_thread(&thr, sig.clone());
-        }
-        if let Some(data) = process.data::<ProcessData>() {
-            data.wake_private_futex_waiters();
-        }
-        Some(was_last)
-    } else {
-        None
-    };
-    let thread_exit_code = if joining_group_exit {
-        process
-            .data::<ProcessData>()
-            .map_or(exit_code, |data| data.group_exit_code.load(Ordering::Acquire))
-    } else {
-        exit_code
-    };
-    let is_last = initiating_thread_was_last.unwrap_or_else(|| thread.exit(thread_exit_code));
+    // Only the task itself removes its Thread from the group.  Blocked
+    // siblings are made runnable by prepare_group_exit and converge here.
+    let effective_exit_code =
+        prepare_group_exit(process, thread.tid(), exit_code, group_exit);
+    let is_last = thread.exit(effective_exit_code);
 
     if is_last {
         // 中文注释：`ProcessData.scope` 会跟着 zombie 进程一起存活到父进程 wait/reap，
@@ -158,7 +179,7 @@ pub fn do_exit(exit_code: i32, group_exit: bool) -> ! {
                 drop(aspace);
             }
         }
-        let process_exit_code = process.exit_code();
+        let process_exit_code = effective_exit_code;
         process.exit();
         if let Some(parent) = process.parent() {
             if let Some(signo) = process.data::<ProcessData>().and_then(|it| it.exit_signal) {
@@ -229,7 +250,9 @@ pub fn do_exit(exit_code: i32, group_exit: bool) -> ! {
         debug!("exit robust list failed: {:?}", err);
     }
 
-    let is_last = thread.exit(exit_code);
+    let effective_exit_code =
+        prepare_group_exit(process, thread.tid(), exit_code, group_exit);
+    let is_last = thread.exit(effective_exit_code);
     if is_last {
         warn!(
             "[PROCESS_EXIT] pid={} tid={} code={} group={}",
@@ -250,22 +273,8 @@ pub fn do_exit(exit_code: i32, group_exit: bool) -> ! {
         axtask::yield_now();
     }
 
-    // group_exit 时先杀其他线程，确保它们在地址空间被 unmap 前退出。
-    // 多核下如果在 unmap 后才发 SIGKILL，其他线程还在用户空间跑
-    // (如 glibc _dl_fini)，会因代码段被 unmap 而 page fault / 断言失败。
-    if group_exit && !process.is_group_exited() {
-        process.group_exit();
-        let sig = SignalInfo::new(Signo::SIGKILL, SI_KERNEL as _);
-        for thr in process.threads() {
-            let _ = send_signal_thread(&thr, sig.clone());
-        }
-        if let Some(data) = process.data::<ProcessData>() {
-            data.wake_private_futex_waiters();
-        }
-    }
-
-    // 只有最后一个退出的线程才执行进程级退出。RV 不在这里主动 unmap
-    // 用户地址空间，由后续 GC 回收，避免其他 CPU 上的收尾线程访问失效映射。
+    // Only the real last task may publish zombie state and wake the parent.
+    // RV leaves address-space destruction to GC; LA performs it in its branch.
     if is_last {
         // 中文注释：`ProcessData.scope` 会跟着 zombie 进程一起存活到父进程 wait/reap，
         // 如果这里不主动把作用域里的 fd 表清空，像 `iperf3 -s -D` 这种 daemon
@@ -297,7 +306,7 @@ pub fn do_exit(exit_code: i32, group_exit: bool) -> ! {
         {
             warn!("flush shared file mappings failed: {:?}", err);
         }
-        let process_exit_code = process.exit_code();
+        let process_exit_code = effective_exit_code;
         process.exit();
         if let Some(parent) = process.parent() {
             if let Some(signo) = process.data::<ProcessData>().and_then(|it| it.exit_signal) {

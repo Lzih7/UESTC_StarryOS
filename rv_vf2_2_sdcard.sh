@@ -2,20 +2,28 @@
 
 set -euo pipefail
 
-# 中文注释：这个脚本走“单卡全自动”流程：
+# 中文注释：这个脚本只负责“把已经准备好的内核和 rootfs 写入 SD 卡”。
+# 使用前请先由用户自己完成编译，至少保证下面两个文件已经存在：
+# 1. `kernel-rv-vf2`
+# 2. `arceos/alpine-linux-riscv64-ext4fs.img`
+#
+# 推荐先手工执行：
+#   make docker
+#   # 容器内
+#   make rv_vf2_build
+#
+# 然后再执行本脚本完成烧卡。本脚本会：
 # 1. 检测 VF2 的整张 SD 卡；
-# 2. 用 docker 执行 `make rv_vf2_build LOG=info`；
-# 3. 自动把整张卡重分区成：
-#    - p1: FAT32，给 U-Boot 放内核
-#    - p2: rootfs 分区，直接写入 extra_rv.img
-# 4. 最后自动 eject 整张卡。
+# 2. 自动把整张卡重分区成：
+#    - p1: FAT32，给 U-Boot 放内核; 此处是kernel-rv-vf2 和 code_riscv64-starfive-vf2.bin (这个可以先不管)
+#    - p2: rootfs 分区，直接写入 xxx.img，本例是 arceos/alpine-linux-riscv64-ext4fs.img
+# 3. 最后自动 eject 整张卡。
 
 ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
-DOCKER_IMAGE="${DOCKER_IMAGE:-zhouzhouyi/os-contest:20260510}"
 VF2_SD_LABEL="${VF2_SD_LABEL:-VF2BOOT}"
 VF2_ROOTFS_LABEL="${VF2_ROOTFS_LABEL:-ROOTFS}"
 VF2_BOOT_SIZE="${VF2_BOOT_SIZE:-512M}"
-LOG_LEVEL="${LOG:-info}"
+LOG_LEVEL="${LOG:-warn}"
 
 KERNEL_FILE="${ROOT_DIR}/kernel-rv-vf2"
 RAW_BIN_FILE="${ROOT_DIR}/code_riscv64-starfive-vf2.bin"
@@ -66,7 +74,6 @@ force_unmount_whole_disk() {
     return 1
 }
 
-need_cmd docker
 need_cmd diskutil
 need_cmd sudo
 
@@ -151,18 +158,13 @@ ROOTFS_PARTITION="${WHOLE_DISK}s2"
 RAW_ROOTFS_PARTITION="/dev/r$(basename "${ROOTFS_PARTITION}")"
 
 echo "使用 SD 卡整盘: ${WHOLE_DISK}"
-echo "开始通过 docker 编译 rv_vf2_build (LOG=${LOG_LEVEL}) ..."
-
-# docker run --rm \
-#     --platform linux/amd64 \
-#     -v "${ROOT_DIR}:/code" \
-#     -w /code \
-#     --privileged \
-#     "${DOCKER_IMAGE}" \
-#     bash -lc "export PATH=/code/bin:\$PATH; make rv_vf2_build LOG=${LOG_LEVEL}"
+echo "本脚本不负责编译，请先确认内核和 rootfs 已经准备好。"
+echo "期望内核产物: ${KERNEL_FILE}"
+echo "期望 rootfs 镜像: ${ROOTFS_IMG}"
 
 if [ ! -f "${KERNEL_FILE}" ]; then
-    echo "编译完成后未找到产物: ${KERNEL_FILE}"
+    echo "未找到内核产物: ${KERNEL_FILE}"
+    echo "请先手工执行 make rv_vf2_build LOG=${LOG_LEVEL}，再重新运行本脚本。"
     exit 1
 fi
 

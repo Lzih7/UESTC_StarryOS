@@ -144,6 +144,9 @@ pub fn sys_waitpid(pid: i32, exit_code_ptr: UserPtr<i32>, options: u32) -> Linux
                     || (options.contains(WaitOptions::WUNTRACED)
                         && take_waitable_stopped_child(&children, false).is_some())
             });
+            if current().exit_pending() {
+                return Err(LinuxError::EINTR);
+            }
             #[cfg(target_arch = "riscv64")]
             warn!(
                 "[WAIT4_WAKE] parent={} child={:?} zombie={}",

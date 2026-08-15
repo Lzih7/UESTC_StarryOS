@@ -405,6 +405,9 @@ pub fn sys_clone(
         parent_data
             .vfork_wq
             .wait_until(|| parent_data.vfork_done.load(Ordering::Acquire));
+        if curr.exit_pending() {
+            return Err(LinuxError::EINTR);
+        }
         // 复位标志位，便于父进程后续再次 vfork。
         parent_data.vfork_done.store(false, Ordering::Release);
     }
