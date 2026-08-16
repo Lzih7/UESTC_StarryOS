@@ -493,21 +493,21 @@ if [[ -n "$LTP_CASES" ]]; then
     exit 0
 fi
 
-# echo "=== mem before LTP ==="
-# cat /proc/meminfo2 2>/dev/null || true
+echo "=== mem before LTP ==="
+cat /proc/meminfo2 2>/dev/null || true
 
 
-# cd /musl
-# run_ltp musl
+cd /musl
+run_ltp musl
 
-# echo "=== mem after ltp-musl ==="
-# cat /proc/meminfo2 2>/dev/null || true
+echo "=== mem after ltp-musl ==="
+cat /proc/meminfo2 2>/dev/null || true
 
-# cd /glibc
-# run_ltp glibc
+cd /glibc
+run_ltp glibc
 
 
-# echo "=== mem after LTP ==="
-# cat /proc/meminfo2 2>/dev/null || true
+echo "=== mem after LTP ==="
+cat /proc/meminfo2 2>/dev/null || true
 
 run_other_tests
