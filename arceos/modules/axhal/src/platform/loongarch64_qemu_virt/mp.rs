@@ -17,14 +17,13 @@ const RANGE_FULL_FLUSH_THRESHOLD_PAGES: usize = 32;
 const LA_SHOOTDOWN_SLOW_NS: u64 = 500_000_000;
 const LA_SHOOTDOWN_STALL_NS: u64 = 3_000_000_000;
 const LA_SHOOTDOWN_LOG_INTERVAL_NS: u64 = 2_000_000_000;
-/// LA TLB shootdown 最大等待时间，与 RV 保持一致。
-/// 超时后强制放弃，避免某个 CPU 关中断导致全系统死锁。
-const LA_SHOOTDOWN_MAX_WAIT_NS: u64 = 50_000_000;
-/// 10ms 后重发一次 IPI（非阻塞）
+/// 10ms 后重发一次 IPI（非阻塞）。TLB shootdown 是正确性屏障，重发只能
+/// 用来降低丢失/合并 IPI 带来的延迟，不能作为超时后跳过远端刷新的依据。
 const LA_SHOOTDOWN_FALLBACK_NS: u64 = 10_000_000;
-// Diagnostic switch for LA-only bisection. Keep it disabled by default because
-// forcing a global flush on every shootdown changes workload behavior enough to
-// hide or create unrelated regressions (for example cagent timing).
+// LA-only correctness fallback: page-selective invtlb 0x05 still permits
+// BuildStorm memory corruption under SMP. Keep the generation/ACK protocol,
+// but invalidate the complete local TLB on every participating CPU until the
+// exact LoongArch page invalidation semantics are proven safe for all entries.
 const DIAG_FORCE_FULL_TLB_SHOOTDOWN: bool = true;
 
 pub static mut SMP_BOOT_STACK_TOP: usize = 0;
@@ -33,6 +32,9 @@ pub static mut SMP_BOOT_STACK_TOP: usize = 0;
 // 用 CPU id 而非 bool，防止卡死的 CPU 误释放其他 CPU 持有的锁。
 static TLB_IPI_LOCK: AtomicUsize = AtomicUsize::new(0);
 static TLB_IPI_ACK_MASK: AtomicUsize = AtomicUsize::new(0);
+// 每个 CPU 最后完成的请求序号。ACK 必须和当前请求序号匹配，不能仅依赖
+// 一个可被迟到 IPI 污染的 bit mask。
+static TLB_IPI_ACK_SEQ: [AtomicU64; SMP] = [const { AtomicU64::new(0) }; SMP];
 static TLB_IPI_HANDLER_INIT: AtomicBool = AtomicBool::new(false);
 static TLB_SHOOTDOWN_OP: AtomicUsize = AtomicUsize::new(TLB_OP_FULL);
 static TLB_SHOOTDOWN_START: AtomicUsize = AtomicUsize::new(0);
@@ -191,11 +193,14 @@ fn handle_tlb_ipi() {
         return;
     }
     ipi_clear(ACTION_TLB_SHOOTDOWN);
+    let seq = LA_SHOOTDOWN_SEQ.load(Ordering::Acquire);
     let op = TLB_SHOOTDOWN_OP.load(Ordering::SeqCst);
     let start = TLB_SHOOTDOWN_START.load(Ordering::SeqCst);
     let size = TLB_SHOOTDOWN_SIZE.load(Ordering::SeqCst);
     do_local_tlb_shootdown(op, start, size);
-    TLB_IPI_ACK_MASK.fetch_or(1usize << crate::cpu::this_cpu_id(), Ordering::SeqCst);
+    let cpu_id = crate::cpu::this_cpu_id();
+    TLB_IPI_ACK_SEQ[cpu_id].store(seq, Ordering::Release);
+    TLB_IPI_ACK_MASK.fetch_or(1usize << cpu_id, Ordering::SeqCst);
 }
 
 pub fn init_tlb_shootdown_ipi() {
@@ -215,8 +220,7 @@ pub fn init_tlb_shootdown_ipi() {
     }
 }
 
-/// 返回 `true` 表示成功完成（锁获取 + ACK 收齐），
-/// `false` 表示因锁超时跳过（调用方不应调用 finish_tlb_shootdown）。
+/// 返回 `true` 表示成功完成（锁获取 + ACK 收齐）。
 fn dispatch_tlb_shootdown(op: usize, start: usize, size: usize) -> bool {
     if SMP <= 1 {
         do_local_tlb_shootdown(op, start, size);
@@ -224,30 +228,11 @@ fn dispatch_tlb_shootdown(op: usize, start: usize, size: usize) -> bool {
     }
     let self_cpu = crate::cpu::this_cpu_id();
 
-    // 检查前一次 shootdown 是否卡死（ACTIVE 超过最大等待时间）。
-    // 如果卡死，强制清除锁和状态，避免本 CPU 也被永久阻塞。
-    if LA_SHOOTDOWN_ACTIVE.load(Ordering::Acquire) {
-        let prev_start = LA_SHOOTDOWN_START_NS.load(Ordering::Acquire);
-        let prev_elapsed = monotonic_time_nanos().saturating_sub(prev_start);
-        if prev_elapsed >= LA_SHOOTDOWN_MAX_WAIT_NS {
-            axlog::warn!(
-                "[LA_SHOOTDOWN_FORCE_RESET] cpu={} detected stuck shootdown seq={} owner_cpu={} elapsed={}ms - forcing lock release",
-                self_cpu,
-                LA_SHOOTDOWN_SEQ.load(Ordering::Relaxed),
-                LA_SHOOTDOWN_CPU.load(Ordering::Relaxed),
-                prev_elapsed / 1_000_000
-            );
-            LA_SHOOTDOWN_ACTIVE.store(false, Ordering::Release);
-            TLB_IPI_LOCK.store(0, Ordering::Release);
-        }
-    }
-
     // Callers can reach here while already holding an address-space lock with
     // IRQs disabled. If another CPU is waiting for our shootdown ACK, draining
     // the pending IPI inline avoids an AB-BA deadlock on the global shootdown
     // lock.
     let lock_holder = self_cpu + 1;
-    let lock_start_ns = monotonic_time_nanos();
     while TLB_IPI_LOCK
         .compare_exchange(0, lock_holder, Ordering::Acquire, Ordering::Relaxed)
         .is_err()
@@ -255,20 +240,9 @@ fn dispatch_tlb_shootdown(op: usize, start: usize, size: usize) -> bool {
         if ipi_read_status() & ACTION_TLB_SHOOTDOWN != 0 {
             handle_tlb_ipi();
         }
-        // 锁获取超时：锁持有者可能已卡死。做本地 flush 并返回，
-        // 放弃本次远程 shootdown。stale TLB 条目由后续 page fault 兜底。
-        let lock_waited = monotonic_time_nanos().saturating_sub(lock_start_ns);
-        if lock_waited >= LA_SHOOTDOWN_MAX_WAIT_NS {
-            axlog::warn!(
-                "[LA_SHOOTDOWN_LOCK_TIMEOUT] cpu={} kind={} start={:#x} waited={}ms - skipping remote shootdown",
-                self_cpu,
-                shootdown_kind_name(op),
-                start,
-                lock_waited / 1_000_000
-            );
-            do_local_tlb_shootdown(op, start, size);
-            return false; // 没有获取锁，不调用 finish
-        }
+        // 不允许超时后只刷本核继续运行：旧 TLB 映射仍然命中时不会触发
+        // page fault，可能访问已经释放并复用的物理页。等待期间主动处理本核
+        // shootdown IPI，打破两个 CPU 同时发起 shootdown 的锁依赖。
         spin_loop();
     }
 
@@ -279,14 +253,27 @@ fn dispatch_tlb_shootdown(op: usize, start: usize, size: usize) -> bool {
     TLB_SHOOTDOWN_OP.store(op, Ordering::SeqCst);
     TLB_SHOOTDOWN_START.store(start, Ordering::SeqCst);
     TLB_SHOOTDOWN_SIZE.store(size, Ordering::SeqCst);
-    fence(Ordering::SeqCst);
-    send_tlb_ipi_to_mask(target_mask);
+    // Publish the PTE update and this request's payload before any remote CPU
+    // is allowed to invalidate and acknowledge it.  In particular, the local
+    // flush contains the architectural `dbar 0`; it must happen before the IPI
+    // MMIO write.  Sending the IPI first lets a remote CPU complete invtlb
+    // before the page-table store is globally visible, then refill the stale
+    // PTE after acknowledging the request.
+    fence(Ordering::Release);
     do_local_tlb_shootdown(op, start, size);
+    send_tlb_ipi_to_mask(target_mask);
     let mut spins = 0usize;
     let wait_start_ns = monotonic_time_nanos();
     let mut fallback_resend_done = false;
     loop {
-        let acked = TLB_IPI_ACK_MASK.load(Ordering::SeqCst);
+        let mut acked = 0usize;
+        for cpu_id in 0..SMP {
+            if cpu_id != self_cpu
+                && TLB_IPI_ACK_SEQ[cpu_id].load(Ordering::Acquire) == seq
+            {
+                acked |= 1usize << cpu_id;
+            }
+        }
         if acked == target_mask {
             break;
         }
@@ -303,20 +290,6 @@ fn dispatch_tlb_shootdown(op: usize, start: usize, size: usize) -> bool {
         }
         let waited_ns = monotonic_time_nanos().saturating_sub(wait_start_ns);
 
-        // 超过最大等待时间：强制放弃，避免因某个 CPU 关中断死锁导致全系统挂起。
-        if waited_ns >= LA_SHOOTDOWN_MAX_WAIT_NS {
-            axlog::warn!(
-                "[LA_SHOOTDOWN_TIMEOUT] cpu={} kind={} start={:#x} size={:#x} pending_mask={:#x} waited={}ms - forcing release",
-                self_cpu,
-                shootdown_kind_name(op),
-                start,
-                size,
-                pending,
-                waited_ns / 1_000_000
-            );
-            break;
-        }
-
         // 10ms 后重发一次 IPI（非阻塞）
         if !fallback_resend_done && waited_ns >= LA_SHOOTDOWN_FALLBACK_NS && pending != 0 {
             send_tlb_ipi_to_mask(pending);
@@ -325,11 +298,13 @@ fn dispatch_tlb_shootdown(op: usize, start: usize, size: usize) -> bool {
         spin_loop();
     }
 
-    // 只释放自己持有的锁，防止误清其他 CPU 的锁
-    if TLB_IPI_LOCK.load(Ordering::Relaxed) == lock_holder {
-        TLB_IPI_LOCK.store(0, Ordering::Release);
-    }
+    // 请求只有在所有目标 CPU 完成本代刷新后才结束，因此不存在迟到 ACK
+    // 跨代污染，也不允许其他 CPU 强制释放 owner 的锁。
+    debug_assert_eq!(TLB_IPI_LOCK.load(Ordering::Relaxed), lock_holder);
     finish_tlb_shootdown(seq, start_ns, cpu, op, start, size);
+    // Clear the diagnostic active state while this request still owns the
+    // serialization lock, so the next request cannot be reported as overlap.
+    TLB_IPI_LOCK.store(0, Ordering::Release);
     true
 }
 

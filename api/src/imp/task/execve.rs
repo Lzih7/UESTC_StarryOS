@@ -152,7 +152,12 @@ pub fn sys_execve(
             }
             Err(e) => return Err(e),
         }
-    }?;
+    }
+    .map_err(|err| {
+        #[cfg(target_arch = "loongarch64")]
+        warn!("[LA_EXEC_FAIL] stage=resolve_or_metadata path='{}' err={:?}", path, err);
+        err
+    })?;
     check_exec_permission(
         metadata.mode,
         metadata.uid,

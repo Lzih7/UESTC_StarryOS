@@ -72,32 +72,6 @@ shasum -a 256 tftpboot/kernel-la-2k.uImage
 每次修改内核后重新执行 `make la_2k_build LOG=warn`。TFTP 服务不需要重启。
 
 ## 3. 下载 rootfs
-
-rootfs 必须是 LoongArch64 的裸 ext4 镜像，不能使用 RISC-V 镜像。
-
-如果提供的是 `.img.xz` 网络地址：
-
-```bash
-# 在项目根目录执行
-curl -L '<ROOTFS_URL>' -o /tmp/alpine-loongarch64-rootfs.img.xz
-xz -dk /tmp/alpine-loongarch64-rootfs.img.xz
-```
-
-得到：
-
-```text
-/tmp/alpine-loongarch64-rootfs.img
-```
-
-检查镜像：
-
-```bash
-file /tmp/alpine-loongarch64-rootfs.img
-shasum -a 256 /tmp/alpine-loongarch64-rootfs.img
-```
-
-`file` 应显示 `ext4 filesystem`。
-
 如果仓库中已经存在默认镜像，可直接使用：
 
 ```text
@@ -105,14 +79,6 @@ arceos/alpine-linux-loongarch64-ext4fs.img
 ```
 
 ## 4. 生成 rootfs 的 TFTP 烧写文件
-
-使用网络下载的镜像：
-
-```bash
-ROOTFS_SOURCE=/tmp/alpine-loongarch64-rootfs.img \
-ROOTFS_SHA256='<可选的 SHA256>' \
-./la_2k1000_2_ssd.sh
-```
 
 使用仓库中的默认镜像：
 

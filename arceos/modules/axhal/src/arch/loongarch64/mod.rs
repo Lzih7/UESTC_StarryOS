@@ -246,7 +246,7 @@ pub fn user_elf_segment_uses_filecache(flags: MappingFlags) -> bool {
     // rustc/ld.so crashes under SMP. Keep RO data shared, but fall back to the
     // private copy path for RX segments until the executable lazy-map path is
     // proven stable.
-    !flags.contains(MappingFlags::EXECUTE)
+    !flags.intersects(MappingFlags::EXECUTE | MappingFlags::WRITE)
 }
 
 /// Initializes CPU states on the current CPU.

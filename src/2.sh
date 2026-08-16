@@ -30,7 +30,7 @@ case "$ARCH" in
         # LA 12 核下 Cargo 同时运行多个 rustc 会概率触发内存损坏，表现为
         # rustc ADE/PF 或内部索引异常。现场连续验证 jobs=1 稳定通过；
         # 仅限制 Cargo 的并行编译单元，不关闭单个 rustc 自身的工作线程。
-        export CARGO_BUILD_JOBS=1
+        CARGO_BUILD_JOBS=8
         ;;
     *)
         echo "FATAL: unsupported ARCH '$ARCH' (only riscv64/loongarch64)"

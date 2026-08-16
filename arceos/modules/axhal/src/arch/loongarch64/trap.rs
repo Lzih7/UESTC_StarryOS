@@ -192,7 +192,15 @@ fn handle_page_fault(tf: &TrapFrame, mut access_flags: MappingFlags, is_user: bo
     if is_user {
         access_flags |= MappingFlags::USER;
     }
-    let vaddr = va!(badv::read().raw());
+    // For LoongArch instruction-fetch faults, ERA is the architectural fault
+    // address. BADV is not guaranteed to be refreshed and can retain an
+    // unrelated earlier data-fault address. Using stale BADV here made us kill
+    // a valid rustc thread while its actual code page was demand-paged.
+    let vaddr = if access_flags.contains(MappingFlags::EXECUTE) {
+        va!(tf.era)
+    } else {
+        va!(badv::read().raw())
+    };
     // 低地址 fault 打印完整寄存器帮助定位
     if is_user && vaddr.as_usize() < 0x10000 {
         axlog::debug!(
@@ -289,6 +297,38 @@ fn loongarch64_trap_handler(tf: &mut TrapFrame, from_user: bool) {
                 axlog::warn!(
                     "[ADE] era={:#x} badv={:#x} ra={:#x} sp={:#x} (user) -> SIGSEGV",
                     tf.era, badv, tf.regs.ra, tf.regs.sp
+                );
+                axlog::warn!(
+                    "[ADE_GPR] tp={:#x} r21={:#x} fp={:#x}\n  a0={:#x} a1={:#x} a2={:#x} a3={:#x} a4={:#x} a5={:#x} a6={:#x} a7={:#x}\n  t0={:#x} t1={:#x} t2={:#x} t3={:#x} t4={:#x} t5={:#x} t6={:#x} t7={:#x} t8={:#x}\n  s0={:#x} s1={:#x} s2={:#x} s3={:#x} s4={:#x} s5={:#x} s6={:#x} s7={:#x} s8={:#x}",
+                    tf.regs.tp,
+                    tf.regs.u0,
+                    tf.regs.fp,
+                    tf.regs.a0,
+                    tf.regs.a1,
+                    tf.regs.a2,
+                    tf.regs.a3,
+                    tf.regs.a4,
+                    tf.regs.a5,
+                    tf.regs.a6,
+                    tf.regs.a7,
+                    tf.regs.t0,
+                    tf.regs.t1,
+                    tf.regs.t2,
+                    tf.regs.t3,
+                    tf.regs.t4,
+                    tf.regs.t5,
+                    tf.regs.t6,
+                    tf.regs.t7,
+                    tf.regs.t8,
+                    tf.regs.s0,
+                    tf.regs.s1,
+                    tf.regs.s2,
+                    tf.regs.s3,
+                    tf.regs.s4,
+                    tf.regs.s5,
+                    tf.regs.s6,
+                    tf.regs.s7,
+                    tf.regs.s8,
                 );
                 handle_trap!(ADDRESS_ERROR, badv, VirtAddr::from(tf.era), from_user);
             } else {
