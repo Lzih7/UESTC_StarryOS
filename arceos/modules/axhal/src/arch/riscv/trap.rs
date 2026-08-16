@@ -6,6 +6,9 @@ use riscv::register::{scause, stval};
 
 use super::TrapFrame;
 
+#[cfg(all(feature = "smp", platform_family = "riscv64-qemu-virt"))]
+const RV_CPU_SAMPLING_ENABLED: bool = false;
+
 core::arch::global_asm!(
     include_asm_macros!(),
     include_str!("trap.S"),
@@ -75,6 +78,13 @@ fn riscv_trap_handler(tf: &mut TrapFrame, from_user: bool) {
             }
             Trap::Exception(E::Breakpoint) => handle_breakpoint(&mut tf.sepc),
             Trap::Interrupt(_) => {
+                #[cfg(all(feature = "smp", platform_family = "riscv64-qemu-virt"))]
+                if RV_CPU_SAMPLING_ENABLED
+                    && scause.bits()
+                        == (1usize << (usize::BITS - 1)) | I::SupervisorTimer as usize
+                {
+                    crate::mp::record_timer_sample(tf.sepc, from_user);
+                }
                 handle_trap!(IRQ, scause.bits());
             }
             _ => {

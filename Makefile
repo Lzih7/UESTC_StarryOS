@@ -20,9 +20,9 @@ else ifeq ($(RUN_TYPE),2)
 	LA_MEM ?= 36G
 else ifeq ($(RUN_TYPE),3)
 	RV_SMP ?= 1
-	RV_MEM ?= 8G
+	RV_MEM ?= 1G
 	LA_SMP ?= 1
-	LA_MEM ?= 8G
+	LA_MEM ?= 1G
 endif
 
 CASES ?=

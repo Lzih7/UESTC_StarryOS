@@ -7,6 +7,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 
 RUN_TYPE="${RUN_TYPE:-2}"
 CMD="${1:-all}"   # build | run | all（默认 all = build + run）
+QEMU_BUILD_DIR="${QEMU_BUILD_DIR:-/Users/liubin/tool/qemu-10.0.2/build}"
 
 # ─── 架构选择 ─────────────────────────────
 ARCH="${ARCH:-riscv64}"
@@ -20,14 +21,14 @@ case "$ARCH" in
         BIN_SUFFIX="_riscv64-qemu-virt.bin"
         BUILD_TARGET="rv_build"
         QEMU_ARGS="BUS=mmio"
-        LOCAL_QEMU="/Users/liubin/tool/qemu-10.0.2/build/qemu-system-riscv64-unsigned"
+        LOCAL_QEMU="${LOCAL_QEMU_RISCV64:-$QEMU_BUILD_DIR/qemu-system-riscv64-unsigned}"
         QEMU_FALLBACK="qemu-system-riscv64"
         ;;
     loongarch64)
         BIN_SUFFIX="_loongarch64-qemu-virt.bin"
         BUILD_TARGET="la_build"
         QEMU_ARGS=""
-        LOCAL_QEMU="/Users/liubin/tool/qemu-10.0.2/build/qemu-system-loongarch64-unsigned"
+        LOCAL_QEMU="${LOCAL_QEMU_LOONGARCH64:-$QEMU_BUILD_DIR/qemu-system-loongarch64-unsigned}"
         QEMU_FALLBACK="qemu-system-loongarch64"
         ;;
     *)
@@ -87,10 +88,10 @@ cmd_run() {
     case "$ARCH:$RUN_TYPE" in
         riscv64:1)      SMP="${SMP:-1}";  MEM="${MEM:-1G}";  DISK_IMG_DEFAULT="arceos/sdcard-rv.img" ;;
         riscv64:2)      SMP="${SMP:-8}";  MEM="${MEM:-16G}"; DISK_IMG_DEFAULT="arceos/sdcard-rv-pub.img" ;;
-        riscv64:3)      SMP="${SMP:-8}";  MEM="${MEM:-16G}"; DISK_IMG_DEFAULT="arceos/alpine-linux-riscv64-ext4fs.img" ;;
+        riscv64:3)      SMP="${SMP:-1}";  MEM="${MEM:-1G}"; DISK_IMG_DEFAULT="arceos/alpine-linux-riscv64-ext4fs.img" ;;
         loongarch64:1)  SMP="${SMP:-1}";  MEM="${MEM:-1G}";  DISK_IMG_DEFAULT="arceos/sdcard-la.img" ;;
         loongarch64:2)  SMP="${SMP:-12}"; MEM="${MEM:-36G}"; DISK_IMG_DEFAULT="arceos/sdcard-la-pub.img" ;;
-        loongarch64:3)  SMP="${SMP:-12}"; MEM="${MEM:-36G}"; DISK_IMG_DEFAULT="arceos/alpine-linux-loongarch64-ext4fs.img" ;;
+        loongarch64:3)  SMP="${SMP:-1}";  MEM="${MEM:-1G}"; DISK_IMG_DEFAULT="arceos/alpine-linux-loongarch64-ext4fs.img" ;;
         *) echo "错误: 不支持的 ARCH/RUN_TYPE 组合: $ARCH / $RUN_TYPE"; exit 1 ;;
     esac
     HOSTFWD="${HOSTFWD:-5555}"
