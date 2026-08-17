@@ -7,6 +7,8 @@ use axfs_ng::FS_CONTEXT;
 use axfs_ng_vfs::NodePermission;
 use axhal::arch::TrapFrame;
 use axtask::{current, yield_now};
+#[cfg(target_arch = "loongarch64")]
+use axsync::Mutex;
 use starry_core::{
     mm::{copy_from_kernel, load_user_app, map_trampoline, new_user_aspace_empty},
     task::{StarryTaskExt, ThreadData},
@@ -16,6 +18,14 @@ use crate::{
     file::{FD_CLOEXEC_TABLE, close_file_like},
     ptr::{UserConstPtr, nullable},
 };
+
+// LoongArch 的地址空间发布、全核 TLB shootdown 和旧页表回收必须作为一个
+// 完整事务串行执行。BuildStorm 的并发 posix_spawn 会让多个 rustc 同时进入
+// exec；服务器日志中从某个时刻起所有进程都停在 [EXEC] 而没有 [EXEC_OK]，
+// Cargo 主线程则永久等待子进程。这里只限制 exec 镜像装载/替换，rustc 成功
+// 启动后的编译仍可并行；RISC-V 不编译也不经过这个门闩。
+#[cfg(target_arch = "loongarch64")]
+static LA_EXEC_GATE: Mutex<()> = Mutex::new(());
 
 fn check_exec_permission(mode: NodePermission, uid: u32, gid: u32, euid: u32, egid: u32) -> LinuxResult<()> {
     let mode_bits = mode.bits();
@@ -84,6 +94,9 @@ pub fn sys_execve(
         ext.thread.process().pid(),
         path
     );
+
+    #[cfg(target_arch = "loongarch64")]
+    let _la_exec_guard = LA_EXEC_GATE.lock();
 
     if ext.thread.process().threads().len() > 1 {
         let process = ext.thread.process().clone();
@@ -263,6 +276,11 @@ pub fn sys_execve(
             path, entry_point.as_usize(), user_stack_base.as_usize(), _tp
         );
     }
+
+    // 新镜像和页表已经发布完成，后续节流及 vfork 通知不属于 exec 事务，
+    // 不要占着 LA 门闩主动让出 CPU。
+    #[cfg(target_arch = "loongarch64")]
+    drop(_la_exec_guard);
 
     // 中文注释：诊断性节流，在成功切到新镜像后先主动让出一次 CPU，
     // 把密集 posix_spawn/exec 尖峰摊平，便于判断 cagent 是否主要受时序影响。
