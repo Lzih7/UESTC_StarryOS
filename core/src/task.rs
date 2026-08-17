@@ -291,11 +291,11 @@ pub struct ProcessData {
 
     /// The child exit wait queue
     pub child_exit_wq: WaitQueue,
-    /// `vfork()` / `clone(CLONE_VFORK)` 父进程阻塞在此队列上，
-    /// 等待子进程 `execve()` 或 `_exit()` 唤醒。
+    /// `vfork()` / `clone(CLONE_VFORK)` 的逐子进程完成队列。
+    /// 创建该子进程的父线程阻塞在这里，等待其 `execve()` 或 `_exit()`。
     pub vfork_wq: WaitQueue,
-    /// `vfork_wq` 的伴随标志：子进程 `execve()`/`_exit()` 时置位，
-    /// 父进程用 `wait_until(|| vfork_done)` 避免丢失唤醒的竞态。
+    /// `vfork_wq` 的伴随标志；状态属于这个子进程，不能由父进程下的
+    /// 多个并发 vfork 共享。
     pub vfork_done: AtomicBool,
     /// 当前进程是否由 `vfork()` / `clone(CLONE_VFORK)` 创建。
     pub is_vfork_child: bool,
@@ -345,6 +345,8 @@ pub struct ProcessData {
     /// CPU pin：>=0 时进程及子线程只在该 CPU 上运行。
     /// init 脚本通过 `STARRY_PIN_CPU=N` 环境变量控制。
     pub cpu_pin: AtomicI32,
+    /// exit_group 发起者保存进程退出状态。`i32::MIN` 表示尚未开始组退出。
+    pub group_exit_code: AtomicI32,
 }
 
 static CORE_PATTERN: RwLock<String> = RwLock::new(String::new());
@@ -400,6 +402,7 @@ impl ProcessData {
             madvise_dodump_ranges: RwLock::new(Vec::new()),
             wipe_on_fork_ranges: RwLock::new(Vec::new()),
             cpu_pin: AtomicI32::new(-1),
+            group_exit_code: AtomicI32::new(i32::MIN),
         }
     }
 

@@ -14,8 +14,11 @@ family = "loongarch64-ls2k1000"
 # 2K1000 DDR bank 0 starts at 0x0020_0000 (fragmented across 3 banks).
 phys-memory-base = 0x0020_0000        # uint
 # Size of the whole physical memory.
-# Bank0 110M + Bank1 112M = 222M (use safe value; actual from PMON boot log).
-phys-memory-size = 0x0DE0_0000        # uint
+# Only Bank0 is contiguous with phys-memory-base. Bank1 starts at 0x0800_0000,
+# after a 16 MiB hole, and must not be folded into the default free region.
+# Use Bank0 only until the allocator accepts multiple free RAM banks.
+# Address interval: [0x0020_0000, 0x0700_0000).
+phys-memory-size = 0x06E0_0000        # uint
 # Base physical address of the kernel image.
 # PMON loads the kernel to DDR start.
 kernel-base-paddr = 0x0020_0000       # uint
@@ -40,10 +43,10 @@ kernel-aspace-size = "0x0000_ffff_ffff_f000"    # uint
 [devices]
 # MMIO regions with format (`base_paddr`, `size`).
 mmio-regions = [
-    [0x1FE0_0000, 0x0000_1000],        # LIOINTC + GPIO + CLK
+    [0x1FE0_0000, 0x0000_2000],        # includes LIOINTC @ 0x1FE0_1400/1440
     [0x1FE2_0000, 0x0000_1000],        # UART0
-    [0x1FE2_4000, 0x0000_0200],        # HPET
-    [0x1FE2_7000, 0x0000_0100],        # PMC (poweroff/reboot)
+    [0x1FE2_4000, 0x0000_1000],        # HPET (page-aligned mapping)
+    [0x1FE2_7000, 0x0000_1000],        # PMC + RTC @ 0x1FE27800 share one page
     [0x1A00_0000, 0x0000_1000],        # PCI config space
     [0x2000_0000, 0x1000_0000],        # PCI MMIO
     [0x4000_0000, 0x4000_0000],        # PCI memory window

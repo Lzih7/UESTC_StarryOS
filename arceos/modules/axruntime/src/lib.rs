@@ -87,6 +87,13 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 static INITED_CPUS: AtomicUsize = AtomicUsize::new(0);
 
+macro_rules! early_debug_marker {
+    ($byte:expr) => {
+        #[cfg(target_arch = "loongarch64")]
+        axhal::early_debug_marker($byte);
+    };
+}
+
 fn is_init_ok() -> bool {
     INITED_CPUS.load(Ordering::Acquire) == axconfig::SMP
 }
@@ -120,15 +127,44 @@ pub extern "C" fn rust_main(cpu_id: usize, dtb: usize) -> ! {
         axconfig::SMP,
     );
     #[cfg(feature = "rtc")]
-    ax_println!(
-        "Boot at {}\n",
-        chrono::DateTime::from_timestamp_nanos(axhal::time::wall_time_nanos() as _),
-    );
+    {
+        early_debug_marker!(b'W');
+        #[cfg(target_arch = "loongarch64")]
+        if axconfig::PLATFORM == "loongarch64-ls2k1000" {
+            // Decimal integer/DateTime formatting currently does not return on
+            // LA264. Do not let a cosmetic boot timestamp block initialization.
+            ax_println!("Boot clock initialized\n");
+        } else {
+            ax_println!(
+                "Boot at {}\n",
+                chrono::DateTime::from_timestamp_nanos(axhal::time::wall_time_nanos() as _),
+            );
+        }
+        #[cfg(target_arch = "riscv64")]
+        ax_println!(
+            "Boot at {}\n",
+            chrono::DateTime::from_timestamp_nanos(axhal::time::wall_time_nanos() as _),
+        );
+        early_debug_marker!(b'X');
+    }
 
+    early_debug_marker!(b'K');
     axlog::init();
+    early_debug_marker!(b'L');
+    #[cfg(target_arch = "loongarch64")]
+    if axconfig::PLATFORM == "loongarch64-ls2k1000" {
+        // axlog prefixes contain decimal timestamps and hit the same LA264
+        // formatter issue. Early markers remain available during bring-up.
+        axlog::set_max_level("off");
+    } else {
+        axlog::set_max_level(option_env!("AX_LOG").unwrap_or(""));
+    }
+    #[cfg(target_arch = "riscv64")]
     axlog::set_max_level(option_env!("AX_LOG").unwrap_or("")); // no effect if set `log-level-*` features
+    early_debug_marker!(b'M');
     info!("Logging is enabled.");
     info!("Primary CPU {} started, dtb = {:#x}.", cpu_id, dtb);
+    early_debug_marker!(b'N');
 
     info!("Found physcial memory regions:");
     for r in axhal::mem::memory_regions() {
@@ -140,26 +176,33 @@ pub extern "C" fn rust_main(cpu_id: usize, dtb: usize) -> ! {
             r.flags
         );
     }
+    early_debug_marker!(b'O');
 
     #[cfg(feature = "alloc")]
     init_allocator();
+    early_debug_marker!(b'P');
 
     #[cfg(feature = "paging")]
     axmm::init_memory_management();
+    early_debug_marker!(b'Q');
 
     info!("Initialize platform devices...");
     axhal::platform_init();
+    early_debug_marker!(b'R');
 
     #[cfg(feature = "multitask")]
     axtask::init_scheduler();
+    early_debug_marker!(b'S');
 
     #[cfg(any(feature = "fs", feature = "net", feature = "display"))]
     {
         #[allow(unused_variables)]
         let mut all_devices = axdriver::init_drivers();
+        early_debug_marker!(b't');
 
         #[cfg(feature = "fs")]
         {
+            early_debug_marker!(b'u');
             axfs_ng::ROOT_FS_CONTEXT.call_once(|| {
                 use axdriver::prelude::*;
 
@@ -169,25 +212,46 @@ pub extern "C" fn rust_main(cpu_id: usize, dtb: usize) -> ! {
                     .expect("No block device found!");
                 info!("Block device: {}", dev.device_name());
                 let fs = axfs_ng::fs::new_default(dev).expect("Failed to initialize filesystem");
+                early_debug_marker!(b'v');
                 let mount = axfs_ng_vfs::Mountpoint::new_root(&fs);
                 axfs_ng::FsContext::new(mount.root_location())
             });
+            early_debug_marker!(b'w');
         }
 
-        #[cfg(feature = "net")]
+        #[cfg(target_arch = "loongarch64")]
+        if axhal::IS_LS2K1000 {
+            // The root block device has already moved into ROOT_FS_CONTEXT.
+            // Keep the empty container alive and skip axnet: 2K1000 currently
+            // has no in-kernel GMAC driver.
+            early_debug_marker!(b'z');
+            #[cfg(feature = "net")]
+            axnet::init_loopback_only();
+            core::mem::forget(all_devices);
+        } else {
+            #[cfg(feature = "net")]
+            axnet::init_network(all_devices.net);
+            #[cfg(feature = "display")]
+            axdisplay::init_display(all_devices.display);
+        }
+
+        #[cfg(not(target_arch = "loongarch64"))]
         {
-            // 中文注释：VF2 当前没有接入可用 NIC。为了不影响 QEMU 的 rv/la
-            // 网络路径，只在 VF2 且确实没有探测到网卡时跳过 axnet 初始化。
-            if axconfig::PLATFORM == "riscv64-starfive-vf2" && all_devices.net.is_empty() {
-                info!("Skip network subsystem initialization on VF2: no NIC device found");
-            } else {
-                axnet::init_network(all_devices.net);
+            #[cfg(feature = "net")]
+            {
+                // VF2 currently has no usable NIC. Preserve the QEMU network
+                // path and skip initialization only when VF2 probed no NIC.
+                if axconfig::PLATFORM == "riscv64-starfive-vf2" && all_devices.net.is_empty() {
+                    info!("Skip network subsystem initialization on VF2: no NIC device found");
+                } else {
+                    axnet::init_network(all_devices.net);
+                }
             }
+            #[cfg(feature = "display")]
+            axdisplay::init_display(all_devices.display);
         }
-
-        #[cfg(feature = "display")]
-        axdisplay::init_display(all_devices.display);
     }
+    early_debug_marker!(b'T');
 
     #[cfg(feature = "smp")]
     self::mp::start_secondary_cpus(cpu_id);
@@ -211,6 +275,7 @@ pub extern "C" fn rust_main(cpu_id: usize, dtb: usize) -> ! {
         core::hint::spin_loop();
     }
 
+    early_debug_marker!(b'V');
     unsafe { main() };
 
     #[cfg(feature = "multitask")]

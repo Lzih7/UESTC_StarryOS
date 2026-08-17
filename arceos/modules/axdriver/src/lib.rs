@@ -81,6 +81,9 @@ mod ixgbe;
 #[cfg(block_dev = "jh7110-sd")]
 mod dw_mmc;
 
+#[cfg(block_dev = "ls2k1000-ahci")]
+mod ls2k1000_ahci;
+
 pub mod prelude;
 
 #[allow(unused_imports)]
@@ -124,12 +127,18 @@ impl AllDevices {
     fn probe(&mut self) {
         for_each_drivers!(type Driver, {
             if let Some(dev) = Driver::probe_global() {
+                #[cfg(block_dev = "ls2k1000-ahci")]
+                axhal::early_debug_marker(b'l');
                 info!(
                     "registered a new {:?} device: {:?}",
                     dev.device_type(),
                     dev.device_name(),
                 );
+                #[cfg(block_dev = "ls2k1000-ahci")]
+                axhal::early_debug_marker(b'm');
                 self.add_device(dev);
+                #[cfg(block_dev = "ls2k1000-ahci")]
+                axhal::early_debug_marker(b'n');
             }
         });
 
@@ -152,11 +161,19 @@ impl AllDevices {
 
 /// Probes and initializes all device drivers, returns the [`AllDevices`] struct.
 pub fn init_drivers() -> AllDevices {
+    #[cfg(block_dev = "ls2k1000-ahci")]
+    axhal::early_debug_marker(b'2');
     info!("Initialize device drivers...");
     info!("  device model: {}", AllDevices::device_model());
+    #[cfg(block_dev = "ls2k1000-ahci")]
+    axhal::early_debug_marker(b'3');
 
     let mut all_devs = AllDevices::default();
+    #[cfg(block_dev = "ls2k1000-ahci")]
+    axhal::early_debug_marker(b'4');
     all_devs.probe();
+    #[cfg(block_dev = "ls2k1000-ahci")]
+    axhal::early_debug_marker(b'5');
 
     #[cfg(feature = "net")]
     {
@@ -168,11 +185,15 @@ pub fn init_drivers() -> AllDevices {
     }
     #[cfg(feature = "block")]
     {
+        #[cfg(block_dev = "ls2k1000-ahci")]
+        axhal::early_debug_marker(b'6');
         debug!("number of block devices: {}", all_devs.block.len());
         for (i, dev) in all_devs.block.iter().enumerate() {
             assert_eq!(dev.device_type(), DeviceType::Block);
             debug!("  block device {}: {:?}", i, dev.device_name());
         }
+        #[cfg(block_dev = "ls2k1000-ahci")]
+        axhal::early_debug_marker(b'7');
     }
     #[cfg(feature = "display")]
     {
@@ -183,5 +204,7 @@ pub fn init_drivers() -> AllDevices {
         }
     }
 
+    #[cfg(block_dev = "ls2k1000-ahci")]
+    axhal::early_debug_marker(b'8');
     all_devs
 }

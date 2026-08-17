@@ -759,6 +759,8 @@ impl AddrSpace {
     /// - The actual copying is done using [`core::ptr::copy_nonoverlapping`] at the
     ///   physical address level.
     pub fn try_clone(&mut self) -> AxResult<Self> {
+        #[cfg(all(feature = "cow", target_arch = "loongarch64"))]
+        let _cow_transition_guard = crate::cow_arch::lock_transition();
         let mut new_aspace = Self::new_empty(self.base(), self.size())?;
 
         for area in self.areas.iter() {
@@ -908,8 +910,17 @@ impl AddrSpace {
         align: PageSize,
         pt: &mut PageTable,
     ) -> bool {
+        #[cfg(target_arch = "loongarch64")]
+        let _cow_transition_guard = crate::cow_arch::lock_transition();
         assert!(flags.contains(MappingFlags::WRITE));
 
+        #[cfg(target_arch = "loongarch64")]
+        let Some(paddr) = crate::cow_arch::current_frame(pt, vaddr)
+            .map(|frame| frame.align_down(align))
+        else {
+            return false;
+        };
+        #[cfg(not(target_arch = "loongarch64"))]
         let paddr = paddr.align_down(align);
 
         match frame_table().ref_count(paddr) {
@@ -935,14 +946,23 @@ impl AddrSpace {
                             align.into(),
                         )
                     };
-                    dealloc_frame(paddr, align);
-                    pt.remap(vaddr, new_frame, flags)
-                        .map(|(_, tlb)| {
-                            tlb.flush();
-                              #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
-                            axhal::arch::shootdown_tlb(vaddr);
-                        })
-                        .is_ok()
+                    #[cfg(target_arch = "loongarch64")]
+                    {
+                        crate::cow_arch::commit_copied_page(
+                            pt, vaddr, paddr, new_frame, flags, align,
+                        )
+                    }
+                    #[cfg(not(target_arch = "loongarch64"))]
+                    {
+                        dealloc_frame(paddr, align);
+                        pt.remap(vaddr, new_frame, flags)
+                            .map(|(_, tlb)| {
+                                tlb.flush();
+                                  #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+                                axhal::arch::shootdown_tlb(vaddr);
+                            })
+                            .is_ok()
+                    }
                 }
                 None => false,
             }
@@ -952,6 +972,12 @@ impl AddrSpace {
 
     pub fn find_area(&self, vaddr: VirtAddr) -> Option<&MemoryArea<Backend>> {
         self.areas.find(vaddr)
+    }
+
+    /// Returns whether a virtual page currently has a resident page-table
+    /// entry. The containing area may exist while a lazy page is not resident.
+    pub fn is_page_resident(&self, vaddr: VirtAddr) -> bool {
+        self.pt.query(vaddr).is_ok()
     }
 
     pub fn describe_vaddr(&self, vaddr: VirtAddr) -> Option<String> {

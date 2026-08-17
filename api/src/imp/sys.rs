@@ -250,7 +250,38 @@ pub fn sys_sysinfo(info: UserPtr<sysinfo>) -> LinuxResult<isize> {
     Ok(0)
 }
 
-pub fn sys_syslog(_type: i32, _buf: UserPtr<c_char>, _len: usize) -> LinuxResult<isize> {
+#[cfg(target_arch = "riscv64")]
+pub fn sys_syslog(action: i32, _buf: UserPtr<c_char>, level: usize) -> LinuxResult<isize> {
+    // Linux SYSLOG_ACTION_CONSOLE_LEVEL.  BuildStorm uses `dmesg -n` to
+    // temporarily expose the RV-only diagnostics without making the whole
+    // test run noisy.  The kernel is built with warn as its static ceiling.
+    const SYSLOG_ACTION_CONSOLE_LEVEL: i32 = 8;
+
+    if action != SYSLOG_ACTION_CONSOLE_LEVEL {
+        return Ok(0);
+    }
+    let runtime_level = match level {
+        1..=3 => "error",
+        4..=8 => "warn",
+        _ => return Err(LinuxError::EINVAL),
+    };
+    axlog::set_max_level(runtime_level);
+    Ok(0)
+}
+
+#[cfg(target_arch = "loongarch64")]
+pub fn sys_syslog(action: i32, _buf: UserPtr<c_char>, level: usize) -> LinuxResult<isize> {
+    const SYSLOG_ACTION_CONSOLE_LEVEL: i32 = 8;
+
+    if action != SYSLOG_ACTION_CONSOLE_LEVEL {
+        return Ok(0);
+    }
+    let runtime_level = match level {
+        1..=3 => "error",
+        4..=8 => "warn",
+        _ => return Err(LinuxError::EINVAL),
+    };
+    axlog::set_max_level(runtime_level);
     Ok(0)
 }
 

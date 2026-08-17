@@ -1,0 +1,5 @@
+#!/bin/sh
+# LA264 raises an alignment exception for unaligned scalar accesses.  Keep
+# this wrapper scoped to `make la_2k_build`; other architectures and the
+# LoongArch QEMU platform continue to use the original compiler unchanged.
+exec /opt/loongarch64-linux-musl-cross/bin/loongarch64-linux-musl-cc -mstrict-align "$@"

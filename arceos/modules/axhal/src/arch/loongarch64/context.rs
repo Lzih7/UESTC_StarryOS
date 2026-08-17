@@ -47,8 +47,12 @@ pub struct GeneralRegisters {
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]
 pub struct FpStatus {
-    /// Floating-point registers (f0-f31)
-    pub fp: [u64; 32],
+    /// Full LSX vector registers (vr0-vr31).
+    ///
+    /// Scalar f0-f31 alias the low 64 bits of these registers.  SXE is enabled
+    /// on every CPU, so saving only that low half leaks the upper 64 bits
+    /// across user tasks and corrupts SIMD stores after a context switch.
+    pub fp: [u128; 32],
     /// Floating-point Condition Code register
     pub fcc: [u8; 8],
     /// Floating-point Control and Status register
@@ -317,6 +321,18 @@ impl TaskContext {
         self.sp = kstack_top.as_usize();
         self.ra = entry;
         self.tp = tls_area.as_usize();
+    }
+
+    /// Captures the current CPU floating-point state for a newly cloned task.
+    ///
+    /// A clone child resumes at the same user instruction as its parent, so it
+    /// must inherit all architectural FP registers (in particular the ABI
+    /// callee-saved f24-f31), FCC and FCSR.  The normal context-switch save is
+    /// too late for a task which has not run yet and its default FP state is all
+    /// zeroes.
+    #[cfg(feature = "fp_simd")]
+    pub fn inherit_current_fp_state(&mut self) {
+        unsafe { save_fp_registers(&mut self.fp_status) };
     }
 
     /// Changes the page table root (`pgdl` register for loongarch64).

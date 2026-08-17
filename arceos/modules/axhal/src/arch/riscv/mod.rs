@@ -82,6 +82,26 @@ pub fn flush_tlb(vaddr: Option<VirtAddr>) {
     }
 }
 
+/// Synchronize instruction caches after userspace has generated or modified
+/// executable code. SBI RFENCE function 0 performs a remote `fence.i`.
+#[inline]
+pub fn flush_icache_all_harts(local_only: bool) {
+    unsafe {
+        core::arch::asm!("fence.i", options(nostack, preserves_flags));
+    }
+    if !local_only {
+        unsafe {
+            core::arch::asm!(
+                "ecall",
+                in("a7") 0x52464E43u64, // EID = "RFNC"
+                in("a6") 0u64,          // FID = remote_fence_i
+                in("a0") u64::MAX,      // hart_mask = all harts
+                in("a1") 0u64,          // hart_mask_base
+            );
+        }
+    }
+}
+
 /// TLB shootdown: invalidate `vaddr` on ALL harts via SBI RFENCE.
 /// Must be called after modifying page tables that may be cached in remote TLBs.
 pub fn shootdown_tlb(vaddr: VirtAddr) {

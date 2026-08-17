@@ -199,6 +199,13 @@ pub fn sys_clone(
     let ext = StarryTaskExt::of(&curr);
     let mut new_task = new_user_task(curr.name(), new_uctx, set_child_tid);
 
+    // LoongArch keeps user FP state in TaskContext rather than TrapFrame.
+    // A clone child starts at the parent's syscall return point and therefore
+    // must inherit that live state before it is first scheduled.  Keeping this
+    // architecture-local avoids changing the working RISC-V clone path.
+    #[cfg(target_arch = "loongarch64")]
+    new_task.ctx_mut().inherit_current_fp_state();
+
     let tid = new_task.id().as_u64() as Pid;
     if flags.contains(CloneFlags::PARENT_SETTID) {
         *UserPtr::<Pid>::from(parent_tid).get_as_mut()? = tid;
@@ -242,7 +249,19 @@ pub fn sys_clone(
                 let result = ext.process_data().aspace.lock().try_clone();
                 match result {
                     Ok(a) => a,
-                    Err(_) => {
+                    Err(err) => {
+                        #[cfg(target_arch = "loongarch64")]
+                        {
+                            // BuildStorm keeps the active Cargo target directory on tmpfs.
+                            // reclaim_all_tmpfs() truncates every regular tmpfs file, so using
+                            // it as a COW-clone retry mechanism destroys live .rmeta/.rlib files.
+                            // Keep RUN_TYPE=2 failures observable instead of corrupting the
+                            // build tree; other run types retain the existing OOM fallback.
+                            if option_env!("RUN_TYPE") == Some("2") {
+                                warn!("[LA_COW_CLONE_FAIL] err={err:?}");
+                                return Err(err.into());
+                            }
+                        }
                         starry_core::vfs::reclaim_all_tmpfs();
                         ext.process_data().aspace.lock().try_clone()?
                     }
@@ -397,16 +416,18 @@ pub fn sys_clone(
         super::maybe_pace_process_launch();
     }
 
-    // `CLONE_VFORK`：父进程必须阻塞，直到子进程 `execve()` 或 `_exit()`。
-    // 子进程通过 `vfork_done` 标志 + `vfork_wq.notify_all()` 唤醒父进程。
-    // 使用 `wait_until` 检查标志位，避免"子进程先唤醒、父进程后睡眠"的丢失唤醒竞态。
+    // `CLONE_VFORK` completion 必须属于刚创建的子进程，不能放在父
+    // ProcessData 上。Cargo 会从多个线程并发 posix_spawn；若共享父进程
+    // 的一个 bool/wq，一次完成会唤醒所有 waiter，首个 waiter 清零后
+    // 其余线程可能永久睡眠。
     if flags.contains(CloneFlags::VFORK) {
-        let parent_data = ext.process_data();
-        parent_data
+        let child_data = process.data::<ProcessData>().ok_or(LinuxError::ESRCH)?;
+        child_data
             .vfork_wq
-            .wait_until(|| parent_data.vfork_done.load(Ordering::Acquire));
-        // 复位标志位，便于父进程后续再次 vfork。
-        parent_data.vfork_done.store(false, Ordering::Release);
+            .wait_until(|| child_data.vfork_done.load(Ordering::Acquire));
+        if curr.exit_pending() {
+            return Err(LinuxError::EINTR);
+        }
     }
 
     Ok(tid as _)

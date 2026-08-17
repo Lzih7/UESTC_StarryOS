@@ -124,6 +124,33 @@ cfg_if::cfg_if! {
 }
 
 cfg_if::cfg_if! {
+    if #[cfg(block_dev = "ls2k1000-ahci")] {
+        pub struct Ls2k1000AhciDriver;
+        register_block_driver!(Ls2k1000AhciDriver, crate::ls2k1000_ahci::Ls2k1000AhciRootfs);
+
+        impl DriverProbe for Ls2k1000AhciDriver {
+            fn probe_global() -> Option<AxDeviceEnum> {
+                if axconfig::PLATFORM != "loongarch64-ls2k1000" {
+                    return None;
+                }
+                match crate::ls2k1000_ahci::Ls2k1000AhciRootfs::probe() {
+                    Ok(dev) => {
+                        axhal::early_debug_marker(b'j');
+                        let dev = AxDeviceEnum::from_block(dev);
+                        axhal::early_debug_marker(b'k');
+                        Some(dev)
+                    }
+                    Err(err) => {
+                        warn!("LS2K1000 AHCI probe failed: {:?}", err);
+                        None
+                    }
+                }
+            }
+        }
+    }
+}
+
+cfg_if::cfg_if! {
     if #[cfg(net_dev = "ixgbe")] {
         use crate::ixgbe::IxgbeHalImpl;
         use axhal::mem::phys_to_virt;

@@ -1,96 +1,60 @@
 #!/bin/sh
-# 3.sh — VF2 真机最小启动脚本，无预热，直接进 shell
-# 兼容 Debian/glibc 测试盘和 Alpine/musl 盘两种 rootfs
+# 3.sh — VF2 真机最小启动脚本
+# 当前现场盘已经自带 busybox、bash 和基础网络工具，这里只保留最基本初始化。
 
-# ---- 探测 busybox 位置 ----
-BB=""
-for p in /musl/busybox /glibc/busybox /bin/busybox; do
-    if [ -x "$p" ]; then BB="$p"; break; fi
-done
-if [ -z "$BB" ]; then
-    echo "ERR: no busybox found"
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export HOME=/root
+
+mkdir -p /tmp /var/run 2>/dev/null
+[ -s /etc/resolv.conf ] || echo 'nameserver 10.0.2.3' > /etc/resolv.conf 2>/dev/null
+[ -s /etc/hosts ] || echo '127.0.0.1 localhost' > /etc/hosts 2>/dev/null
+
+ARCH=$(uname -m 2>/dev/null || echo "riscv64")
+
+# `dmesg -n N` 调的是运行时控制台日志阈值，数值越小越严格：
+# - `0`：只显示 emergency
+# - `1`：显示 alert 及以上
+# - `2`：显示 critical 及以上
+# - `3`：显示 error 及以上
+# - `4`：显示 warning/warn 及以上
+# - `5`：显示 notice 及以上
+# - `6`：显示 info 及以上
+# - `7`：显示 debug 及以上
+# - `8`：打印所有内核消息（等价于放开全部控制台输出）
+# 这里在进入 VF2 交互 shell 前临时放开到 warn，便于现场看启动/驱动告警；
+# 如果 shell 路线退出或被中断，再恢复回 error，避免后续串口日志过多。
+dmesg -n 3 >/dev/null 2>&1 || true
+
+if command -v ip >/dev/null 2>&1; then
+    ip link set lo up 2>/dev/null || true
+elif command -v ifconfig >/dev/null 2>&1; then
+    ifconfig lo up 2>/dev/null || true
+fi
+
+if [ -x /bin/bash ]; then
+    SHELL_BIN=/bin/bash
+    SHELL_ARG=
+elif [ -x /bin/sh ]; then
+    SHELL_BIN=/bin/sh
+    SHELL_ARG=
+elif [ -x /bin/busybox ]; then
+    SHELL_BIN=/bin/busybox
+    SHELL_ARG=sh
+else
+    echo "ERR: no shell found"
     while true; do sleep 1; done
 fi
 
-# ---- 基础安装 ----
-$BB mkdir -p /musl/bin /tmp/bin /tmp/lib /lib /bin
-$BB --install /musl/bin 2>/dev/null
-$BB rm -f /musl/bin/rustc /musl/bin/cargo /musl/bin/rustfmt /musl/bin/date 2>/dev/null
-for cmd in sh rm tee head nproc sync cat mkdir cp ln mv mount umount sed grep awk printf timeout cut find tail sort wc expr dirname basename stat od strings more which; do
-    $BB ln -sf "$BB" /bin/$cmd 2>/dev/null || true
-done
+echo "==== VF2 shell ready (arch=$ARCH, shell=$SHELL_BIN) ===="
+echo "==== net tools: ip=$(command -v ip 2>/dev/null || echo none) ifconfig=$(command -v ifconfig 2>/dev/null || echo none) udhcpc=$(command -v udhcpc 2>/dev/null || echo none) ===="
 
-# ---- 确保 sh 可访问 ----
-command -v sh >/dev/null 2>&1 || $BB ln -sf "$BB" /bin/sh 2>/dev/null
-
-# ---- 架构检测 ----
-if [ -z "$ARCH" ]; then
-    ARCH=$(uname -m 2>/dev/null || echo "")
-fi
-case "$ARCH" in
-    riscv64)
-        TOOLCHAIN_TRIPLE="riscv64gc-unknown-linux-gnu"
-        if [ -d /lib/riscv64-linux-gnu ]; then
-            # Alpine/glibc 盘把 crt 和 glibc syslib 放在 /lib/riscv64-linux-gnu。
-            GCC_TRIPLE="riscv64-alpine-linux-musl"
-            SYSLIB_DIR="/lib/riscv64-linux-gnu"
-        else
-            GCC_TRIPLE="riscv64-linux-gnu"
-            SYSLIB_DIR="/usr/lib/riscv64-linux-gnu"
-        fi
-        ;;
-    loongarch64)
-        TOOLCHAIN_TRIPLE="loongarch64-unknown-linux-gnu"
-        GCC_TRIPLE="loongarch64-linux-gnu"
-        SYSLIB_DIR="/usr/lib/loongarch64-linux-gnu"
-        ;;
-    *)
-        echo "WARN: unknown arch $ARCH, using riscv64 defaults"
-        TOOLCHAIN_TRIPLE="riscv64gc-unknown-linux-gnu"
-        GCC_TRIPLE="riscv64-linux-gnu"
-        SYSLIB_DIR="/usr/lib/riscv64-linux-gnu"
-        ;;
-esac
-
-GCC_LIB_DIR=""
-for d in /usr/lib/gcc/${GCC_TRIPLE}/*; do
-    if [ -f "$d/libgcc_s.so" ]; then
-        GCC_LIB_DIR="$d"
-        break
-    fi
-done
-[ -n "$GCC_LIB_DIR" ] || GCC_LIB_DIR="$SYSLIB_DIR"
-
-# 确保 ld-linux-*.so.1 在 /lib/ 下可用。
-# ld.so 必须和 libc.so.6 来自同一个 glibc 构建（优先 SYSLIB_DIR）。
-case "$ARCH" in
-    riscv64)   _ld_name="ld-linux-riscv64-lp64d.so.1" ;;
-    loongarch64) _ld_name="ld-linux-loongarch-lp64d.so.1" ;;
-    *)         _ld_name="" ;;
-esac
-if [ -n "$_ld_name" ]; then
-    for _src in "${SYSLIB_DIR}/${_ld_name}" "/glibc/lib/${_ld_name}"; do
-        if [ -f "$_src" ]; then
-            ln -sf "$_src" "/lib/${_ld_name}" 2>/dev/null
-            break
-        fi
-    done
-fi
-
-RUSTC_BIN="/root/.rustup/toolchains/nightly-2026-05-28-${TOOLCHAIN_TRIPLE}/bin"
-export PATH="/tmp/bin:/musl/bin:/root/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/sbin:/usr/sbin:/musl:${RUSTC_BIN}"
-export HOME=/root RUSTUP_HOME=/root/.rustup CARGO_HOME=/root/.cargo
-export LD_LIBRARY_PATH="${SYSLIB_DIR}:${GCC_LIB_DIR}:/glibc/lib:/lib:/usr/lib"
-export CARGO_NET_OFFLINE=true
-
-echo 'nameserver 10.0.2.3' > /etc/resolv.conf 2>/dev/null
-echo '127.0.0.1 localhost' > /etc/hosts 2>/dev/null
-
-echo "==== VF2 shell ready (arch=$ARCH, bb=$BB) ===="
-
-cd /
+cd / 2>/dev/null || cd /
 while true; do
-    $BB sh -i
+    if [ -n "$SHELL_ARG" ]; then
+        "$SHELL_BIN" "$SHELL_ARG" -i
+    else
+        "$SHELL_BIN" -i
+    fi
     echo "#### shell exited, restarting ####"
-    $BB sleep 1
+    sleep 1
 done

@@ -7,10 +7,9 @@ use axfs_ng::FS_CONTEXT;
 use axfs_ng_vfs::NodePermission;
 use axhal::arch::TrapFrame;
 use axtask::{current, yield_now};
-use linux_raw_sys::general::SI_KERNEL;
 use starry_core::{
     mm::{copy_from_kernel, load_user_app, map_trampoline, new_user_aspace_empty},
-    task::StarryTaskExt,
+    task::{StarryTaskExt, ThreadData},
 };
 
 use crate::{
@@ -90,42 +89,51 @@ pub fn sys_execve(
         let process = ext.thread.process().clone();
         let my_tid = ext.thread.tid();
         let n = process.threads().len();
+        let mut sibling_tasks = Vec::new();
         warn!("[execve] process has {} threads, terminating others...", n);
 
-        // 仿照 exit_group：先标记组退出，投递 SIGKILL 唤醒阻塞中的线程，
-        // 再逐个从线程组移除。只靠 thread.exit() 是不够的——线程可能正
-        // 阻塞在 mutex/futex 上，SIGKILL 能打断它们让它们回到 exit 路径。
-        process.group_exit();
-        let sigkill = axsignal::SignalInfo::new(
-            axsignal::Signo::SIGKILL,
-            SI_KERNEL as _,
-        );
+        // Linux exec de-thread 只终止兄弟线程，不能把整个进程标记成
+        // exit_group，也不能从另一颗 CPU 直接调用 Thread::exit()。后者会
+        // 让仍在运行的任务与已经移除的线程对象/地址空间发生竞态。
+        // 请求兄弟在自己的安全内核边界退出，并把任意阻塞状态唤醒。
         for thread in process.threads() {
             if thread.tid() != my_tid {
-                let _ = crate::signal::send_signal_thread(&thread, sigkill.clone());
+                if let Some(data) = thread.data::<ThreadData>()
+                    && let Ok(task) = data.get_task()
+                {
+                    axtask::request_task_exit(&task);
+                    sibling_tasks.push(task);
+                }
             }
         }
-        // 唤醒可能睡在私有 futex 上的线程（pthread_cond_wait 等）
-        if let Some(data) = process.data::<starry_core::task::ProcessData>() {
-            data.wake_private_futex_waiters();
-        }
-        // 从线程组移除
-        for thread in process.threads() {
-            if thread.tid() != my_tid {
-                thread.exit(0);
-            }
-        }
-        // yield 等待它们实际停止
+
+        // 不能只等 process.threads() 收敛。线程可能已经发布逻辑退出并从
+        // 进程表移除，但所在 CPU 仍在完成 exit_current/context-switch 尾声；
+        // 此时释放旧页表会让该 CPU 在已回收的地址空间上继续执行。
+        // 同时等待任务的 on_cpu 所有权清零，形成真正的调度静止点。
         let mut yield_count = 0;
-        while process.threads().len() > 1 && yield_count < 1000 {
+        while (process.threads().len() > 1
+            || sibling_tasks.iter().any(axtask::task_is_on_cpu))
+            && yield_count < 100_000
+        {
             yield_now();
             yield_count += 1;
         }
+        let remaining = process.threads().len();
+        let siblings_on_cpu = sibling_tasks
+            .iter()
+            .filter(|task| axtask::task_is_on_cpu(task))
+            .count();
         warn!(
-            "[execve] de-threaded {} of {} threads, proceeding",
-            n - process.threads().len(),
-            n
+            "[execve] de-threaded {} of {} threads, remaining={} on_cpu={}",
+            n - remaining,
+            n,
+            remaining,
+            siblings_on_cpu,
         );
+        if remaining > 1 || siblings_on_cpu != 0 {
+            return Err(LinuxError::EBUSY);
+        }
     }
 
     let metadata = {
@@ -144,7 +152,12 @@ pub fn sys_execve(
             }
             Err(e) => return Err(e),
         }
-    }?;
+    }
+    .map_err(|err| {
+        #[cfg(target_arch = "loongarch64")]
+        warn!("[LA_EXEC_FAIL] stage=resolve_or_metadata path='{}' err={:?}", path, err);
+        err
+    })?;
     check_exec_permission(
         metadata.mode,
         metadata.uid,
@@ -176,19 +189,16 @@ pub fn sys_execve(
     unsafe {
         axhal::arch::write_page_table_root(new_root);
     }
-    *aspace = new_aspace;
-    #[cfg(target_arch = "loongarch64")]
-    {
-        // LA: 必须做远程 shootdown 刷新所有 CPU 的用户空间 TLB，
-        // 否则其他 CPU 的 stale TLB 会读到旧 FileCache 页的损坏数据。
-        axhal::arch::shootdown_tlb_range(
-            memory_addr::VirtAddr::from(starry_config::USER_SPACE_BASE),
-            starry_config::USER_SPACE_SIZE,
-        );
-    }
-    #[cfg(not(target_arch = "loongarch64"))]
-    axhal::arch::flush_tlb(None);
+    // 保留旧地址空间，直到全核都确认看不到它的 TLB 项。RV 同样需要
+    // remote shootdown；只做本地 sfence 会留下其他 hart 的 stale TLB，
+    // 而旧页表物理页可能马上被 Cargo 的下一次 exec/fork 重新利用。
+    let old_aspace = core::mem::replace(&mut *aspace, new_aspace);
+    axhal::arch::shootdown_tlb_range(
+        memory_addr::VirtAddr::from(starry_config::USER_SPACE_BASE),
+        starry_config::USER_SPACE_SIZE,
+    );
     drop(aspace);
+    drop(old_aspace);
 
     let name = path
         .rsplit_once('/')
@@ -260,12 +270,11 @@ pub fn sys_execve(
 
     // `vfork()` / `clone(CLONE_VFORK)` 子进程 `execve()` 成功后必须唤醒父进程。
     // 此时子进程已经切换到新地址空间，父进程可以安全恢复执行。
-    if ext.process_data().is_vfork_child
-        && let Some(parent) = ext.thread.process().parent()
-        && let Some(parent_data) = parent.data::<starry_core::task::ProcessData>()
-    {
-        parent_data.vfork_done.store(true, Ordering::Release);
-        parent_data.vfork_wq.notify_all(false);
+    if ext.process_data().is_vfork_child {
+        // Completion is per child. This wakes only the parent thread waiting
+        // for this particular vfork, even when Cargo spawns concurrently.
+        ext.process_data().vfork_done.store(true, Ordering::Release);
+        ext.process_data().vfork_wq.notify_all(false);
     }
 
     Ok(0)

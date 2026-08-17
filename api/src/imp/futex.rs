@@ -21,6 +21,9 @@ pub const ROBUST_LIST_LIMIT: usize = 2048;
 
 static FUTEX_TIMEOUT_LOG_SEQ: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(target_arch = "riscv64")]
+static FUTEX_UNTIMED_WAIT_LOG_SEQ: AtomicU64 = AtomicU64::new(0);
+
 fn assert_unsigned(value: u32) -> LinuxResult<u32> {
     if (value as i32) < 0 {
         Err(LinuxError::EINVAL)
@@ -128,7 +131,32 @@ pub fn sys_futex(
                     return Err(LinuxError::ETIMEDOUT);
                 }
             } else {
+                #[cfg(target_arch = "riscv64")]
+                let log_untimed_wait = {
+                    let seq = FUTEX_UNTIMED_WAIT_LOG_SEQ.fetch_add(1, Ordering::Relaxed);
+                    seq < 8 || seq.is_power_of_two()
+                };
+                #[cfg(target_arch = "riscv64")]
+                if log_untimed_wait {
+                    axlog::warn!(
+                        "[FUTEX_WAIT_ENTER] tid={} op={:#x} uaddr={:#x} expected={}",
+                        curr.id().as_u64(),
+                        futex_op,
+                        uaddr.address().as_usize(),
+                        value,
+                    );
+                }
                 futex.wq.wait_until(condition);
+                #[cfg(target_arch = "riscv64")]
+                if log_untimed_wait {
+                    axlog::warn!(
+                        "[FUTEX_WAIT_RETURN] tid={} op={:#x} uaddr={:#x} observed={}",
+                        curr.id().as_u64(),
+                        futex_op,
+                        uaddr.address().as_usize(),
+                        *uaddr_ref,
+                    );
+                }
             }
             if mismatches {
                 return Err(LinuxError::EAGAIN);

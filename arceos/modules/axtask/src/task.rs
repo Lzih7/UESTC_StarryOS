@@ -60,6 +60,9 @@ pub struct TaskInner {
     /// Mark whether the task is in the wait queue.
     in_wait_queue: AtomicBool,
 
+    /// Irrevocable request to terminate this task at the next safe kernel boundary.
+    exit_pending: AtomicBool,
+
     /// Used to indicate whether the task is running on a CPU.
     #[cfg(feature = "smp")]
     on_cpu: AtomicBool,
@@ -246,6 +249,7 @@ impl TaskInner {
             // By default, the task is allowed to run on all CPUs.
             cpumask: SpinNoIrq::new(AxCpuMask::full()),
             in_wait_queue: AtomicBool::new(false),
+            exit_pending: AtomicBool::new(false),
             #[cfg(feature = "irq")]
             timer_ticket_id: AtomicU64::new(0),
             #[cfg(feature = "smp")]
@@ -343,6 +347,18 @@ impl TaskInner {
     #[inline]
     pub(crate) fn set_in_wait_queue(&self, in_wait_queue: bool) {
         self.in_wait_queue.store(in_wait_queue, Ordering::Release);
+    }
+
+    /// Returns whether this task has been asked to terminate.
+    #[inline]
+    pub fn exit_pending(&self) -> bool {
+        self.exit_pending.load(Ordering::Acquire)
+    }
+
+    /// Publishes an irrevocable termination request.
+    #[inline]
+    pub(crate) fn set_exit_pending(&self) {
+        self.exit_pending.store(true, Ordering::Release);
     }
 
     /// Returns task's current timer ticket ID.
@@ -455,6 +471,18 @@ impl TaskInner {
     pub(crate) fn set_on_cpu(&self, on_cpu: bool) {
         self.on_cpu.store(on_cpu, Ordering::Release)
     }
+
+    /// Atomically claims this task for the current CPU.
+    ///
+    /// LoongArch64 diagnostic helper: a failure means another CPU still owns
+    /// the task, so restoring its context here would race with that CPU.
+    #[cfg(all(feature = "smp", target_arch = "loongarch64"))]
+    #[inline]
+    pub(crate) fn try_claim_on_cpu(&self) -> bool {
+        self.on_cpu
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
 }
 
 impl fmt::Debug for TaskInner {
@@ -513,12 +541,11 @@ impl CurrentTask {
             if (ptr as usize) & 0x7 != 0 {
                 return None;
             }
+            // current_task_ptr() 只借用调度器持有的 Arc 原始指针。这里用
+            // ManuallyDrop 包装 from_raw 的结果，既不增加也不减少引用计数。
+            // 不能读取 strong_count 来“验证”可疑指针：读取本身要求指针有效；
+            // 更不能在异常分支 drop，否则会凭空减少一次强引用并制造悬空指针。
             let raw = unsafe { AxTaskRef::from_raw(ptr) };
-            let refcount = Arc::strong_count(&raw);
-            if refcount > 100_000 {
-                drop(raw);
-                return None;
-            }
             Some(Self(ManuallyDrop::new(raw)))
         } else {
             None

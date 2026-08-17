@@ -131,6 +131,21 @@ fn post_trap_callback(tf: &mut TrapFrame, from_user: bool) {
     if !from_user {
         return;
     }
+    let curr = current();
+    if curr.exit_pending() {
+        let ext = StarryTaskExt::of(&curr);
+        let exit_code = ext
+            .process_data()
+            .group_exit_code
+            .load(Ordering::Acquire);
+        // execve de-thread publishes a thread-only request (no group code),
+        // while exit_group publishes the process-wide code first.
+        if exit_code == i32::MIN {
+            do_exit(0, false);
+        } else {
+            do_exit(exit_code, true);
+        }
+    }
     if BLOCK_NEXT_SIGNAL_CHECK.swap(false, Ordering::SeqCst) {
         return;
     }
@@ -154,13 +169,20 @@ pub fn send_signal_thread(thr: &Thread, sig: SignalInfo) -> LinuxResult<()> {
 
 pub fn send_signal_process(proc: &Process, sig: SignalInfo) -> LinuxResult<()> {
     info!("Send signal {:?} to process {}", sig.signo(), proc.pid());
-    let Some(proc) = proc.data::<ProcessData>() else {
+    let Some(proc_data) = proc.data::<ProcessData>() else {
         return Err(LinuxError::EPERM);
     };
     if sig.signo() == axsignal::Signo::SIGCONT {
-        proc.resume_stopped();
+        proc_data.resume_stopped();
     }
-    proc.signal.send_signal(sig);
+    proc_data.signal.send_signal(sig);
+    // A process-directed signal must make progress even after the thread-group
+    // leader has exited.  QEMU commonly leaves worker threads asleep in a
+    // private futex; merely queueing SIGTERM leaves every worker asleep, so the
+    // parent blocks forever in wait4().  Wake the process futex waiters so one
+    // of the live threads returns through the signal-check path and handles the
+    // pending process signal.  Spurious futex wakeups are permitted by Linux.
+    proc_data.wake_private_futex_waiters();
     Ok(())
 }
 

@@ -10,6 +10,8 @@ mod aspace;
 mod backend;
 #[cfg(feature = "cow")]
 mod frameinfo;
+#[cfg(all(feature = "cow", target_arch = "loongarch64"))]
+mod cow_arch;
 
 pub mod page_iter_wrapper;
 pub use self::aspace::AddrSpace;

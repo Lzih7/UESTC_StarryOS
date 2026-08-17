@@ -238,6 +238,9 @@ impl UnixSocket {
             let timed_out = self.accept_wq.wait_timeout_until(Duration::from_secs(5), || {
                 !self.accept_queue.lock().is_empty()
             });
+            if current().exit_pending() {
+                return Err(LinuxError::EINTR);
+            }
             if timed_out {
                 return Err(LinuxError::EAGAIN);
             }
@@ -325,6 +328,9 @@ impl UnixSocket {
             self.recv_wq.wait_until(|| {
                 !self.recv_buffer.lock().is_empty() || self.peer_socket.lock().is_none()
             });
+            if current().exit_pending() {
+                return Err(LinuxError::EINTR);
+            }
             // peer close 且 buffer 空 → EOF
             if self.peer_socket.lock().is_none() && self.recv_buffer.lock().is_empty() {
                 return Ok(0);
@@ -355,6 +361,9 @@ impl UnixSocket {
             self.recv_wq.wait_until(|| {
                 !self.recv_buffer.lock().is_empty() || self.peer_socket.lock().is_none()
             });
+            if current().exit_pending() {
+                return Err(LinuxError::EINTR);
+            }
             if self.peer_socket.lock().is_none() && self.recv_buffer.lock().is_empty() {
                 return Ok((0, None));
             }
