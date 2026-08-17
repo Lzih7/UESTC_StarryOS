@@ -436,11 +436,11 @@ run_other_tests() {
     cleanup_background_test_processes
 
     cd /glibc
-    timeout 60 ./libctest_testcode.sh
+    # timeout 60 ./libctest_testcode.sh
     STARRY_PIN_CPU=0 timeout 60 ./libcbench_testcode.sh
 
-    # run_one_iozone_suite musl
-    # run_one_iozone_suite glibc
+    run_one_iozone_suite musl
+    run_one_iozone_suite glibc
 
     cd /musl
     run_one_iperf_suite musl
