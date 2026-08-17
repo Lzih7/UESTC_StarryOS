@@ -96,8 +96,6 @@ static FORK_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicU
 const FORK_RECLAIM_INTERVAL: usize = 500;
 
 #[cfg(target_arch = "loongarch64")]
-static HEAVY_FORK_GATE: Mutex<()> = Mutex::new(());
-#[cfg(target_arch = "loongarch64")]
 const HEAVY_FORK_WAIT_WARN_NS: u64 = 500_000_000;
 #[cfg(target_arch = "loongarch64")]
 const HEAVY_FORK_HOLD_WARN_NS: u64 = 2_000_000_000;
@@ -105,7 +103,7 @@ const HEAVY_FORK_HOLD_WARN_NS: u64 = 2_000_000_000;
 #[cfg(target_arch = "loongarch64")]
 fn acquire_heavy_fork_gate(parent_pid: Pid, parent_tid: u64, flags: CloneFlags) -> MutexGuard<'static, ()> {
     let wait_start_ns = monotonic_time_nanos();
-    let guard = HEAVY_FORK_GATE.lock();
+    let guard = super::LA_PROCESS_IMAGE_GATE.lock();
     let wait_ns = monotonic_time_nanos().saturating_sub(wait_start_ns);
     if wait_ns >= HEAVY_FORK_WAIT_WARN_NS {
         axlog::ax_println!(
