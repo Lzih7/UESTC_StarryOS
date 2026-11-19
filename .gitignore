@@ -52,3 +52,7 @@ scripts/ref-linux/
 .tmp_image_extract/
 backup/
 docs/
+
+# Keep requested source-analysis documents trackable.
+!/DOCS/
+!/DOCS/**
