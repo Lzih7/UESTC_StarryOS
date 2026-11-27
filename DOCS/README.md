@@ -6,6 +6,9 @@
 | --- | --- |
 | [内存管理](memory-management.md) | 从物理分配、地址空间、映射后端、缺页、fork/exec 到内存系统调用，区分继承实现、实际启用路径、新增能力与当前限制 |
 | [进程管理](process-management.md) | 从 shell 启动子命令串起进程、线程与调度任务，比较 clone、exec、组退出和 wait 的上游实现、双架构差异与验证边界 |
+| [多核机制（SMP）](smp.md) | 从双架构次核启动和每核数据区讲到任务分配、亲和性迁移、跨核唤醒与 TLB 刷新 |
+| [虚拟文件系统（VFS）](vfs.md) | 从扇区、inode 和节点回调读懂上游 ext4、tmpfs、devfs、procfs，再对照项目的同步、回收、权限和挂载传播改动 |
+| [四种文件系统与 ext4 根盘的挂载](vfs/filesystems-and-rootfs.md) | 从 QEMU 镜像、块驱动和超级块追到根目录 inode 2，用两张公开镜像的实际块号解释 ext4，再对照 tmpfs、devfs、procfs 的数据来源 |
 | [sys_clone 详解](process/sys_clone.md) | 对照 flags 跟踪新进程和线程的创建、资源共享、TID 写回与 vfork 等待 |
 | [地址访问流程与 Backend](./mm/address-access.md) | 从用户指令、TLB/页表到缺页处理，结合匿名页、文件页、共享页和 COW 说明 Backend 的职责 |
 | [缺页异常处理](./mm/page-fault.md) | 从汇编异常入口、`PAGE_FAULT` 注册到 `AddrSpace` 和后端补页，说明成功重试及失败处理 |
