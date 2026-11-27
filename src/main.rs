@@ -103,6 +103,11 @@ const INTERACTIVE_SHELL_INIT: &str = r#"
 if "$0" mkdir -p /tmp/starry-bin && "$0" --install -s /tmp/starry-bin; then
     export PATH="/tmp/starry-bin:$PATH"
 fi
+# 交互模式下按 Linux 习惯以 root 身份、家目录 /root 运行：
+# BusyBox 提示符中的 `\w` 依据 passwd 中的家目录把其显示为 `~`。
+"$0" mkdir -p /root
+echo 'root:x:0:0:root:/root:/bin/sh' > /etc/passwd
+cd /
 if [ ! -e /bin/sh ] && [ ! -L /bin/sh ]; then
     "$0" mkdir -p /bin && "$0" ln -s "$0" /bin/sh
 fi
@@ -179,7 +184,8 @@ fn main() {
             "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/musl/bin:/glibc/bin:/musl:/glibc"
                 .to_string(),
         );
-        envs.push("PS1=starry# ".to_string());
+        // `\w` 由 BusyBox ash 在每次显示提示符时展开为当前工作目录（HOME 显示为 `~`）。
+        envs.push(r"PS1=starry:\w# ".to_string());
         let args = [busybox, "sh", "-c", INTERACTIVE_SHELL_INIT, busybox]
             .map(|arg| arg.to_string());
         info!("Running interactive shell via {busybox}");
