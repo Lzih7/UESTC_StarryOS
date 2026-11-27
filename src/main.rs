@@ -92,6 +92,23 @@ fn build_init_script() -> (&'static str, String) {
     ("/musl/busybox", script)
 }
 
+fn find_busybox() -> Option<&'static str> {
+    let fs = FS_CONTEXT.lock();
+    ["/bin/busybox", "/musl/busybox", "/glibc/busybox"]
+        .into_iter()
+        .find(|path| fs.resolve(*path).is_ok())
+}
+
+const INTERACTIVE_SHELL_INIT: &str = r#"
+if "$0" mkdir -p /tmp/starry-bin && "$0" --install -s /tmp/starry-bin; then
+    export PATH="/tmp/starry-bin:$PATH"
+fi
+if [ ! -e /bin/sh ] && [ ! -L /bin/sh ]; then
+    "$0" mkdir -p /bin && "$0" ln -s "$0" /bin/sh
+fi
+exec "$0" sh -i
+"#;
+
 // ============================================================================
 // 内核主函数
 // ============================================================================
@@ -101,18 +118,18 @@ fn build_init_script() -> (&'static str, String) {
 /// 由 axruntime 在内核启动完成后调用。执行流程：
 /// 1. 创建 init 进程（所有用户进程的父进程）
 /// 2. 挂载虚拟文件系统（VFS）
-/// 3. 预缓存常用 ELF 文件
-/// 4. 运行 init 脚本启动测试套件
-///
-/// 注意：此函数不会返回，内核持续运行直到系统关闭。
+/// 3. 按启动模式运行 init 脚本或进入交互式 shell
 #[unsafe(no_mangle)]
 fn main() {
+    let run_type = option_env!("RUN_TYPE");
+    let interactive = run_type == Some("4");
+
     // RV 的 BuildStorm 诊断按需由测试脚本通过 `dmesg -n 4` 打开。
     // 默认只显示 error，避免其他测试阶段产生大量 warn 日志。
-    #[cfg(target_arch = "riscv64")]
-    axlog::set_max_level("error");
-    #[cfg(target_arch = "loongarch64")]
-    axlog::set_max_level("error");
+    #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+    if !interactive {
+        axlog::set_max_level("error");
+    }
     axhal::trap::set_unhandled_exception_handler(mm::log_unhandled_user_exception);
     // -------------------------------------------------------------------------
     // 步骤 1：创建 init 进程
@@ -135,28 +152,40 @@ fn main() {
     // -------------------------------------------------------------------------
     // 步骤 3：设置环境变量
     // -------------------------------------------------------------------------
-    // 设置传给 init 脚本的环境变量。
-    // ARCH 用于区分架构；LTP_CASES 用于选择测试项；
-    // RUN_TYPE 用于选择 init 脚本与比赛路线（1=初赛 1.sh / 2=决赛线上 2.sh / 3=决赛现场 3.sh）。
     let mut envs = Vec::with_capacity(7);
     envs.push(format!("ARCH={}", option_env!("ARCH").unwrap_or("unknown")));
-    if let Some(cases) = option_env!("LTP_CASES") {
-        if !cases.is_empty() {
-            envs.push(format!("LTP_CASES={cases}"));
-        }
+    if !interactive
+        && let Some(cases) = option_env!("LTP_CASES")
+        && !cases.is_empty()
+    {
+        envs.push(format!("LTP_CASES={cases}"));
     }
-    if let Some(run_type) = option_env!("RUN_TYPE") {
+    if let Some(run_type) = run_type {
         if !run_type.is_empty() {
             envs.push(format!("RUN_TYPE={run_type}"));
         }
     }
-    // 2.sh / 3.sh（非 1.sh 路线）走最小串口 shell，
-    // 这里先把最基本的终端环境补齐，避免 `vim`/`less`
-    // 一上来就因为 `TERM` 或窗口大小缺失退化。
-    if init_sh_name() != "1.sh" {
+    if interactive || init_sh_name() != "1.sh" {
         envs.push("TERM=xterm-256color".to_string());
         envs.push("LINES=24".to_string());
         envs.push("COLUMNS=80".to_string());
+    }
+
+    let busybox_path = find_busybox();
+    if interactive {
+        let busybox = busybox_path.expect("Interactive shell requires BusyBox on the root filesystem");
+        envs.push("HOME=/root".to_string());
+        envs.push(
+            "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/musl/bin:/glibc/bin:/musl:/glibc"
+                .to_string(),
+        );
+        envs.push("PS1=starry# ".to_string());
+        let args = [busybox, "sh", "-c", INTERACTIVE_SHELL_INIT, busybox]
+            .map(|arg| arg.to_string());
+        info!("Running interactive shell via {busybox}");
+        let exit_code = entry::run_user_app(&args, &envs);
+        info!("Interactive shell exited with code: {:?}", exit_code);
+        return;
     }
 
     // -------------------------------------------------------------------------
@@ -169,17 +198,7 @@ fn main() {
     // -------------------------------------------------------------------------
     // 步骤 5：执行 init 脚本
     // -------------------------------------------------------------------------
-    // Runtime detection: try busybox paths in order, avoid panic if
-    // compile-time RUN_TYPE doesn't match the actual disk image.
-    let busybox_path = if FS_CONTEXT.lock().resolve("/bin/busybox").is_ok() {
-        "/bin/busybox"
-    } else if FS_CONTEXT.lock().resolve("/musl/busybox").is_ok() {
-        "/musl/busybox"
-    } else if FS_CONTEXT.lock().resolve("/glibc/busybox").is_ok() {
-        "/glibc/busybox"
-    } else {
-        init_runner
-    };
+    let busybox_path = busybox_path.unwrap_or(init_runner);
     let exit_code = if init_sh_name() != "1.sh" {
         let runner = if init_sh_name() == "3.sh" { busybox_path } else { init_runner };
         warn!("Running {} init script via {}", init_sh_name(), runner);

@@ -24,6 +24,17 @@ pub fn alloc_phys_frame(zeroed: bool, align: PageSize) -> Option<PhysAddr> {
     alloc_frame(zeroed, align)
 }
 
+/// Releases the caller's ownership reference to a frame.
+///
+/// # Safety
+///
+/// The frame must have been allocated by `alloc_phys_frame` with the same
+/// page size. The caller must hold an ownership reference and ensure that
+/// releasing it cannot leave any live translation or access to a freed frame.
+pub unsafe fn release_phys_frame(frame: PhysAddr, align: PageSize) {
+    dealloc_frame(frame, align);
+}
+
 pub struct SharedPages {
     pub phys_pages: Vec<PhysAddr>,
     pub align: PageSize,

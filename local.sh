@@ -5,7 +5,7 @@ cd "$(dirname "$0")"
 # 确保 rustup cargo 优先于 homebrew cargo
 export PATH="$HOME/.cargo/bin:$PATH"
 
-RUN_TYPE="${RUN_TYPE:-2}"
+RUN_TYPE="${RUN_TYPE:-4}"
 CMD="${1:-all}"   # build | run | all（默认 all = build + run）
 QEMU_BUILD_DIR="${QEMU_BUILD_DIR:-/Users/liubin/tool/qemu-10.0.2/build}"
 
@@ -45,8 +45,8 @@ else
 fi
 
 case "$RUN_TYPE" in
-    1|2|3) ;;
-    *) echo "错误: 不支持的 RUN_TYPE=$RUN_TYPE (期望 1/2/3)"; exit 1 ;;
+    1|2|3|4) ;;
+    *) echo "错误: 不支持的 RUN_TYPE=$RUN_TYPE (期望 1/2/3/4)"; exit 1 ;;
 esac
 
 # 把 Docker 构建产物 code_*.bin / code_*.elf symlink 到宿主期望名。
@@ -86,10 +86,10 @@ cmd_build() {
 cmd_run() {
     # RUN_TYPE → SMP/MEM/启动盘（可用 SMP=/MEM=/DISK_IMG= 覆盖）
     case "$ARCH:$RUN_TYPE" in
-        riscv64:1)      SMP="${SMP:-1}";  MEM="${MEM:-1G}";  DISK_IMG_DEFAULT="arceos/sdcard-rv.img" ;;
+        riscv64:1|riscv64:4) SMP="${SMP:-1}"; MEM="${MEM:-1G}"; DISK_IMG_DEFAULT="arceos/sdcard-rv.img" ;;
         riscv64:2)      SMP="${SMP:-8}";  MEM="${MEM:-16G}"; DISK_IMG_DEFAULT="arceos/sdcard-rv-pub.img" ;;
         riscv64:3)      SMP="${SMP:-1}";  MEM="${MEM:-1G}"; DISK_IMG_DEFAULT="arceos/alpine-linux-riscv64-ext4fs.img" ;;
-        loongarch64:1)  SMP="${SMP:-1}";  MEM="${MEM:-1G}";  DISK_IMG_DEFAULT="arceos/sdcard-la.img" ;;
+        loongarch64:1|loongarch64:4) SMP="${SMP:-1}"; MEM="${MEM:-1G}"; DISK_IMG_DEFAULT="arceos/sdcard-la.img" ;;
         loongarch64:2)  SMP="${SMP:-12}"; MEM="${MEM:-36G}"; DISK_IMG_DEFAULT="arceos/sdcard-la-pub.img" ;;
         loongarch64:3)  SMP="${SMP:-1}";  MEM="${MEM:-1G}"; DISK_IMG_DEFAULT="arceos/alpine-linux-loongarch64-ext4fs.img" ;;
         *) echo "错误: 不支持的 ARCH/RUN_TYPE 组合: $ARCH / $RUN_TYPE"; exit 1 ;;
@@ -161,12 +161,12 @@ show_usage() {
   all    build + run
 环境变量:
   ARCH      riscv64/loongarch64（也接受 rv/la，默认 riscv64）
-  RUN_TYPE  1=初赛 / 2=决赛线上 / 3=决赛现场  (默认 2)
+  RUN_TYPE  1=初赛 / 2=决赛线上 / 3=决赛现场 / 4=交互式 shell（默认 4）
   LOG       off/warn/info/debug/trace       (默认 warn)
   HOSTFWD   宿主机转发端口，映射到 guest 5555（默认 5555）
   SMP / MEM / DISK_IMG   覆盖 RUN_TYPE 预设（仅影响 run）
 示例:
-  ./local.sh                                  # build + run（决赛线上）
+  ./local.sh                                  # build + run（交互式 shell）
   ARCH=loongarch64 ./local.sh build           # 仅构建 loongarch64
   RUN_TYPE=1 ./local.sh                       # build + run（初赛）
   HOSTFWD=5557 ARCH=loongarch64 ./local.sh run  # 并行跑第二个 QEMU

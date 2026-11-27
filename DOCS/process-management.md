@@ -329,7 +329,7 @@ RV/LA 的 `wait4` 分发到 [`sys_waitpid`](../api/src/imp/task/wait.rs#L75)。�
 | 多线程 exec（专项） | 显式配置多核，让兄弟线程分别运行和阻塞，由其中一个线程 exec | 分开记录线程组剩余数和 `siblings_on_cpu`，核对 `EBUSY` 或新程序入口，而非只看命令是否返回 |
 | 并行 vfork（专项） | 同一父进程的两个创建线程，一子 exec、一子直接退出 | 两个父线程各自在对应孩子完成后恢复；成功 exec 的孩子仍须单独等待退出 |
 
-按仓库工作流，在竞赛 Docker 容器内先运行 `make LOG=warn rv CASES="fork01 execve01 exit_group01 waitpid08"`，再用相同用例运行 `make LOG=warn la CASES="fork01 execve01 exit_group01 waitpid08"`。分别记录架构、核数、libc、跳过项和实际断言；清单收录、能编译或单架构成功，都不等于双架构通过。
+按仓库工作流，在竞赛 Docker 容器内先运行 `make LOG=warn rv RUN_TYPE=1 CASES="fork01 execve01 exit_group01 waitpid08"`，再用相同用例运行 `make LOG=warn la RUN_TYPE=1 CASES="fork01 execve01 exit_group01 waitpid08"`。分别记录架构、核数、libc、跳过项和实际断言；清单收录、能编译或单架构成功，都不等于双架构通过。
 
 <a id="reproduce"></a>
 ## 14. 复现本文比较的方法

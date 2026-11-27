@@ -2,8 +2,9 @@
 //!
 //! A page-granular cache of file data keyed by `(device, inode, generation)` →
 //! `page_index → physical frame`. Frames are populated lazily on first access
-//! (reading one page via the FS `read_at`) and kept resident for the lifetime of
-//! the cache (no eviction — the bench machine has 16 GiB). The cache implements
+//! (reading one page via the FS `read_at`). Under memory pressure, unused cache
+//! objects can give back frames that have never been handed to a user mapping.
+//! The cache implements
 //! [`axmm::FilePageProvider`], so ELF exec maps read-only segments through the
 //! `Backend::FileCache` backend: many processes exec'ing the same binary share
 //! the same physical text/rodata pages, with no per-exec whole-file read or copy.
@@ -37,6 +38,34 @@ use crate::task::{StarryTaskExt, current};
 /// the (sequential) text/rodata access pattern.
 const READAHEAD_PAGES: u64 = 32;
 const PAGE_CACHE_WAIT_LOG_NS: u64 = 2_000_000_000;
+const MIN_FREE_PAGES: usize = 4 * 1024 * 1024 / PAGE_SIZE_4K;
+const MAX_FREE_PAGES: usize = 64 * 1024 * 1024 / PAGE_SIZE_4K;
+
+struct CachePage {
+    frame: PhysAddr,
+    align: PageSize,
+    handed_to_mapping: bool,
+}
+
+impl CachePage {
+    fn allocate(align: PageSize) -> Option<Self> {
+        Some(Self {
+            frame: axmm::alloc_phys_frame(true, align)?,
+            align,
+            handed_to_mapping: false,
+        })
+    }
+}
+
+impl Drop for CachePage {
+    fn drop(&mut self) {
+        if !self.handed_to_mapping {
+            // Only the cache has owned this frame. No user translation can
+            // refer to it, and active cache readers keep the provider alive.
+            unsafe { axmm::release_phys_frame(self.frame, self.align) };
+        }
+    }
+}
 
 /// A per-file page cache: maps page index → owned physical frame.
 pub struct FilePageCache {
@@ -49,8 +78,8 @@ pub struct FilePageCache {
     /// Reads one page (page index → 4 KiB buffer) from the backing file. The
     /// buffer may be partially filled at EOF; callers zero it first.
     read_page: Arc<dyn Fn(u64, &mut [u8]) + Send + Sync>,
-    /// page index → physical frame (cache-owned, never freed in v1).
-    pages: Mutex<BTreeMap<u64, PhysAddr>>,
+    /// page index → physical frame and whether it has left the cache.
+    pages: Mutex<BTreeMap<u64, CachePage>>,
 }
 
 impl FilePageCache {
@@ -81,31 +110,28 @@ impl FilePageCache {
     ///   writeback: file.lock() → pages.lock()  (via invalidate)
     ///
     /// Both paths now acquire `file.lock()` before `pages.lock()`, consistent.
-    fn populate(&self, page_idx: u64, align: PageSize) -> Option<PhysAddr> {
+    fn populate(&self, page_idx: u64, align: PageSize, for_mapping: bool) -> Option<PhysAddr> {
         // Fast path: already cached — brief lock.
         {
-            let pages = self.pages.lock();
-            if let Some(&frame) = pages.get(&page_idx) {
-                return Some(frame);
+            let mut pages = self.pages.lock();
+            if let Some(page) = pages.get_mut(&page_idx) {
+                page.handed_to_mapping |= for_mapping;
+                return Some(page.frame);
             }
         }
 
         // Allocate and read the page OUTSIDE `pages.lock()`.
-        let frame = axmm::alloc_phys_frame(false, align)?;
+        let page = CachePage::allocate(align)?;
         let page_size: usize = align.into();
-        let vaddr: VirtAddr = phys_to_virt(frame);
+        let vaddr: VirtAddr = phys_to_virt(page.frame);
         let buf = unsafe { core::slice::from_raw_parts_mut(vaddr.as_mut_ptr(), page_size) };
-        for b in buf.iter_mut() { *b = 0; }
         (self.read_page)(page_idx, buf);
 
         // Insert; re-check for a concurrent winner.
         let mut pages = self.pages.lock();
-        if let Some(&existing) = pages.get(&page_idx) {
-            // Another thread beat us — use its frame, leak ours.
-            return Some(existing);
-        }
-        pages.insert(page_idx, frame);
-        Some(frame)
+        let page = pages.entry(page_idx).or_insert(page);
+        page.handed_to_mapping |= for_mapping;
+        Some(page.frame)
     }
 
     /// Populate every page of the file. Reads in 128-page (512KB) chunks to
@@ -116,12 +142,10 @@ impl FilePageCache {
         let mut idx: u64 = 0;
         while idx < npages {
             let batch = (npages - idx).min(128) as usize;
-            let mut frames: Vec<PhysAddr> = Vec::with_capacity(batch);
+            let mut frames = Vec::with_capacity(batch);
             for _ in 0..batch {
-                if let Some(f) = axmm::alloc_phys_frame(false, PageSize::Size4K) {
-                    let va = phys_to_virt(f);
-                    unsafe { core::ptr::write_bytes(va.as_mut_ptr(), 0, page_size as usize); }
-                    frames.push(f);
+                if let Some(page) = CachePage::allocate(PageSize::Size4K) {
+                    frames.push(page);
                 } else { break; }
             }
             let n = frames.len();
@@ -129,15 +153,15 @@ impl FilePageCache {
             let mut buf = vec![0u8; n * page_size as usize];
             (self.read_page)(idx, &mut buf);
             let mut pages = self.pages.lock();
-            for (i, &f) in frames.iter().enumerate() {
+            for (i, page) in frames.into_iter().enumerate() {
                 let page_idx = idx + i as u64;
                 if let Entry::Vacant(entry) = pages.entry(page_idx) {
-                    let va = phys_to_virt(f);
+                    let va = phys_to_virt(page.frame);
                     let pg =
                         unsafe { core::slice::from_raw_parts_mut(va.as_mut_ptr(), page_size as usize) };
                     let off = i * page_size as usize;
                     pg.copy_from_slice(&buf[off..off + page_size as usize]);
-                    entry.insert(f);
+                    entry.insert(page);
                 }
             }
             idx += n as u64;
@@ -164,7 +188,7 @@ impl FilePageCache {
             let cur = offset + done;
             let page_idx = cur / page_size;
             let page_off = (cur % page_size) as usize;
-            let frame = match self.populate(page_idx, PageSize::Size4K) {
+            let frame = match self.populate(page_idx, PageSize::Size4K, false) {
                 Some(f) => f,
                 None => break,
             };
@@ -183,7 +207,7 @@ impl FilePageProvider for FilePageCache {
         let page_size: usize = align.into();
         let page_idx = file_offset / page_size as u64;
 
-        let frame = self.populate(page_idx, align)?;
+        let frame = self.populate(page_idx, align, true)?;
 
         // Read-ahead: warm the next few sequential pages so subsequent faults
         // hit the cache. Bounded by EOF.
@@ -193,7 +217,7 @@ impl FilePageProvider for FilePageCache {
             if idx >= npages {
                 break;
             }
-            let _ = self.populate(idx, align);
+            let _ = self.populate(idx, align, false);
         }
         Some(frame)
     }
@@ -202,6 +226,54 @@ impl FilePageProvider for FilePageCache {
 /// Global registry: file identity → its page cache.
 static FILE_PAGE_CACHE: RwLock<BTreeMap<(u64, u64, u64), Arc<FilePageCache>>> =
     RwLock::new(BTreeMap::new());
+
+/// Reclaims unused file cache frames below the free-page reserve.
+/// Returns the number of physical pages actually returned to the allocator.
+pub fn reclaim_file_cache_under_pressure() -> usize {
+    let allocator = axalloc::global_allocator();
+    let available = allocator.available_pages();
+    if available >= MAX_FREE_PAGES {
+        return 0;
+    }
+    let total = available.saturating_add(allocator.used_pages());
+    let reserve = (total / 100).clamp(MIN_FREE_PAGES, MAX_FREE_PAGES);
+    if available >= reserve {
+        return 0;
+    }
+
+    // Allow one reclaimer at a time, without making clone wait on the registry.
+    let Some(mut registry) = FILE_PAGE_CACHE.try_write() else {
+        return 0;
+    };
+    let mut remaining = reserve.saturating_sub(allocator.available_pages());
+    let mut reclaimed = 0;
+    for provider in registry.values_mut() {
+        if remaining == 0 {
+            break;
+        }
+        // Under the registry lock, exclusive ownership rules out user VMAs,
+        // prefetch and read_bytes, which can access frames without pages.lock().
+        if let Some(provider) = Arc::get_mut(provider) {
+            provider.pages.get_mut().retain(|_, page| {
+                if remaining == 0 || page.handed_to_mapping {
+                    return true;
+                }
+                let size: usize = page.align.into();
+                let pages = size / PAGE_SIZE_4K;
+                reclaimed += pages;
+                remaining = remaining.saturating_sub(pages);
+                false
+            });
+        }
+    }
+    drop(registry);
+    if reclaimed > 0 {
+        axlog::debug!(
+            "file page cache reclaimed {reclaimed} pages (free before={available}, reserve={reserve})"
+        );
+    }
+    reclaimed
+}
 struct ActiveFileWriteOwner {
     op: &'static str,
     path: Option<Arc<str>>,
@@ -437,9 +509,8 @@ pub fn get_or_create_file_cache(path: &str) -> LinuxResult<Arc<FilePageCache>> {
     }
 }
 
-/// Drops all registry entries. Live `Backend::FileCache` mappings keep their
-/// `Arc<FilePageCache>` (and frames) alive until unmapped; frames are never
-/// reclaimed in v1 regardless.
+/// Drops registry ownership. Active users keep their providers alive.
 pub fn clear_file_page_cache() {
-    FILE_PAGE_CACHE.write().clear();
+    let removed = core::mem::take(&mut *FILE_PAGE_CACHE.write());
+    drop(removed);
 }

@@ -848,6 +848,27 @@ impl AddrSpace {
                         // virtual address, with the same page size and `flags`.
                         #[cfg(feature = "cow")]
                         {
+                            let child_mapping = new_aspace.pt.map(
+                                vaddr,
+                                paddr,
+                                page_size,
+                                if writable_area { cow_flags } else { area.flags() },
+                            );
+                            match child_mapping {
+                                Ok(tlb) => tlb.ignore(),
+                                Err(err) => {
+                                    // Earlier parent PTEs in this area may already
+                                    // have been downgraded for COW.
+                                    #[cfg(target_arch = "riscv64")]
+                                    if needs_parent_tlb_sync {
+                                        axhal::arch::shootdown_tlb_range(area.start(), area.size());
+                                    }
+                                    return Err(match err {
+                                        PagingError::NoMemory => AxError::NoMemory,
+                                        _ => AxError::BadAddress,
+                                    });
+                                }
+                            }
                             frame_table().inc_ref(paddr);
                             if writable_area {
                                 self.pt
@@ -863,17 +884,6 @@ impl AddrSpace {
                                     needs_parent_tlb_sync = true;
                                 }
                             }
-                            new_aspace
-                                .pt
-                                .map(
-                                    vaddr,
-                                    paddr,
-                                    page_size,
-                                    if writable_area { cow_flags } else { area.flags() },
-                                )
-                                .map(|tlb| tlb.ignore())
-                                .expect("map failed");
-
                             continue;
                         }
                     }

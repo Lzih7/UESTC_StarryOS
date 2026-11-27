@@ -60,31 +60,31 @@ make rv
 make la
 
 # 运行指定 LTP case
-make rv CASES="accept01 bind05"
-make la CASES="access01 clock_getres01"
+make rv RUN_TYPE=1 CASES="accept01 bind05"
+make la RUN_TYPE=1 CASES="access01 clock_getres01"
 
 # 运行 other 测试集
-make rv CASES="other"
-make la CASES="other"
+make rv RUN_TYPE=1 CASES="other"
+make la RUN_TYPE=1 CASES="other"
 
 # 进入 Docker 环境
 make docker
 ```
 
-### 启动流程与比赛阶段（RUN_TYPE）
+### 交互式启动（RUN_TYPE=4）
 
-`make rv` / `make la` 启动后执行初始化脚本（默认 `2.sh`）：先跑 cagent/buildstorm 测试，结束后自动进入交互 shell（`exit` 后会自动重新拉起），便于手动调试。
-
-比赛阶段由 `RUN_TYPE` 切换（1=初赛 / 2=决赛线上 / 3=决赛现场），默认 `2`：
+默认启动模式为 `RUN_TYPE=4`。在交互终端运行，或者先用 `make docker` 进入容器。选择一个架构启动。
 
 ```bash
-make rv                  # 默认：决赛线上 (RV SMP=8 MEM=16G)
-make rv RUN_TYPE=1       # 初赛 (SMP=1 MEM=1G)
-make la RUN_TYPE=3       # 决赛现场 (LA SMP=12 MEM=36G)
-
-# 如需观察内核日志，可追加 LOG=info / LOG=debug
-make rv RUN_TYPE=1 LOG=info
+make rv
+make la
 ```
+
+内核挂载文件系统后，在 tmpfs 的 `/tmp/starry-bin` 建立 BusyBox 命令链接，再进入交互式 shell。该目录与系统命令目录均在 `PATH` 中。看到 `starry#` 后可直接输入 `ls /`、`pwd` 或 `cat` 等命令，输入 `exit` 会关闭 QEMU。两个架构默认各用 1 核、1 GiB，可以通过 `RV_SMP`、`RV_MEM` 或 `LA_SMP`、`LA_MEM` 覆盖。手动试用时可加 `SNAPSHOT=y`，磁盘写入会留在临时快照里。
+
+镜像缺少 `/bin/sh` 时，交互启动会创建指向 BusyBox 的符号链接，供带 `#!/bin/sh` 的脚本使用。例如在 `/musl` 中可以手动运行 `ENOUGH=50000 ./lmbench_testcode.sh`。
+
+其他模式由 `RUN_TYPE=1`（初赛）、`RUN_TYPE=2`（决赛线上）和 `RUN_TYPE=3`（决赛现场）选择。
 
 ### 磁盘镜像
 
@@ -95,6 +95,7 @@ make rv RUN_TYPE=1 LOG=info
 | 1（初赛） | `arceos/sdcard-rv.img` | `arceos/sdcard-la.img` |
 | 2（决赛线上） | `arceos/sdcard-rv-pub.img` | `arceos/sdcard-la-pub.img` |
 | 3（决赛现场） | `arceos/alpine-linux-riscv64-ext4fs.img` | `arceos/alpine-linux-loongarch64-ext4fs.img` |
+| 4（默认，交互式 shell） | `arceos/sdcard-rv.img` | `arceos/sdcard-la.img` |
 
 如需覆盖，可通过 `DISK_IMG` 指定（相对于 `arceos/` 目录或绝对路径）：
 
@@ -118,12 +119,12 @@ make -C arceos clean; make clean && make rv RUN_TYPE=1 CASES="other" LOG=warn SN
 make -C arceos clean; make clean && make la RUN_TYPE=1 CASES="other" LOG=warn SNAPSHOT=y | tee la.log
 ```
 
-**决赛模式**（默认 `RUN_TYPE=2`，SMP=8/12 MEM=16G/36G）：
+**决赛模式**（`RUN_TYPE=2`，SMP=8/12 MEM=16G/36G）：
 
 ```bash
 # 全量测试
-make -C arceos clean; make clean && make rv LOG=warn SNAPSHOT=y | tee rv.log
-make -C arceos clean; make clean && make la LOG=warn SNAPSHOT=y | tee la.log
+make -C arceos clean; make clean && make rv RUN_TYPE=2 LOG=warn SNAPSHOT=y | tee rv.log
+make -C arceos clean; make clean && make la RUN_TYPE=2 LOG=warn SNAPSHOT=y | tee la.log
 ```
 
 > `SNAPSHOT=y` 确保 QEMU 写操作不穿透到镜像文件，保持测试盘干净。

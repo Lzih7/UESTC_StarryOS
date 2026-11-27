@@ -1,7 +1,7 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use alloc::sync::Arc;
-use axerrno::{LinuxError, LinuxResult};
+use axerrno::{AxError, LinuxError, LinuxResult};
 use axfs_ng::FS_CONTEXT;
 use axhal::arch::{TrapFrame, UspaceContext};
 #[cfg(target_arch = "loongarch64")]
@@ -16,6 +16,7 @@ use bitflags::bitflags;
 use linux_raw_sys::general::*;
 use starry_core::{
     mm::copy_from_kernel,
+    page_cache::reclaim_file_cache_under_pressure,
     task::{ProcessData, StarryTaskExt, ThreadData, add_thread_to_table, new_user_task},
 };
 
@@ -90,11 +91,6 @@ bitflags! {
     }
 }
 
-/// 每隔 N 次 fork 主动回收一次 tmpfs 内存，防止 fork 风暴时 OOM。
-/// 开启 COW 后 fork 不再复制数据页，内存压力大幅降低，调大间隔减少干扰。
-static FORK_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-const FORK_RECLAIM_INTERVAL: usize = 500;
-
 #[cfg(target_arch = "loongarch64")]
 const HEAVY_FORK_WAIT_WARN_NS: u64 = 500_000_000;
 #[cfg(target_arch = "loongarch64")]
@@ -128,15 +124,6 @@ pub fn sys_clone(
 ) -> LinuxResult<isize> {
     debug!("[sys_clone] fork start: flags={:#x}, stack={:#x}, pid={}",
         flags, stack, current().id().as_u64());
-
-    // 预判式回收：fork 频繁时主动释放 tmpfs 避免 OOM
-    // 2.sh（RUN_TYPE=2）预热了工具链到 tmpfs，不能 truncate
-    if option_env!("RUN_TYPE") != Some("2") {
-        let n = FORK_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        if n % FORK_RECLAIM_INTERVAL == 0 {
-            starry_core::vfs::reclaim_all_tmpfs();
-        }
-    }
 
     const FLAG_MASK: u32 = 0xff;
     const NAMESPACE_FLAGS: CloneFlags = CloneFlags::NEWNS
@@ -193,6 +180,8 @@ pub fn sys_clone(
         None
     };
 
+    reclaim_file_cache_under_pressure();
+
     let curr = current();
     let ext = StarryTaskExt::of(&curr);
     let mut new_task = new_user_task(curr.name(), new_uctx, set_child_tid);
@@ -243,27 +232,12 @@ pub fn sys_clone(
             // 但子进程拿一份独立的 COW 地址空间副本，避免 exec 覆盖父进程的
             // `ProcessData.aspace` 容器本身。这样比 Linux 共享 VM 语义更保守，
             // 但能保持 `posix_spawn`/`cargo` 链路稳定。
-            let mut aspace = {
-                let result = ext.process_data().aspace.lock().try_clone();
-                match result {
-                    Ok(a) => a,
-                    Err(err) => {
-                        #[cfg(target_arch = "loongarch64")]
-                        {
-                            // BuildStorm keeps the active Cargo target directory on tmpfs.
-                            // reclaim_all_tmpfs() truncates every regular tmpfs file, so using
-                            // it as a COW-clone retry mechanism destroys live .rmeta/.rlib files.
-                            // Keep RUN_TYPE=2 failures observable instead of corrupting the
-                            // build tree; other run types retain the existing OOM fallback.
-                            if option_env!("RUN_TYPE") == Some("2") {
-                                warn!("[LA_COW_CLONE_FAIL] err={err:?}");
-                                return Err(err.into());
-                            }
-                        }
-                        starry_core::vfs::reclaim_all_tmpfs();
-                        ext.process_data().aspace.lock().try_clone()?
-                    }
+            let result = ext.process_data().aspace.lock().try_clone();
+            let mut aspace = match result {
+                Err(AxError::NoMemory) if reclaim_file_cache_under_pressure() > 0 => {
+                    ext.process_data().aspace.lock().try_clone()?
                 }
+                other => other?,
             };
             copy_from_kernel(&mut aspace)?;
             Arc::new(Mutex::new(aspace))

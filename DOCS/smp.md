@@ -14,9 +14,10 @@ Starry 的 SMP（对称多处理）让多个 CPU 运行同一个内核。每个 
 
 | 顶层入口使用的默认配置 | `make rv` | `make la` |
 | --- | --- | --- |
-| `RUN_TYPE=1`（默认） | 1 核、1 GiB | 1 核、1 GiB |
+| `RUN_TYPE=1` | 1 核、1 GiB | 1 核、1 GiB |
 | `RUN_TYPE=2` | 8 核、16 GiB | 12 核、36 GiB |
 | `RUN_TYPE=3` | 1 核、1 GiB | 1 核、1 GiB |
+| `RUN_TYPE=4`（默认） | 1 核、1 GiB | 1 核、1 GiB |
 
 `make rv`、`make rv_build` 从 `RV_SMP` 取核数，LA 对应入口从 `LA_SMP` 取值。直接在顶层执行 `make qemu` 时才使用该入口的 `SMP` 值。单独替换 QEMU 的 `-smp` 会与内核的启动计数和每核数组尺寸脱节。两个真机构建入口均传入 `SMP=1`。2K1000LA 平台的次核启动和 IPI 路由当前仍是占位实现。[各场景预设](../Makefile#L9) · [架构入口与真机参数](../Makefile#L92) · [直接 QEMU 入口](../Makefile#L127) · [2K1000LA 平台](../arceos/modules/axhal/src/platform/loongarch64_ls2k1000/mp.rs)
 

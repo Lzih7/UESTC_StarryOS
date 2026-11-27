@@ -1011,7 +1011,9 @@ BASE 已有 `ShmInner`、`ShmManager`、key↔shmid、shmid→对象、pid↔挂
 
 [core/src/vfs/tmp.rs](../core/src/vfs/tmp.rs#L57) 新增全局可回收文件系统弱引用列表，`reclaim_all_tmpfs()` 遍历所有注册 tmpfs，调用 `set_len(0)` 截断普通文件。
 
-它用于 clone 前周期性尝试、克隆失败重试，以及 [drop_caches](../core/src/vfs/proc.rs#L661)。RUN_TYPE=2 的主动周期回收被跳过；LA RUN_TYPE=2 的克隆失败也直接返回，避免破坏 Cargo 放在 tmpfs 的 `.rmeta/.rlib`。当前 RV 的克隆失败回退仍可能执行全 tmpfs 回收。
+在本文的分析快照中，clone 前的周期性回收和地址空间复制失败后的重试都会调用它，部分运行配置例外。当前工作树已移除这两处自动截断。tmpfs 的截断入口由 [drop_caches](../core/src/vfs/proc.rs#L661) 的显式写入触发。
+
+当前 `sys_clone` 在分配新任务前，以页分配器的可用页数判断内存压力。水位取页分配器总页数的 1%，下限为 4 MiB，上限为 64 MiB，RV 和 LA 使用同一套策略。低于水位时，回收器从仅由注册表持有的文件缓存中释放从未交给用户映射的缓存帧，目标是补足水位差额。已交给映射的帧仍保留，直到有覆盖其映射和 TLB 生命周期的回收机制。地址空间复制只有在返回 `NoMemory` 且本轮实际回收到页时才重试一次。[水位与页回收](../core/src/page_cache.rs) · [clone 调用点](../api/src/imp/task/clone.rs)
 
 这是破坏文件内容的应急策略，不能描述成 Linux 那种丢弃可重建缓存且保持 tmpfs 文件数据的 reclaim。并且 DenseFile 的 `Vec::truncate(0)` 只缩小长度、不保证释放 capacity，不能把“截断了文件”直接等同于“对应容量已全部归还分配器”。
 
@@ -1019,7 +1021,7 @@ tmpfs 新 inode 引入创建时间，配合缓存 generation 区分 inode 复用
 
 ### 14.2 drop_caches 与 meminfo 的含义
 
-`drop_caches` 同时截断 tmpfs 并清空文件页缓存注册表，但后者不等于回收帧，见第 3.5 节。
+`drop_caches` 同时截断 tmpfs 并清空文件页缓存注册表。当前缓存对象销毁时会归还从未交给用户映射的帧，仍被访问的缓存对象由外部引用继续持有。
 
 [meminfo](../core/src/vfs/proc.rs#L488) 把部分分配器数据转成 Linux 风格字段，但 Cached/Shmem/PageTables/Swap 等仍是固定 0；`meminfo2` 使用上游用途统计接口输出分类。`/proc/[pid]/maps` 仍是固定 vdso 文本，不能用于验证真实 VMA 布局；真实定位应使用新增 `describe_vaddr()` 或专门遍历地址空间。
 

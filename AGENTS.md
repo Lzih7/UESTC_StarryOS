@@ -19,10 +19,10 @@ make rv          # riscv64
 make la          # loongarch64
 
 # Run with specific cases
-make rv CASES="accept01 bind05"
-make la CASES="access01 clock_getres01"
-make rv CASES="other"          # non-LTP group
-make la CASES="cyclictest-glibc"  # individual other suite
+make rv RUN_TYPE=1 CASES="accept01 bind05"
+make la RUN_TYPE=1 CASES="access01 clock_getres01"
+make rv RUN_TYPE=1 CASES="other"          # non-LTP group
+make la RUN_TYPE=1 CASES="cyclictest-glibc"  # individual other suite
 
 # Preferred instrumentation run
 make LOG=warn rv
@@ -53,7 +53,7 @@ docker run --rm --platform linux/amd64 \
   -v "$(pwd):/code" \
   -w /code --privileged \
   zhouzhouyi/os-contest:20260510 \
-  make rv CASES="accept01"
+  make rv RUN_TYPE=1 CASES="accept01"
 
 docker stop $(docker ps -q --filter ancestor=zhouzhouyi/os-contest:20260510) 2>/dev/null; true
 
@@ -61,7 +61,7 @@ docker run --rm --platform linux/amd64 \
   -v "$(pwd):/code" \
   -w /code --privileged \
   zhouzhouyi/os-contest:20260510 \
-  make la CASES="accept01"
+  make la RUN_TYPE=1 CASES="accept01"
 ```
 
 Before each Docker run, stop leftover containers first.

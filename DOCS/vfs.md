@@ -324,7 +324,7 @@ flowchart TD
 | 挂载视图 | 在临时目录挂 tmpfs，再 bind 到第二个目录，分别核对两侧的数据、两个 proc 挂载入口的输出、卸载后的可见目录。初赛脚本在 LA/glibc 显式跳过 `fs_bind_move*`、`fs_bind_rbind*`。[跳过条件](../src/1.sh#L154) |
 | pipe 到文件 | 在两个架构分别检查 `splice` 返回的字节数、目标长度、最终偏移和内容，覆盖文件需要扩长的情况。 |
 
-用例名称可在 [RV 清单](../src/rv_case) 与 [LA 清单](../src/la_case) 中核对。按项目流程，在竞赛 Docker 容器中先运行 `make LOG=warn rv CASES="open10 dup01 pread01 getdents01 fsync01"`，再以相同 CASES 运行 `make LOG=warn la`。记录每个 libc 的断言、失败与跳过项。
+用例名称可在 [RV 清单](../src/rv_case) 与 [LA 清单](../src/la_case) 中核对。按项目流程，在竞赛 Docker 容器中先运行 `make LOG=warn rv RUN_TYPE=1 CASES="open10 dup01 pread01 getdents01 fsync01"`，再以相同 CASES 运行 `make LOG=warn la RUN_TYPE=1`。记录每个 libc 的断言、失败与跳过项。
 
 <a id="reproduce"></a>
 

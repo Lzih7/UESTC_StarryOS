@@ -6,9 +6,9 @@ MEM ?= 16G
 MODE ?= release
 LOG ?= off
 FEATURES ?= net,fs,page-alloc-64g,smp,rtc
-# RUN_TYPE 预设：1=2026 初赛(SMP=1,MEM=1G)  2=2026 决赛线上(现有配置)  3=2026 决赛现场(同决赛线上，如需调整改这里)
-RUN_TYPE ?= 1
-ifeq ($(RUN_TYPE),1)
+# RUN_TYPE 预设：1=初赛，2=决赛线上，3=决赛现场，4=交互式 shell。
+RUN_TYPE ?= 4
+ifneq ($(filter 1 3 4,$(RUN_TYPE)),)
 	RV_SMP ?= 1
 	RV_MEM ?= 1G
 	LA_SMP ?= 1
@@ -18,11 +18,6 @@ else ifeq ($(RUN_TYPE),2)
 	RV_MEM ?= 16G
 	LA_SMP ?= 12
 	LA_MEM ?= 36G
-else ifeq ($(RUN_TYPE),3)
-	RV_SMP ?= 1
-	RV_MEM ?= 1G
-	LA_SMP ?= 1
-	LA_MEM ?= 1G
 endif
 
 CASES ?=
@@ -52,7 +47,7 @@ DIR := $(notdir $(CURDIR))
 # 启动盘按 RUN_TYPE + ARCH 直接写死（仍可用 DISK_IMG=... 覆盖）
 ifeq ($(ARCH), riscv64)
 	QEMU_ARGS := BUS=mmio
-	ifeq ($(RUN_TYPE),1)
+	ifneq ($(filter 1 4,$(RUN_TYPE)),)
 		DISK_IMG ?= sdcard-rv.img
 	else ifeq ($(RUN_TYPE),2)
 		DISK_IMG ?= sdcard-rv-pub.img
@@ -61,7 +56,7 @@ ifeq ($(ARCH), riscv64)
 	endif
 else ifeq ($(ARCH), loongarch64)
 	QEMU_ARGS :=
-	ifeq ($(RUN_TYPE),1)
+	ifneq ($(filter 1 4,$(RUN_TYPE)),)
 		DISK_IMG ?= sdcard-la.img
 	else ifeq ($(RUN_TYPE),2)
 		DISK_IMG ?= sdcard-la-pub.img

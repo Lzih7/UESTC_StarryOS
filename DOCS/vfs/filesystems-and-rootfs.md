@@ -13,13 +13,14 @@
 
 ### 第一步：QEMU 把宿主机镜像接成块设备
 
-顶层 Makefile 默认 `RUN_TYPE=1`，导出 `BLK=y`。`make rv` 和 `make la` 分别设置架构，再将选中的 `DISK_IMG` 传给 `make -C arceos … run`。因此表中的默认相对文件名由 QEMU 在 `arceos/` 工作目录下打开，也可以用绝对路径覆盖，例如 `make rv DISK_IMG=/absolute/path/rootfs.img`。[镜像选择](../../Makefile#L52) · [传递给 ArceOS](../../Makefile#L127)
+当前工作树的顶层 Makefile 默认 `RUN_TYPE=4`，导出 `BLK=y`。`make rv` 和 `make la` 分别设置架构，再将选中的 `DISK_IMG` 传给 `make -C arceos … run`。表中的默认相对文件名由 QEMU 在 `arceos/` 工作目录下打开，也可以用绝对路径覆盖，例如 `make rv DISK_IMG=/absolute/path/rootfs.img`。[镜像选择](../../Makefile#L46) · [传递给 ArceOS](../../Makefile#L122)
 
 | RUN_TYPE | RISC-V 镜像 | LoongArch 镜像 |
 | --- | --- | --- |
 | 1 | `sdcard-rv.img` | `sdcard-la.img` |
 | 2 | `sdcard-rv-pub.img` | `sdcard-la-pub.img` |
 | 3 | `alpine-linux-riscv64-ext4fs.img` | `alpine-linux-loongarch64-ext4fs.img` |
+| 4（默认） | `sdcard-rv.img` | `sdcard-la.img` |
 
 QEMU 的 `-drive id=disk0,if=none,format=raw,file=…` 指定扇区数据来自哪个文件，`-device virtio-blk-…,drive=disk0` 把这块盘呈现给客户机。RV 默认用 MMIO，对应 `virtio-blk-device`；LA 默认用 PCI，对应 `virtio-blk-pci`。客户机只收到块设备，宿主机的镜像文件名到这一层就不再参与查找。显式设置 `SNAPSHOT=y` 时，客户机写入进入 QEMU 临时层，原镜像保留启动前的内容。[QEMU 参数](../../arceos/scripts/make/qemu.mk#L49) · [总线选择](../../arceos/scripts/make/qemu.mk#L6) · [默认 PCI 配置](../../arceos/Makefile#L56)
 
