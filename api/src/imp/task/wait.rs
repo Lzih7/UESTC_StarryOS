@@ -126,7 +126,7 @@ pub fn sys_waitpid(pid: i32, exit_code_ptr: UserPtr<i32>, options: u32) -> Linux
                 child.free();
             }
             if let Some(exit_code) = exit_code {
-                *exit_code = child.exit_code();
+                *exit_code = child.data::<ProcessData>().unwrap().exit_status(child);
             }
             return Ok(child.pid() as _);
         } else if options.contains(WaitOptions::WNOHANG) {

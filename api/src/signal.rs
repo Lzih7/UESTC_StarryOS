@@ -9,7 +9,7 @@ use axhal::{
     trap::{POST_TRAP, register_trap_handler},
 };
 use axprocess::{Process, ProcessGroup, Thread};
-use axsignal::{SignalInfo, SignalOSAction, SignalSet};
+use axsignal::{SignalInfo, SignalOSAction, SignalSet, Signo};
 use axtask::current;
 use starry_core::{
     mm::access_user_memory,
@@ -71,19 +71,22 @@ pub fn check_signals(tf: &mut TrapFrame, restore_blocked: Option<SignalSet>) -> 
     let signo = sig.signo();
     match os_action {
         SignalOSAction::Terminate => {
-            do_exit(128 + signo as i32, true);
+            force_exit_current(signo);
         }
         SignalOSAction::CoreDump => {
-            if let Err(err) = write_core_dump() {
-                warn!("write core dump failed: {:?}", err);
+            match write_core_dump() {
+                Ok(()) => do_exit(signo as i32 | 0x80, true),
+                Err(err) => {
+                    warn!("write core dump failed: {:?}", err);
+                    force_exit_current(signo);
+                }
             }
-            do_exit(128 + signo as i32, true);
         }
         SignalOSAction::Stop => {
             let curr = current();
             let process = StarryTaskExt::of(&curr).thread.process();
             let Some(proc_data) = process.data::<ProcessData>() else {
-                do_exit(1, true);
+                do_exit(1 << 8, true);
             };
 
             // 中文注释：先把 stop 事件记到进程上，再唤醒父进程里的 waitpid。
@@ -134,16 +137,12 @@ fn post_trap_callback(tf: &mut TrapFrame, from_user: bool) {
     let curr = current();
     if curr.exit_pending() {
         let ext = StarryTaskExt::of(&curr);
-        let exit_code = ext
-            .process_data()
-            .group_exit_code
-            .load(Ordering::Acquire);
         // execve de-thread publishes a thread-only request (no group code),
         // while exit_group publishes the process-wide code first.
-        if exit_code == i32::MIN {
-            do_exit(0, false);
-        } else {
+        if let Some(exit_code) = ext.process_data().group_exit_status() {
             do_exit(exit_code, true);
+        } else {
+            do_exit(0, false);
         }
     }
     if BLOCK_NEXT_SIGNAL_CHECK.swap(false, Ordering::SeqCst) {
@@ -154,8 +153,8 @@ fn post_trap_callback(tf: &mut TrapFrame, from_user: bool) {
 }
 
 /// 直接终止当前进程，不通过信号机制。用于 SIGSEGV 死循环等无法正常处理信号的情况。
-pub fn force_exit_current(exit_code: i32) -> ! {
-    do_exit(exit_code, true)
+pub fn force_exit_current(signo: Signo) -> ! {
+    do_exit(signo as i32, true)
 }
 
 pub fn send_signal_thread(thr: &Thread, sig: SignalInfo) -> LinuxResult<()> {

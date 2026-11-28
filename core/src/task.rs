@@ -40,6 +40,9 @@ use crate::{
 
 pub use stat::TaskStat;
 
+/// Sentinel for a process that has not requested a group exit.
+pub const NO_GROUP_EXIT: i32 = i32::MIN;
+
 /// Create a new user task.
 pub fn new_user_task(
     name: &str,
@@ -345,7 +348,7 @@ pub struct ProcessData {
     /// CPU pin：>=0 时进程及子线程只在该 CPU 上运行。
     /// init 脚本通过 `STARRY_PIN_CPU=N` 环境变量控制。
     pub cpu_pin: AtomicI32,
-    /// exit_group 发起者保存进程退出状态。`i32::MIN` 表示尚未开始组退出。
+    /// First group-exit request, encoded as a wait status.
     pub group_exit_code: AtomicI32,
     /// 进程的 nice 值，范围 [-20, 19]，由 `setpriority(2)` 设置、fork 继承、execve 保留。
     pub nice: AtomicI32,
@@ -404,7 +407,7 @@ impl ProcessData {
             madvise_dodump_ranges: RwLock::new(Vec::new()),
             wipe_on_fork_ranges: RwLock::new(Vec::new()),
             cpu_pin: AtomicI32::new(-1),
-            group_exit_code: AtomicI32::new(i32::MIN),
+            group_exit_code: AtomicI32::new(NO_GROUP_EXIT),
             nice: AtomicI32::new(0),
         }
     }
@@ -433,6 +436,18 @@ impl ProcessData {
     /// signal other than SIGCHLD to its parent upon termination.
     pub fn is_clone_child(&self) -> bool {
         self.exit_signal != Some(Signo::SIGCHLD)
+    }
+
+    /// Wait status published by the first caller to request a group exit.
+    pub fn group_exit_status(&self) -> Option<i32> {
+        let status = self.group_exit_code.load(Ordering::Acquire);
+        (status != NO_GROUP_EXIT).then_some(status)
+    }
+
+    /// Wait status from the group exit request or the last ordinary thread exit.
+    pub fn exit_status(&self, process: &Process) -> i32 {
+        // axprocess stops updating its exit code once the group is marked exited.
+        self.group_exit_status().unwrap_or_else(|| process.exit_code())
     }
 
     /// 记录一个默认 stop 信号，让父进程后续可通过 `waitpid(WUNTRACED)` 观察到。

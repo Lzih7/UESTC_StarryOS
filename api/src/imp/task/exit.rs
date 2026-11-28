@@ -5,10 +5,10 @@ use alloc::{sync::Arc, vec::Vec};
 use axprocess::Pid;
 use axsignal::{SignalInfo, Signo};
 use axtask::current;
-use linux_raw_sys::general::{CLD_EXITED, CLD_KILLED, SI_KERNEL, robust_list_head};
+use linux_raw_sys::general::{CLD_DUMPED, CLD_EXITED, CLD_KILLED, SI_KERNEL, robust_list_head};
 use starry_core::{
     futex::FutexKey,
-    task::{ProcessData, StarryTaskExt, ThreadData},
+    task::{NO_GROUP_EXIT, ProcessData, StarryTaskExt, ThreadData},
 };
 
 use crate::{
@@ -20,17 +20,14 @@ use crate::{
     signal::{send_signal_process, send_signal_thread},
 };
 
-fn sigchld_code_and_status(exit_code: i32) -> (i32, i32) {
-    if exit_code & 0xff == 0 {
-        // 中文注释：普通 `exit(n)` 在内核里保存的是 wait status，
-        // 这里需要还原成 `siginfo_t.si_status` 期望的纯退出码。
-        (CLD_EXITED as i32, (exit_code >> 8) & 0xff)
-    } else if exit_code >= 128 {
-        // 中文注释：当前信号终止路径保存的是 `128 + signo` 风格状态，
-        // 先按最小修复还原出实际信号编号，供 `SIGCHLD` handler 判断来源。
-        (CLD_KILLED as i32, exit_code - 128)
+fn sigchld_code_and_status(wait_status: i32) -> (i32, i32) {
+    let signal = wait_status & 0x7f;
+    if signal == 0 {
+        (CLD_EXITED as i32, wait_status >> 8)
+    } else if wait_status & 0x80 != 0 {
+        (CLD_DUMPED as i32, signal)
     } else {
-        (CLD_EXITED as i32, exit_code & 0xff)
+        (CLD_KILLED as i32, signal)
     }
 }
 
@@ -45,8 +42,6 @@ fn fill_sigchld_siginfo(sig: &mut SignalInfo, child_pid: Pid, child_uid: u32, ex
     }
 }
 
-const NO_GROUP_EXIT: i32 = i32::MIN;
-
 /// Publish one process-wide exit request and wake every sibling through the
 /// scheduler, regardless of the concrete wait queue on which it is blocked.
 fn prepare_group_exit(
@@ -59,12 +54,7 @@ fn prepare_group_exit(
         return requested_code;
     };
     if !group_exit {
-        let published = data.group_exit_code.load(Ordering::Acquire);
-        return if published == NO_GROUP_EXIT {
-            requested_code
-        } else {
-            published
-        };
+        return data.group_exit_status().unwrap_or(requested_code);
     }
 
     let winner = data
@@ -179,7 +169,7 @@ pub fn do_exit(exit_code: i32, group_exit: bool) -> ! {
                 drop(aspace);
             }
         }
-        let process_exit_code = effective_exit_code;
+        let process_exit_code = ext.process_data().exit_status(process);
         process.exit();
         if let Some(parent) = process.parent() {
             if let Some(signo) = process.data::<ProcessData>().and_then(|it| it.exit_signal) {
@@ -305,7 +295,7 @@ pub fn do_exit(exit_code: i32, group_exit: bool) -> ! {
         {
             warn!("flush shared file mappings failed: {:?}", err);
         }
-        let process_exit_code = effective_exit_code;
+        let process_exit_code = ext.process_data().exit_status(process);
         process.exit();
         if let Some(parent) = process.parent() {
             if let Some(signo) = process.data::<ProcessData>().and_then(|it| it.exit_signal) {
@@ -340,9 +330,9 @@ pub fn do_exit(exit_code: i32, group_exit: bool) -> ! {
 }
 
 pub fn sys_exit(exit_code: i32) -> ! {
-    do_exit(exit_code << 8, false)
+    do_exit((exit_code & 0xff) << 8, false)
 }
 
 pub fn sys_exit_group(exit_code: i32) -> ! {
-    do_exit(exit_code << 8, true)
+    do_exit((exit_code & 0xff) << 8, true)
 }

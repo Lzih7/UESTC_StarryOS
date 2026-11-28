@@ -67,7 +67,7 @@ fn handle_page_fault(vaddr: VirtAddr, access_flags: MappingFlags, is_user: bool)
         warn!("[PF_FAIL] pid={} tid={} vaddr={:#x} flags={:?}", pid, tid, vaddr.as_usize(), access_flags);
         // 无法处理的页错误 → 直接杀进程，避免无限重试。
         // 不能在 user 态发 SIGSEGV——进程可能已经在信号处理中，传回去也是死循环。
-        force_exit_current(139);
+        force_exit_current(Signo::SIGSEGV);
     }
 
     // 必须返回 true，否则 trap handler 会 panic
@@ -104,7 +104,7 @@ fn handle_address_error(badv: VirtAddr, era: VirtAddr, _from_user: bool) -> bool
         badv.as_usize(),
         badv_area
     );
-    force_exit_current(139);
+    force_exit_current(Signo::SIGSEGV);
 }
 
 pub fn log_unhandled_user_exception(

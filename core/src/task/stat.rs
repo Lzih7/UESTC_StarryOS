@@ -101,7 +101,7 @@ impl TaskStat {
             session,
             num_threads: process.threads().len() as u32,
             exit_signal: proc_data.exit_signal.unwrap_or(Signo::SIGCHLD) as u8,
-            exit_code: process.exit_code(),
+            exit_code: proc_data.exit_status(process),
             ..Default::default()
         })
     }
