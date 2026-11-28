@@ -159,6 +159,14 @@ pub fn set_priority(prio: isize) -> bool {
     current_run_queue::<NoPreemptIrqSave>().set_current_priority(prio)
 }
 
+/// Set the priority for the given task (not necessarily the current one).
+///
+/// Same semantics as [`set_priority`]: under CFS the priority is the nice
+/// value in `-20..=19`; schedulers without priorities return `false`.
+pub fn set_task_priority(task: &AxTaskRef, prio: isize) -> bool {
+    current_run_queue::<NoPreemptIrqSave>().set_task_priority(task, prio)
+}
+
 /// Set the affinity for the current task.
 /// [`AxCpuMask`] is used to specify the CPU affinity.
 /// Returns `true` if the affinity is set successfully.

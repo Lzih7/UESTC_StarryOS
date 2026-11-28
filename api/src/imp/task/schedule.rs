@@ -10,7 +10,8 @@ use alloc::{sync::Arc, vec, vec::Vec};
 use axprocess::Process;
 use core::sync::atomic::Ordering;
 use starry_core::task::{
-    ProcessData, StarryTaskExt, get_process, get_process_group, get_thread, processes,
+    ProcessData, StarryTaskExt, ThreadData, get_process, get_process_group, get_thread,
+    processes,
 };
 
 use crate::{
@@ -251,6 +252,21 @@ fn priority_targets(which: u32, who: u32) -> LinuxResult<Vec<Arc<Process>>> {
     }
 }
 
+/// 把 nice 同步给调度器：进程内每个线程对应一个调度任务，逐个设置。
+///
+/// 在 CFS 下，nice 决定任务权重，从而决定 vruntime 的增长速度；
+/// 在不支持优先级的调度器（RR/FIFO）下 `set_task_priority` 返回 false，这里忽略即可。
+pub(crate) fn apply_nice_to_threads(proc: &Process, nice: i32) {
+    for thread in proc.threads() {
+        if let Some(task) = thread
+            .data::<ThreadData>()
+            .and_then(|data| data.get_task().ok())
+        {
+            axtask::set_task_priority(&task, nice as isize);
+        }
+    }
+}
+
 /// `getpriority(2)` 的系统调用层返回值是 `20 - nice`（范围 1..=40，避免与负错误码混淆），
 /// 由 libc 再换算回 nice。多个目标时返回其中最高的优先级（即最小的 nice）。
 pub fn sys_getpriority(which: u32, who: u32) -> LinuxResult<isize> {
@@ -298,6 +314,7 @@ pub fn sys_setpriority(which: u32, who: u32, prio: i32) -> LinuxResult<isize> {
             continue;
         }
         data.nice.store(nice, Ordering::Relaxed);
+        apply_nice_to_threads(&proc, nice);
     }
 
     match error {

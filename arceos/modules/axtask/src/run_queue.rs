@@ -473,6 +473,18 @@ impl<G: BaseGuard> CurrentRunQueueRef<'_, G> {
             .lock()
             .set_priority(self.current_task.as_task_ref(), prio)
     }
+
+    /// Sets the priority of an arbitrary task, which may be running, ready or
+    /// blocked on any CPU.
+    ///
+    /// The schedulers' `set_priority` only updates per-task atomic fields and
+    /// never touches the ready queue itself, so taking the local scheduler
+    /// lock is sufficient even if the task belongs to another run queue.
+    /// For CFS the task's current vruntime is preserved, so the ordering key
+    /// of a task sitting in a ready queue stays valid.
+    pub fn set_task_priority(&mut self, task: &AxTaskRef, prio: isize) -> bool {
+        self.inner.scheduler.lock().set_priority(task, prio)
+    }
 }
 
 impl AxRunQueue {

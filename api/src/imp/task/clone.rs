@@ -386,6 +386,12 @@ pub fn sys_clone(
     StarryTaskExt::of(&task)
         .thread_data()
         .init_task(|| Arc::downgrade(&task));
+    // 新任务（无论是新进程还是新线程）按所属进程的 nice 设置调度权重。
+    // 新进程的 nice 已在上面从父进程继承；新线程共用进程的 ProcessData。
+    let nice = StarryTaskExt::of(&task).process_data().nice.load(Ordering::Relaxed);
+    if nice != 0 {
+        axtask::set_task_priority(&task, nice as isize);
+    }
     // 中文注释：诊断性节流，仅在新进程启动尖峰处主动让出一次 CPU，
     // 用来摊平 cagent 的 fork/exec 并发波峰，不改变 TLB shootdown 语义。
     if !flags.contains(CloneFlags::THREAD) {
