@@ -6,7 +6,12 @@ use linux_raw_sys::general::{
     __kernel_clockid_t, CLOCK_MONOTONIC, CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME,
     CLOCK_THREAD_CPUTIME_ID, PRIO_PGRP, PRIO_PROCESS, PRIO_USER, TIMER_ABSTIME, timespec,
 };
-use starry_core::task::{get_process, get_process_group};
+use alloc::{sync::Arc, vec, vec::Vec};
+use axprocess::Process;
+use core::sync::atomic::Ordering;
+use starry_core::task::{
+    ProcessData, StarryTaskExt, get_process, get_process_group, get_thread, processes,
+};
 
 use crate::{
     ptr::{UserConstPtr, UserPtr, nullable},
@@ -185,30 +190,119 @@ pub fn sys_sched_getparam(
     Ok(0)
 }
 
+/// nice 值的合法范围（Linux 的 MIN_NICE / MAX_NICE）。
+const MIN_NICE: i32 = -20;
+const MAX_NICE: i32 = 19;
+
+fn proc_data_of(proc: &Process) -> LinuxResult<&ProcessData> {
+    proc.data::<ProcessData>().ok_or(LinuxError::ESRCH)
+}
+
+/// 按 `which`/`who` 收集 `getpriority`/`setpriority` 的目标进程。
+///
+/// - `PRIO_PROCESS`：`who` 为 PID（也接受 TID，作用到其所属进程），0 表示调用者；
+/// - `PRIO_PGRP`：`who` 为进程组 ID，0 表示调用者所在进程组；
+/// - `PRIO_USER`：`who` 为真实 UID，0 表示调用者的真实 UID。
+///
+/// 没有任何匹配进程时返回 `ESRCH`，`which` 非法时返回 `EINVAL`。
+fn priority_targets(which: u32, who: u32) -> LinuxResult<Vec<Arc<Process>>> {
+    let curr = current();
+    let curr_proc = StarryTaskExt::of(&curr).thread.process().clone();
+
+    let targets: Vec<Arc<Process>> = match which {
+        PRIO_PROCESS => {
+            if who == 0 {
+                vec![curr_proc]
+            } else {
+                let proc = get_process(who)
+                    .or_else(|_| get_thread(who).map(|t| t.process().clone()))?;
+                vec![proc]
+            }
+        }
+        PRIO_PGRP => {
+            let group = if who == 0 {
+                curr_proc.group()
+            } else {
+                get_process_group(who)?
+            };
+            group.processes().into_iter().filter(|p| !p.is_zombie()).collect()
+        }
+        PRIO_USER => {
+            let uid = if who == 0 {
+                proc_data_of(&curr_proc)?.uid.load(Ordering::Relaxed)
+            } else {
+                who
+            };
+            processes()
+                .into_iter()
+                .filter(|p| !p.is_zombie())
+                .filter(|p| {
+                    proc_data_of(p).is_ok_and(|d| d.uid.load(Ordering::Relaxed) == uid)
+                })
+                .collect()
+        }
+        _ => return Err(LinuxError::EINVAL),
+    };
+
+    if targets.is_empty() {
+        Err(LinuxError::ESRCH)
+    } else {
+        Ok(targets)
+    }
+}
+
+/// `getpriority(2)` 的系统调用层返回值是 `20 - nice`（范围 1..=40，避免与负错误码混淆），
+/// 由 libc 再换算回 nice。多个目标时返回其中最高的优先级（即最小的 nice）。
 pub fn sys_getpriority(which: u32, who: u32) -> LinuxResult<isize> {
     debug!("sys_getpriority <= which: {}, who: {}", which, who);
 
-    match which {
-        PRIO_PROCESS => {
-            if who != 0 {
-                let _proc = get_process(who)?;
-            }
-            Ok(20)
+    let mut min_nice = MAX_NICE;
+    for proc in priority_targets(which, who)? {
+        min_nice = min_nice.min(proc_data_of(&proc)?.nice.load(Ordering::Relaxed));
+    }
+    Ok((20 - min_nice) as isize)
+}
+
+/// `setpriority(2)`：把所有匹配进程的 nice 值设置为 `prio`（超出范围时截断到 [-20, 19]）。
+///
+/// 权限检查遵循 Linux 语义：
+/// - 调用者 euid 非 0 时，只能修改真实或有效 UID 与自身 euid 相同的进程，否则 `EPERM`；
+/// - 非 root 调用者不能把 nice 调低（即提高优先级），否则 `EACCES`。
+///
+/// 注意：当前调度器为 round-robin，nice 值会被记录并通过 `getpriority`、
+/// `/proc/<pid>/stat` 反映出来，但不影响时间片分配。
+pub fn sys_setpriority(which: u32, who: u32, prio: i32) -> LinuxResult<isize> {
+    debug!("sys_setpriority <= which: {}, who: {}, prio: {}", which, who, prio);
+
+    let nice = prio.clamp(MIN_NICE, MAX_NICE);
+    let targets = priority_targets(which, who)?;
+
+    let curr = current();
+    let curr_data = StarryTaskExt::of(&curr).process_data();
+    let caller_euid = curr_data.euid.load(Ordering::Relaxed);
+    let privileged = caller_euid == 0;
+
+    // Linux 对每个匹配目标逐一尝试，最后报告遇到的错误（若有）。
+    let mut error = None;
+    for proc in targets {
+        let data = proc_data_of(&proc)?;
+        if !privileged
+            && data.uid.load(Ordering::Relaxed) != caller_euid
+            && data.euid.load(Ordering::Relaxed) != caller_euid
+        {
+            error = Some(LinuxError::EPERM);
+            continue;
         }
-        PRIO_PGRP => {
-            if who != 0 {
-                let _pg = get_process_group(who)?;
-            }
-            Ok(20)
+        if !privileged && nice < data.nice.load(Ordering::Relaxed) {
+            error = Some(LinuxError::EACCES);
+            continue;
         }
-        PRIO_USER => {
-            if who == 0 {
-                Ok(20)
-            } else {
-                Err(LinuxError::ESRCH)
-            }
-        }
-        _ => Err(LinuxError::EINVAL),
+        data.nice.store(nice, Ordering::Relaxed);
+    }
+
+    match error {
+        Some(err) => Err(err),
+        None => Ok(0),
     }
 }
 

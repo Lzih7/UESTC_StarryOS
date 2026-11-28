@@ -347,6 +347,8 @@ pub struct ProcessData {
     pub cpu_pin: AtomicI32,
     /// exit_group 发起者保存进程退出状态。`i32::MIN` 表示尚未开始组退出。
     pub group_exit_code: AtomicI32,
+    /// 进程的 nice 值，范围 [-20, 19]，由 `setpriority(2)` 设置、fork 继承、execve 保留。
+    pub nice: AtomicI32,
 }
 
 static CORE_PATTERN: RwLock<String> = RwLock::new(String::new());
@@ -403,6 +405,7 @@ impl ProcessData {
             wipe_on_fork_ranges: RwLock::new(Vec::new()),
             cpu_pin: AtomicI32::new(-1),
             group_exit_code: AtomicI32::new(i32::MIN),
+            nice: AtomicI32::new(0),
         }
     }
 

@@ -29,8 +29,8 @@ pub struct TaskStat {
     pub stime: u64,
     pub cutime: u64,
     pub cstime: u64,
-    pub priority: u32,
-    pub nice: u32,
+    pub priority: i32,
+    pub nice: i32,
     pub num_threads: u32,
     pub itrealvalue: u32,
     pub starttime: u64,
@@ -88,7 +88,11 @@ impl TaskStat {
         let ppid = process.parent().map_or(0, |p| p.pid());
         let pgrp = process.group().pgid();
         let session = process.group().session().sid();
+        let nice = proc_data.nice.load(core::sync::atomic::Ordering::Relaxed);
         Ok(Self {
+            // 与 Linux 一致：普通进程的 priority 列为 20 + nice。
+            priority: 20 + nice,
+            nice,
             pid,
             comm: comm.to_owned(),
             state,

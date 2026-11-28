@@ -296,6 +296,10 @@ pub fn sys_clone(
             ext.process_data().coredump_filter.load(Ordering::SeqCst),
             Ordering::SeqCst,
         );
+        // 子进程继承父进程的 nice 值（与 Linux fork 语义一致）。
+        process_data
+            .nice
+            .store(ext.process_data().nice.load(Ordering::SeqCst), Ordering::SeqCst);
         process_data
             .madvise_dontdump_ranges
             .write()
