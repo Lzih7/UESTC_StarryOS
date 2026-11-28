@@ -398,7 +398,8 @@ impl AddrSpace {
                 Backend::FileCache { align, .. } | Backend::FileCacheShared { align, .. } => {
                     (false, align)
                 }
-                _ => continue,
+                Backend::Shared { ref pages } => (true, pages.align),
+                Backend::Linear { align, .. } => (true, align),
             };
 
             for addr in PageIterWrapper::new(
@@ -413,7 +414,8 @@ impl AddrSpace {
                     Ok((paddr, flags, page_size)) => {
                         #[cfg(feature = "cow")]
                         {
-                            if !flags.contains(MappingFlags::WRITE)
+                            if !matches!(backend, Backend::Shared { .. } | Backend::Linear { .. })
+                                && !flags.contains(MappingFlags::WRITE)
                                 && _access_flags.contains(MappingFlags::WRITE)
                                 && !Self::handle_cow_fault(
                                     addr, paddr,
