@@ -1,9 +1,10 @@
-# UESTC Starry OS 实现分析
+# UESTC_StarryOS 实现分析
 
-本目录记录 UESTC Starry OS 相对于指定上游基线的实现变化，按子系统逐步整理。
+本目录记录 UESTC_StarryOS 相对于指定上游基线的实现变化，按子系统逐步整理。
 
 | 文档 | 内容 |
 | --- | --- |
+| [整体架构](architecture.md) | 内核态与用户态的分工、模块调用关系，以及从固件装载内核到启动首个用户程序的流程 |
 | [Linux ABI 支持现状](linux-abi.md) | 按子系统列出已接入、桩实现与缺失的系统调用和伪文件，并给出值得扩展的功能及建议顺序 |
 | [内存管理](memory-management.md) | 从物理分配、地址空间、映射后端、缺页、fork/exec 到内存系统调用，区分继承实现、实际启用路径、新增能力与当前限制 |
 | [进程管理](process-management.md) | 从 shell 启动子命令串起进程、线程与调度任务，比较 clone、exec、组退出和 wait 的上游实现、双架构差异与验证边界 |
